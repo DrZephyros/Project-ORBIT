@@ -856,8 +856,12 @@ button {
 /* A transferred window draws the real Windows pointer in its own pixels; the
    extra blue dot only doubles it. Keep the dot for ORBIT's own UI and the idle
    screen, where there is no pointer to follow. */
+/* Keep the local cursor visible over a transferred window. Electron's window
+   capture does not include the Windows pointer, so hiding this on the strength
+   of "the window already shows one" left a phone or tablet with no cursor at
+   all while it was controlling a real application. */
 .hand-cursor.is-remote-window {
-  display: none;
+  opacity: 0.9;
 }
 
 .hand-cursor::after {

@@ -8,6 +8,30 @@ Newest entries first.
 
 ---
 
+## 2026-12-11 — Phone cursor and gestures
+
+Three phone-specific causes:
+
+* **Gaze never granted control.** The local tracker required a head-yaw opinion.
+  Phones are held in the hand, and in portrait the yaw is noisy enough to read
+  as "turned away", so the pointer stayed hidden. A phone with a visible face
+  now owns its screen; yaw routing remains for the laptop/tablet pair.
+* **Cursor and taps used the layout viewport.** Mobile Safari's visual viewport
+  is shorter than `innerHeight` once the browser chrome is showing, so the
+  hand cursor and synthetic clicks landed below the point the user saw. All
+  pointer/tap math now uses `visualViewport` with its offsets.
+* **No cursor over a transferred window.** The local dot was hidden on the
+  theory that the captured window already contained the Windows pointer.
+  Electron window capture does not include it, so the phone had no cursor at
+  all. The dot stays visible.
+
+Also removed a duplicate `activate()` call that made relayed pinch clicks fire
+twice.
+
+`npm run typecheck` and the receiver build are clean.
+
+---
+
 ## 2026-12-11 — Mobile devices, reliable grabs/dictation, no laptop certificate warning
 
 **Mobile devices.** The Setup tab now says Mobile rather than iPad, and the

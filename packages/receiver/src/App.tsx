@@ -8,6 +8,23 @@ import { StandbyScreen } from './components/StandbyScreen.js';
 import { Workspace, type LiveOverlays } from './components/Workspace.js';
 import { RemoteKeyboard } from './components/RemoteKeyboard.js';
 
+/**
+ * The visible viewport, not the layout viewport.
+ *
+ * On a phone the browser chrome slides and Safari's visual viewport is smaller
+ * than `innerHeight`; using the layout size put the hand cursor and every
+ * synthetic click below the point the user was actually touching or pointing at.
+ */
+function viewport(): { width: number; height: number; left: number; top: number } {
+  const vv = window.visualViewport;
+  return {
+    width: vv?.width ?? window.innerWidth,
+    height: vv?.height ?? window.innerHeight,
+    left: vv?.offsetLeft ?? 0,
+    top: vv?.offsetTop ?? 0,
+  };
+}
+
 export function App() {
   const link = useOrbitLink();
   const { streams, handleOffer, addIce, closePanel } = useStreams(link.send);
@@ -37,7 +54,8 @@ export function App() {
     // `translate3d` keeps this on the compositor; the trailing translate centres
     // the dot on the point rather than putting its top-left corner there.
     el.style.opacity = '1';
-    el.style.transform = `translate3d(${(x * window.innerWidth).toFixed(1)}px, ${(y * window.innerHeight).toFixed(1)}px, 0) translate(-50%, -50%)`;
+    const v = viewport();
+    el.style.transform = `translate3d(${(v.left + x * v.width).toFixed(1)}px, ${(v.top + y * v.height).toFixed(1)}px, 0) translate(-50%, -50%)`;
   }, []);
   /** Element the relayed pinch pressed, so the up finishes on the same target. */
   const downTarget = useRef<Element | null>(null);
@@ -74,7 +92,8 @@ export function App() {
 
   const activate = useCallback(
     (x: number, y: number) => {
-      const target = document.elementFromPoint(x * window.innerWidth, y * window.innerHeight);
+      const v = viewport();
+      const target = document.elementFromPoint(v.left + x * v.width, v.top + y * v.height);
       if (!target) return;
       const panelId = target.closest('[data-panel-id]')?.getAttribute('data-panel-id');
       if (panelId) {
@@ -100,11 +119,12 @@ export function App() {
     // A transferred window is not a picture of one: pressing the hand over it
     // presses the real button underneath, in the real application.
     if (sendRemotePointer('down', x, y)) return;
-    const el = document.elementFromPoint(x * window.innerWidth, y * window.innerHeight);
+    const v = viewport();
+    const el = document.elementFromPoint(v.left + x * v.width, v.top + y * v.height);
     localDownTarget.current = el;
     if (!el) return;
-    const clientX = x * window.innerWidth;
-    const clientY = y * window.innerHeight;
+    const clientX = v.left + x * v.width;
+    const clientY = v.top + y * v.height;
     el.dispatchEvent(
       new PointerEvent('pointerdown', {
         bubbles: true,
@@ -124,8 +144,9 @@ export function App() {
       if (sendRemotePointer('up', x, y)) return;
       const pressedEl = localDownTarget.current;
       localDownTarget.current = null;
-      const clientX = x * window.innerWidth;
-      const clientY = y * window.innerHeight;
+      const v = viewport();
+      const clientX = v.left + x * v.width;
+      const clientY = v.top + y * v.height;
       if (pressedEl) {
         pressedEl.dispatchEvent(
           new PointerEvent('pointerup', {
@@ -243,11 +264,12 @@ export function App() {
         if (localTrackingRef.current) return;
         setCursor(next.visible ? next.x : null, next.visible ? next.y : undefined);
         if (!next.visible) return;
-        const el = document.elementFromPoint(next.x * window.innerWidth, next.y * window.innerHeight);
+        const v = viewport();
+        const el = document.elementFromPoint(v.left + next.x * v.width, v.top + next.y * v.height);
         downTarget.current = el;
         if (!el) return;
-        const clientX = next.x * window.innerWidth;
-        const clientY = next.y * window.innerHeight;
+        const clientX = v.left + next.x * v.width;
+        const clientY = v.top + next.y * v.height;
         el.dispatchEvent(
           new PointerEvent('pointerdown', {
             bubbles: true,
@@ -271,8 +293,9 @@ export function App() {
         setCursor(next.visible ? next.x : null, next.visible ? next.y : undefined);
         const pressedEl = downTarget.current;
         downTarget.current = null;
-        const clientX = next.x * window.innerWidth;
-        const clientY = next.y * window.innerHeight;
+        const v = viewport();
+        const clientX = v.left + next.x * v.width;
+        const clientY = v.top + next.y * v.height;
         if (pressedEl) {
           pressedEl.dispatchEvent(
             new PointerEvent('pointerup', {

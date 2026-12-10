@@ -162,6 +162,11 @@ const SWIPE_COOLDOWN_MS = 400;
 
 type Normalized = { x: number; y: number; z: number };
 
+/** True on a handset, including a phone held sideways where max-width misses. */
+function isPhoneViewport(): boolean {
+  return /iPhone|iPod|Android.*Mobile|Windows Phone/i.test(navigator.userAgent);
+}
+
 export interface TabletTrackingOptions {
   /** Called on pinch settle with the cursor position in [0, 1]. */
   onDown: (x: number, y: number) => void;
@@ -467,6 +472,19 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
    */
   const observeGaze = (now: number, yaw: number | null): void => {
     const gaze = gazeRef.current;
+
+    // Phones are held in the hand and looked at directly. Head-yaw routing is
+    // for deciding between a laptop and a tablet across a desk; on a small
+    // screen the portrait camera's yaw is noisy and often reads as "turned
+    // away", so the cursor never moved. A visible face on a phone is enough to
+    // own the screen.
+    if (isPhoneViewport()) {
+      if (yaw !== null) {
+        gaze.lastFaceAt = now;
+        if (gaze.opinion !== true) reportGaze(true, true);
+        return;
+      }
+    }
 
     if (yaw === null) {
       // No face this pass. That is a moment of doubt, not a decision: the head
