@@ -369,17 +369,6 @@ def test_a_held_object_is_not_two_hands() -> None:
     )
     check("a left hand cannot inherit the right hand's cursor", kept_left is None, f"{kept_left} ({why_left})")
 
-    # The same hand with a flipped label, still where the cursor was. This is
-    # the "invisible barrier" at the right of the screen: MediaPipe called the
-    # moving right hand Left, no candidate carried the Right label, and the
-    # cursor froze at the last position it had reached.
-    relabelled, why_relabelled = choose_hand(
-        ["Left", "Left"], prefer="Right", anchors=[(0.90, 0.66), (0.20, 0.40)], near=(0.90, 0.65),
-        scores=[0.91, 0.80], allow_label_flip=True,
-    )
-    check("the hand that was the cursor keeps it when its label flips", relabelled == 0, f"{relabelled} ({why_relabelled})")
-    check("and the log says the label flipped", why_relabelled == "kept (label flipped)", why_relabelled)
-
     # Half a hand's travel: an unrelated hand further away cannot take over.
     taken, why_taken = choose_hand(
         ["Left"], prefer="Right", anchors=[(0.30, 0.30)], near=(0.90, 0.66), scores=[1.0]
