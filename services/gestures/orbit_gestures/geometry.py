@@ -2042,6 +2042,7 @@ def choose_hand(
     near: Sequence[float] | None = None,
     scores: Sequence[float] | None = None,
     max_jump: float = 0.25,
+    allow_label_flip: bool = False,
 ) -> tuple[int | None, str]:
     """`pick_hand_index`, plus which rule decided. See that function.
 
@@ -2077,9 +2078,19 @@ def choose_hand(
                 if not anchor:
                     continue
                 label = str(labels[index]).strip().lower()
-                if other and label == other:
-                    continue
                 distance = ((anchor[0] - near[0]) ** 2 + (anchor[1] - near[1]) ** 2) ** 0.5
+                if other and label == other:
+                    # An explicitly wrong label is normally the other hand, and
+                    # it must not inherit the cursor. But MediaPipe also flips
+                    # Right to Left on a hand that has not moved at all, usually
+                    # when it travels toward the edge of the frame. If the
+                    # candidate is still almost exactly where the cursor was,
+                    # it is the same physical hand with a changed opinion, so
+                    # keep control. A genuinely different hand is much farther
+                    # away than this.
+                    if allow_label_flip and distance <= max_jump * 0.75:
+                        return index, "kept (label flipped)"
+                    continue
                 if distance <= max_jump * 0.5:
                     return index, "kept"
         return None, "no preferred label"
@@ -2112,6 +2123,7 @@ def pick_hand_index(
     near: Sequence[float] | None = None,
     scores: Sequence[float] | None = None,
     max_jump: float = 0.25,
+    allow_label_flip: bool = False,
 ) -> int | None:
     """Which detected hand should drive the cursor.
 
@@ -2151,6 +2163,7 @@ def pick_hand_index(
         near=near,
         scores=scores,
         max_jump=max_jump,
+        allow_label_flip=allow_label_flip,
     )[0]
 
 

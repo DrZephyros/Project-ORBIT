@@ -8,6 +8,24 @@ Newest entries first.
 
 ---
 
+## 2026-12-11 — Right-edge "invisible barrier"
+
+The cursor froze part-way across the screen because MediaPipe relabels the
+right hand `Left` as it moves toward the edge of the camera frame. `choose_hand`
+refused every explicitly-Left candidate, so no hand was chosen, and the pointer
+kept its last position. That reads exactly like a barrier at the right of the
+screen.
+
+Once a cursor history exists, a candidate with the wrong label is now kept when
+it is essentially where the pointer already was (within 0.75 of the continuity
+radius). A genuinely different, distant hand is still refused, and a lone left
+hand still cannot start driving the cursor before any history exists.
+
+Verified: 243 gesture tests pass, including a new regression check for the
+flipped-label hand.
+
+---
+
 ## 2026-12-11 — Faster camera start, centred cursor
 
 * The cached camera size is now trusted after one successful frame instead of

@@ -1031,6 +1031,9 @@ class GestureService:
                 anchors=distinct_anchors,
                 near=self._pointer_anchor,
                 scores=distinct_scores,
+                # Only after the cursor has a history. Without one, a lone left
+                # hand must not start driving it.
+                allow_label_flip=self._pointer_ready and self._pointer_anchor is not None,
             )
             hand_index = distinct[local_index] if local_index is not None and local_index < len(distinct) else None
             # Two hands and no Right label: MediaPipe sometimes calls both of
