@@ -8,6 +8,24 @@ Newest entries first.
 
 ---
 
+## 2026-12-11 — Revert the regressions, restore fixed cursor mapping
+
+Reverted the hand-label continuity change: it could let a hand with the wrong
+label take over the pointer, which upset every right-hand action.
+
+The cursor now always uses the fixed frame-centre mapping again. The previous
+change captured the first hand pose as the origin, and on the last run that pose
+was `x=0.706 y=0.946` — near the bottom-right corner of the camera. That left
+only a sliver of the screen reachable, which is the "invisible barrier" and also
+made window grabs and clicks land in the wrong place. The first visible frame is
+still pinned to dead centre, but the mapping itself stays fixed, so both edges
+and both halves of the screen remain reachable whatever pose the hand starts in.
+
+Camera startup stays fast (cached size trusted after one frame). All 243 gesture
+tests and typecheck pass.
+
+---
+
 ## 2026-12-11 — Faster camera start, centred cursor
 
 * The cached camera size is now trusted after one successful frame instead of

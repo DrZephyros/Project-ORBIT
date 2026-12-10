@@ -649,16 +649,15 @@ class GestureService:
     def _effective_calibration(
         self, anchor: Point | tuple[float, float] | None
     ) -> PointerCalibration | None:
-        """The fixed frame-centre mapping, until the first hand is seen.
+        """The fixed frame-centre mapping.
 
-        The first hand of a run becomes the origin exactly once: wherever the
-        user naturally holds their hand, that pose is the middle of the screen.
-        It is never updated afterwards, so aiming at a target cannot drag the
-        middle with it. Before that first frame there is no origin and the
-        fixed centre is used.
+        The middle of the camera frame is the middle of the screen, always. A
+        hand that happens to rest low, or at the top edge at launch, used to
+        become the origin and then only a sliver of the screen was reachable -
+        the reported "invisible barrier" across one side. The first visible
+        frame is still pinned to dead centre (see the frame loop), but that is
+        presentation only: it never changes the mapping.
         """
-        if self._pointer_origin is not None:
-            return PointerCalibration(self._pointer_origin[0], self._pointer_origin[1], "")
         return FIXED_CURSOR_CENTRE
 
     def _annotate(self, event: GestureEvent) -> None:
@@ -1228,17 +1227,16 @@ class GestureService:
                 calibration=self._effective_calibration(anchor),
             )
             if not self._pointer_ready and pointer.hand_visible and anchor is not None:
-                # First hand of the run: this pose is the middle of the screen.
-                # No middle-of-frame gate any more - a hand held low or to one
-                # side starts working immediately - and the first cursor frame
-                # is pinned to dead centre rather than the mapped position.
+                # The first visible cursor frame is always dead centre. The
+                # mapping itself stays the fixed frame-centre one, so the very
+                # next frame follows the hand normally and every edge of the
+                # screen stays reachable whatever pose the run started in.
                 self._pointer_ready = True
-                self._pointer_origin = (anchor.x, anchor.y)
                 self.smoother.reset()
                 pointer = dataclass_replace(pointer, x=0.5, y=0.5)
                 print(
                     "[orbit-gestures] pointer initialized at screen centre "
-                    f"(origin x={anchor.x:.3f} y={anchor.y:.3f})",
+                    f"(hand x={anchor.x:.3f} y={anchor.y:.3f})",
                     file=sys.stderr,
                 )
             # A pinch that is not a scroll is a click, and the two gestures begin
