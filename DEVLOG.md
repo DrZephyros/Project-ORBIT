@@ -8,6 +8,29 @@ Newest entries first.
 
 ---
 
+## 2026-12-11 — Faster camera start, centred cursor
+
+* The cached camera size is now trusted after one successful frame instead of
+  being measured again. The measurement cost about 1.2 s in front of the first
+  gesture on every launch; the cached size was already proven when it was
+  written, and a camera that no longer delivers falls through to the normal
+  negotiation.
+* Removed the middle-of-frame gate that held the pointer at centre until the
+  hand happened to enter a band. The first hand of a run now initializes the
+  cursor at dead centre immediately, whatever its position; the service no
+  longer sits waiting before it will report a usable pointer.
+* The real Windows cursor is moved to the centre of the primary display once
+  per launch when the gesture service comes up. The HUD dot was centred but the
+  OS arrow stayed wherever it was last left.
+* On the receiver (phone/tablet), the first hand frame is pinned to the middle
+  of the screen before the neutral point is learned, so the local cursor no
+  longer appears wherever the hand happened to start.
+
+Verified: typecheck, desktop/receiver builds, 243 gesture tests and 22 server
+tests all pass.
+
+---
+
 ## 2026-12-11 — Phone cursor and gestures
 
 Three phone-specific causes:

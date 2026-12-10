@@ -151,6 +151,13 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
    * once (the status stream repeats the marker at 12 Hz).
    */
   let lastPeaceToggle = 0;
+  /**
+   * The real Windows pointer is moved to the middle of the primary display once
+   * per app launch, when the gesture service first comes up. The hand cursor
+   * starts centred in the HUD, but the OS arrow stayed wherever it was left, so
+   * the first pinch could click something far from where the user was looking.
+   */
+  let centeredOnStart = false;
 
   /**
    * True while the Windows left button is held down by a pinch.
@@ -1564,6 +1571,16 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
       lastPeaceToggle = 0;
     }
     log.info('ipc', `Gesture service state: ${state}.`, error ? { error } : undefined);
+    if (state === 'running' && !centeredOnStart) {
+      centeredOnStart = true;
+      if (settings.prefs.systemPointer) {
+        const bounds = screen.getPrimaryDisplay().bounds;
+        const x = Math.round(bounds.x + bounds.width / 2);
+        const y = Math.round(bounds.y + bounds.height / 2);
+        systemPointer.place(x, y);
+        log.info('ipc', 'Centred the system pointer for startup.', { x, y });
+      }
+    }
     if (state === 'running' && settings.prefs.gestureArmedByDefault) gestures.arm();
     emit(EV.gestureState, { state, error });
   });

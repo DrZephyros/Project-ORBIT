@@ -854,6 +854,12 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
     // Time-based exponential smoothing with a jump guard, matching the laptop.
     const previous = smoothRef.current;
     let next = target;
+    if (!centreRef.current && !previous) {
+      // The first hand frame always puts the cursor dead centre. On a phone
+      // that is held wherever it happens to be, starting it at the hand's
+      // position looked like the cursor had initialized in the wrong place.
+      next = { x: 0.5, y: 0.5 };
+    }
     if (previous) {
       const gap = now - lastHandAtRef.current;
       const jump = Math.hypot(target.x - previous.x, target.y - previous.y);

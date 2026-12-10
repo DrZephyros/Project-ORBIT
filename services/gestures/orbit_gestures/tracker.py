@@ -494,20 +494,29 @@ class Tracker:
         if choice_file is not None:
             try:
                 cached = json.loads(choice_file.read_text(encoding="utf-8"))
+                if not isinstance(cached, dict):
+                    raise ValueError("camera choice is not an object")
                 size = (int(cached["width"]), int(cached["height"]))
+                cached_rate = float(cached.get("fps", CAMERA_TARGET_FPS))
             except (OSError, ValueError, KeyError, TypeError):
                 size = None
+                cached_rate = CAMERA_TARGET_FPS
             if size in CAMERA_SIZES:
                 capture = cls._open_camera(index, size)
                 if capture is not None:
-                    rate = cls._measure_rate(
-                        capture,
-                        deadline=time.monotonic() + CAMERA_MEASURE_BUDGET_S,
-                    )
-                    if rate >= CAMERA_MIN_USABLE_FPS:
+                    # The cache was written only after this size measured at a
+                    # usable rate. Trust it: one frame proves the device opened
+                    # and is delivering, and saves the ~1.2 s measurement that
+                    # otherwise sat in front of the first gesture every launch.
+                    # A camera that has changed and now produces nothing falls
+                    # through to the normal negotiation below.
+                    ok, _ = capture.read()
+                    if ok:
                         description = cls._describe_capture(capture)
-                        description += f" measured={rate:.1f}fps (cached size)"
-                        return capture, description, rate
+                        description += (
+                            f" measured={cached_rate:.1f}fps (cached size)"
+                        )
+                        return capture, description, cached_rate
                     capture.release()
                     time.sleep(0.35)
 

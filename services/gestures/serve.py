@@ -649,12 +649,13 @@ class GestureService:
     def _effective_calibration(
         self, anchor: Point | tuple[float, float] | None
     ) -> PointerCalibration | None:
-        """The fixed frame-centre mapping.
+        """The fixed frame-centre mapping, until the first hand is seen.
 
-        Kept as a method so the frame loop and its tests have one place to look.
-        The origin is the palm position captured when the pointer first became
-        usable near the middle of the frame. That makes the first cursor frame
-        dead centre, without any sampling ritual, and it never moves afterwards.
+        The first hand of a run becomes the origin exactly once: wherever the
+        user naturally holds their hand, that pose is the middle of the screen.
+        It is never updated afterwards, so aiming at a target cannot drag the
+        middle with it. Before that first frame there is no origin and the
+        fixed centre is used.
         """
         if self._pointer_origin is not None:
             return PointerCalibration(self._pointer_origin[0], self._pointer_origin[1], "")
@@ -1227,36 +1228,19 @@ class GestureService:
                 calibration=self._effective_calibration(anchor),
             )
             if not self._pointer_ready and pointer.hand_visible and anchor is not None:
-                # The middle half of the frame, generously. A hand held up to
-                # point naturally lands here; a hand resting at the bottom or
-                # side does not. Once true it stays true for the rest of the
-                # run, so this cannot pull a hand that is aiming at a target.
-                if 0.32 <= anchor.x <= 0.68 and 0.28 <= anchor.y <= 0.72:
-                    self._pointer_ready = True
-                    self._pointer_origin = (anchor.x, anchor.y)
-                    self.smoother.reset()
-                    # This frame was mapped with the old fixed 0.5 origin. Put
-                    # the first visible cursor frame at dead centre instead of
-                    # wherever that old mapping happened to land.
-                    pointer = dataclass_replace(pointer, x=0.5, y=0.5)
-                    print(
-                        "[orbit-gestures] pointer enabled at the middle of the frame "
-                        f"(origin x={anchor.x:.3f} y={anchor.y:.3f})",
-                        file=sys.stderr,
-                    )
-                else:
-                    # Hold the cursor at dead centre until the hand is brought
-                    # into the middle. The hand is still reported as visible so
-                    # the preview is honest, but there is no usable pointer
-                    # position yet, and no click can fire from a resting hand.
-                    pointer = dataclass_replace(
-                        pointer,
-                        x=0.5,
-                        y=0.5,
-                        pinch=False,
-                        hand_visible=True,
-                        reason="waiting for the hand in the middle",
-                    )
+                # First hand of the run: this pose is the middle of the screen.
+                # No middle-of-frame gate any more - a hand held low or to one
+                # side starts working immediately - and the first cursor frame
+                # is pinned to dead centre rather than the mapped position.
+                self._pointer_ready = True
+                self._pointer_origin = (anchor.x, anchor.y)
+                self.smoother.reset()
+                pointer = dataclass_replace(pointer, x=0.5, y=0.5)
+                print(
+                    "[orbit-gestures] pointer initialized at screen centre "
+                    f"(origin x={anchor.x:.3f} y={anchor.y:.3f})",
+                    file=sys.stderr,
+                )
             # A pinch that is not a scroll is a click, and the two gestures begin
             # in the same place: thumb at the index tip. When the scroll is
             # reported as a click there is nothing in the outcome to say which
