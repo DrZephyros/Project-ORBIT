@@ -12,6 +12,7 @@ import type {
 import { api, on } from './env.js';
 import { useSenders } from './hooks/useSenders.js';
 import { addPanel, assignPanelDevice, emptyWorkspace, movePanel, removePanel, selectPanel, setMode } from './state/workspace.js';
+import { CameraBoot } from './components/BootOrbit.js';
 import { Sidebar, type PageId } from './components/Sidebar.js';
 import { GesturesPage } from './pages/GesturesPage.js';
 import { SetupPage } from './pages/SetupPage.js';
@@ -23,6 +24,8 @@ export interface AppState {
   pairing: PairingOffer | null;
   sources: WindowSource[];
   activeSourceId: string | null;
+  /** Receiver that the next hand-off should go to. */
+  activeReceiverId: string | null;
   workspace: WorkspaceState;
   task: TaskState | null;
   approval: ApprovalRequest | null;
@@ -30,6 +33,12 @@ export interface AppState {
   streaming: boolean;
   /** Drive the real Windows pointer instead of drawing an in-app cursor. */
   systemPointer: boolean;
+  /**
+   * Run the camera service at all. Off means the webcam is released: no
+   * skeleton, no hand, no gestures. Separate from arming so "tracking, but the
+   * hand does nothing" is a state the app can be in and describe.
+   */
+  gestureTrackingEnabled: boolean;
 }
 
 export function App() {
@@ -40,15 +49,28 @@ export function App() {
     pairing: null,
     sources: [],
     activeSourceId: null,
+    activeReceiverId: null,
     workspace: emptyWorkspace(),
     task: null,
     approval: null,
     error: null,
     streaming: false,
     systemPointer: true,
+    gestureTrackingEnabled: true,
   });
 
   const senders = useSenders(state.streaming);
+
+  // Keep the destination valid when a device joins or leaves. The first
+  // connected receiver becomes the default; the user can change it on Setup.
+  useEffect(() => {
+    const receivers = state.session?.receivers ?? [];
+    setState((s) => {
+      if (s.activeReceiverId && receivers.some((r) => r.id === s.activeReceiverId)) return s;
+      const next = receivers[0]?.id ?? null;
+      return next === s.activeReceiverId ? s : { ...s, activeReceiverId: next };
+    });
+  }, [state.session]);
   const stateRef = useRef(state);
   stateRef.current = state;
   const sendersRef = useRef(senders);
@@ -85,6 +107,16 @@ export function App() {
   const lastPointer = useRef({ visible: false, x: 0.5, y: 0.5, at: 0 });
   /** The finger cursor drawn inside the ORBIT window (the real mouse stays). */
   const [handCursor, setHandCursor] = useState<{ x: number; y: number } | null>(null);
+  /**
+   * The last hand cursor actually committed to state.
+   *
+   * The status stream runs at 12 Hz and a new `{x, y}` object is a new object
+   * identity every time, so `setHandCursor` re-rendered the whole app twelve
+   * times a second whether the cursor had moved or not. Guarding by value keeps
+   * a still hand still: the renderer then only wakes when something changed,
+   * which is most of what "less laggy" means on a page this size.
+   */
+  const handCursorRef = useRef<{ x: number; y: number } | null>(null);
 
   /**
    * Make sure a session exists before a window is streamed. Starting it sends
@@ -102,17 +134,40 @@ export function App() {
   // ------------------------------------------------------------------------
   useEffect(() => {
     void (async () => {
-      const status = await api().getStatus();
-      const prefs = await api().getPrefs();
-      setState((s) => ({
-        ...s,
-        link: status.link,
-        session: status.session,
-        pairing: status.pairing,
-        activeSourceId: prefs.broadcastSourceId,
-        systemPointer: prefs.systemPointer !== false,
-      }));
-      if (!prefs.onboardingComplete) setPage('setup');
+      // A single rejected IPC call must not leave the whole app on its first
+      // paint forever. Before this, `prefsLoaded` was only set on the happy
+      // path, so a missing/crashed handler meant "stuck starting", no camera
+      // and no explanation. Defaults keep the UI usable and the error says what
+      // failed.
+      try {
+        const status = await api().getStatus();
+        const prefs = await api().getPrefs();
+        setState((s) => ({
+          ...s,
+          link: status.link,
+          session: status.session,
+          pairing: status.pairing,
+          activeSourceId: prefs.broadcastSourceId,
+          systemPointer: prefs.systemPointer !== false,
+          gestureTrackingEnabled: prefs.gestureTrackingEnabled !== false,
+        }));
+        if (!prefs.onboardingComplete) setPage('setup');
+      } catch (error) {
+        setState((s) => ({
+          ...s,
+          error: {
+            code: 'startup',
+            message: `The desktop bridge did not answer while loading: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+            at: Date.now(),
+          },
+        }));
+      } finally {
+        // Let the camera effect run with defaults even if prefs failed. The
+        // camera service has its own retries; this only decides whether to ask.
+        setPrefsLoaded(true);
+      }
     })();
   }, []);
 
@@ -187,7 +242,9 @@ export function App() {
               : current.workspace.panels.find((p) => p.selected));
           if (!panel) return;
 
-          const destination = current.session?.receivers[0];
+          const destination =
+            current.session?.receivers.find((r) => r.id === current.activeReceiverId) ??
+            current.session?.receivers[0];
           if (!destination) {
             setState((s) => ({
               ...s,
@@ -212,7 +269,7 @@ export function App() {
           void api()
             .registerCastPanel(panel.id, handedHwnd ?? grabbedHwnd.current)
             .catch(() => undefined);
-          void sendersRef.current.start(panel.id, panel.sourceId).catch((error) => {
+          void sendersRef.current.start(panel.id, panel.sourceId, destination.id).catch((error) => {
             // Capture failed: put the panel back on the laptop rather than
             // leaving an iPad row that will never receive video.
             setState((s) => ({
@@ -271,7 +328,7 @@ export function App() {
             // panel already lives here this is deliberately a no-op, which is
             // exactly what the user expects.
             if (!panel.ownerDeviceId) return;
-            void sendersRef.current.stop(panel.id);
+            void sendersRef.current.stop(panel.id, panel.ownerDeviceId);
             setState((s) => ({ ...s, workspace: assignPanelDevice(s.workspace, panel.id, null) }));
             return;
           }
@@ -577,9 +634,21 @@ export function App() {
             status.handVisible &&
             status.pointer,
         );
-        setHandCursor(
-          laptopVisible && status.pointer ? { x: status.pointer[0], y: status.pointer[1] } : null,
-        );
+        const nextCursor =
+          laptopVisible && status.pointer
+            ? { x: status.pointer[0], y: status.pointer[1] }
+            : null;
+        const wasCursor = handCursorRef.current;
+        const moved =
+          (nextCursor === null) !== (wasCursor === null) ||
+          (nextCursor !== null &&
+            wasCursor !== null &&
+            (Math.abs(nextCursor.x - wasCursor.x) > 0.001 ||
+              Math.abs(nextCursor.y - wasCursor.y) > 0.001));
+        if (moved) {
+          handCursorRef.current = nextCursor;
+          setHandCursor(nextCursor);
+        }
 
         const visible = Boolean(
           status.armed && target === 'tablet' && status.handVisible && status.pointer,
@@ -643,8 +712,7 @@ export function App() {
   // ------------------------------------------------------------------------
   // Actions
   // ------------------------------------------------------------------------
-  const refreshSources = useCallback(async () => {
-    const list = await api().requestSources({ thumbnails: true });
+  const applySources = useCallback((list: WindowSource[]) => {
     setState((s) => ({
       ...s,
       sources: list,
@@ -653,8 +721,31 @@ export function App() {
           ? s.activeSourceId
           : (list[0]?.id ?? null),
     }));
-    return list;
   }, []);
+
+  /**
+   * `fresh` re-reads the window list now; the default serves the main process's
+   * cached list and lets it refresh when the hand leaves the camera.
+   *
+   * Opening the Workspace page must not enumerate windows: that call blocks the
+   * thread the pointer runs on for up to half a second, so doing it on mount
+   * froze the whole app every time the Workspace button was pinched.
+   */
+  const refreshSources = useCallback(
+    async (fresh = false) => {
+      const list = await api().requestSources({ thumbnails: true, fresh });
+      applySources(list);
+      return list;
+    },
+    [applySources],
+  );
+
+  // The main process re-reads the window list on its own once the hand is out of
+  // the camera, and announces the result here.
+  useEffect(
+    () => on('orbit:ev-source-list', (list) => applySources(list as WindowSource[])),
+    [applySources],
+  );
 
 
 
@@ -691,7 +782,8 @@ export function App() {
 
   const returnPanel = useCallback(
     async (panelId: string) => {
-      await senders.stop(panelId);
+      const owner = stateRef.current.workspace.panels.find((p) => p.id === panelId)?.ownerDeviceId;
+      await senders.stop(panelId, owner ?? undefined);
       setState((s) => ({ ...s, workspace: removePanel(s.workspace, panelId) }));
     },
     [senders],
@@ -719,9 +811,19 @@ export function App() {
   // separate: an unarmed machine still reports landmarks and a phase but never
   // acts on them.
   const [camera, setCamera] = useState<'starting' | 'live' | 'off' | 'failed'>('off');
+  /** Preferences have arrived, so the stored tracking choice is known. */
+  const [prefsLoaded, setPrefsLoaded] = useState(false);
   const cameraStarted = useRef(false);
   useEffect(() => {
+    // Wait for the stored choice: starting the camera first and stopping it a
+    // moment later would open and release the webcam on every launch with
+    // tracking off.
+    if (!prefsLoaded) return;
     if (cameraStarted.current) return;
+    if (!stateRef.current.gestureTrackingEnabled) {
+      setCamera('off');
+      return;
+    }
     cameraStarted.current = true;
     // Starting the service is all this does. Arming is owned by the main
     // process, which consults the live `gestureArmedByDefault` preference on
@@ -743,16 +845,23 @@ export function App() {
         setState((s) => ({ ...s, error: { code: 'camera', message: result.message, at: Date.now() } }));
       }
     })().catch(() => setCamera('failed'));
-  }, []);
+  }, [prefsLoaded]);
 
   useEffect(() => {
     const off = on('orbit:ev-gesture-state', ({ state, error }) => {
       if (state === 'running') {
         setCamera('live');
+        // Tracking was turned on somewhere (this page, or the service
+        // recovering): the box must not stay unticked.
+        setState((cur) =>
+          cur.gestureTrackingEnabled ? cur : { ...cur, gestureTrackingEnabled: true },
+        );
         // Arming is owned by the main process, which consults the live
         // `gestureArmedByDefault` preference. Do not re-arm here: a stale
         // startup value would undo a disarm the moment the camera restarted.
-      } else if (state === 'starting') setCamera('starting');
+      } else if (state === 'starting') {
+        setCamera('starting');
+      }
       else if (state === 'failed') {
         setCamera('failed');
         // Surface the service's own reason. The Gestures page can only say
@@ -771,18 +880,28 @@ export function App() {
     return off;
   }, []);
 
+  const setActiveReceiver = useCallback((receiverId: string | null) => {
+    setState((s) => ({ ...s, activeReceiverId: receiverId }));
+  }, []);
+
   const shared: SharedProps = {
     state,
     setState,
     refreshSources,
     stopSession,
     setActiveSource,
+    setActiveReceiver,
     returnPanel,
     camera,
   };
 
   return (
     <div className="app">
+      {camera === 'starting' ? (
+        <div className="app-boot-pill">
+          <CameraBoot compact />
+        </div>
+      ) : null}
       <Sidebar
         page={page}
         onNavigate={setPage}
@@ -825,9 +944,10 @@ export function App() {
 export interface SharedProps {
   state: AppState;
   setState: React.Dispatch<React.SetStateAction<AppState>>;
-  refreshSources: () => Promise<WindowSource[]>;
+  refreshSources: (fresh?: boolean) => Promise<WindowSource[]>;
   stopSession: () => Promise<void>;
   setActiveSource: (sourceId: string) => Promise<void>;
+  setActiveReceiver: (receiverId: string | null) => void;
   returnPanel: (panelId: string) => Promise<void>;
   /** Real gesture-service state, independent of whether an iPad is connected. */
   camera: 'starting' | 'live' | 'off' | 'failed';

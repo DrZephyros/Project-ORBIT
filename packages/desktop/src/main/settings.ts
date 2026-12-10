@@ -19,9 +19,21 @@ export interface Preferences {
   /** Caption/voice guidance shown before first session. */
   onboardingComplete: boolean;
   /**
+   * Run the camera and the landmark tracker at all.
+   *
+   * The Gestures page shows this as "Enable tracking". It is separate from
+   * arming so the two states the user asked for are both expressible: tracking
+   * with gestures off (skeleton and diagnostics live, the hand does nothing),
+   * and no tracking at all (camera released).
+   */
+  gestureTrackingEnabled: boolean;
+  /**
    * Arm gesture control as soon as the camera comes up, instead of waiting for
    * an explicit arm. Default true: gesture detection is useful on its own and
    * nothing sends a gesture anywhere until a session exists.
+   *
+   * Also what the "Enable gestures" box writes, and what a held peace sign
+   * flips (in the service, mirrored here by the main process).
    */
   gestureArmedByDefault: boolean;
   /**
@@ -38,6 +50,7 @@ const DEFAULTS: Preferences = {
   voiceProvider: 'none',
   retainTranscripts: false,
   onboardingComplete: false,
+  gestureTrackingEnabled: true,
   gestureArmedByDefault: true,
   systemPointer: true,
 };
@@ -52,7 +65,7 @@ const DEFAULTS: Preferences = {
  * was discarded by the unarmed state machine — reported by users as "movement
  * works but clicking does nothing".
  */
-const SETTINGS_VERSION = 2;
+const SETTINGS_VERSION = 4;
 
 interface Store {
   version: number;
@@ -85,6 +98,22 @@ export class Settings {
     if (version < 2) {
       // No UI existed to turn this off before v2, so adopt the new default once.
       prefs.gestureArmedByDefault = true;
+    }
+    if (version < 3) {
+      // v3 replaces "Control the real Windows pointer" with "Enable gestures".
+      // That box is gone, so a stored `false` would leave every gesture doing
+      // nothing with no switch left to undo it - the exact "movement works but
+      // nothing happens" trap v2 already had to dig itself out of.
+      prefs.systemPointer = true;
+      prefs.gestureTrackingEnabled = true;
+    }
+    if (version < 4) {
+      // A failed camera start used to write `gestureTrackingEnabled = false` to
+      // disk (the Gestures page reverted the box on failure). The next launch
+      // then skipped the service entirely, so the camera looked broken and the
+      // switch could not turn it back on while the camera was still held.
+      // Tracking is the default, so recover that state once.
+      prefs.gestureTrackingEnabled = true;
     }
 
     this.data = {

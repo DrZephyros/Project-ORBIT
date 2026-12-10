@@ -410,9 +410,9 @@ export type ClientMessage =
   | { t: 'desktop.session.stop' }
   | { t: 'desktop.sources'; sources: SourceCatalog }
   | { t: 'desktop.workspace'; state: WorkspaceState }
-  | { t: 'desktop.offer'; offer: SignalDescription; panelId: string }
-  | { t: 'desktop.ice'; candidate: IceCandidatePayload; panelId: string }
-  | { t: 'desktop.stream.stop'; panelId: string }
+  | { t: 'desktop.offer'; offer: SignalDescription; panelId: string; deviceId?: string }
+  | { t: 'desktop.ice'; candidate: IceCandidatePayload; panelId: string; deviceId?: string }
+  | { t: 'desktop.stream.stop'; panelId: string; deviceId?: string }
   | { t: 'desktop.pointer'; pointer: HandPointer }
   | { t: 'desktop.pointer.click'; pointer: HandPointer }
   | { t: 'desktop.pointer.down'; pointer: HandPointer }
@@ -447,7 +447,9 @@ export type ErrorCode =
   | 'rate-limited'
   | 'not-supported'
   /** Too many wrong attempts against one pairing code; a new code is needed. */
-  | 'locked';
+  | 'locked'
+  /** Both receiver slots are already taken. */
+  | 'session-full';
 
 /** Every code the server can send, so the receiver can handle all of them. */
 const ERROR_CODES: ReadonlySet<string> = new Set<ErrorCode>([
@@ -461,6 +463,7 @@ const ERROR_CODES: ReadonlySet<string> = new Set<ErrorCode>([
   'rate-limited',
   'not-supported',
   'locked',
+  'session-full',
 ]);
 
 export function isErrorCode(value: unknown): value is ErrorCode {

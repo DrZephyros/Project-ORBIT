@@ -119,12 +119,14 @@ const FIST_LOST_GRACE_MS = 600;
 // "it goes where I put my hand". Matched to the laptop's pair, slightly lower on
 // X: the iPad is held closer to the body, so the same arm sweep covers more of
 // its camera frame.
-const GAIN_X = 3.1;
-const GAIN_Y = 3.4;
-// More gain means a noisier signal, so the smoothing stays. Lower than the
-// laptop's 0.30 because a heavier hand jitters far more than a pointing finger,
-// and this is a finger-free pose by definition.
-const SMOOTHING = 0.45;
+const GAIN_X = 4.2;
+const GAIN_Y = 4.4;
+// More gain means a noisier signal, so some smoothing stays - but less than
+// before. At 0.45 the cursor needed about four camera frames to cover 90% of a
+// move, which is most of the felt latency on top of the model. The dead zone
+// already handles a still hand, so 0.65 keeps the cursor responsive without
+// bringing back the shimmer.
+const SMOOTHING = 0.65;
 // A genuine jump guard, not a governor. Raised in step with the gain: at 0.85
 // with 3.1x amplification, an ordinary fast sweep looks like a glitch and was
 // being discarded, which froze the cursor mid-sweep.

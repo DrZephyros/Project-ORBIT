@@ -108,7 +108,12 @@ const PAGE = `<!doctype html>
     label.textContent = 'LEFT HAND CLOSED';
     sub.textContent = wording;
     var p = Math.max(-1, Math.min(1, progress || 0));
-    var width = Math.abs(p) * 100;
+    // The track is split at its middle: each direction gets half of it. Using
+    // the full 100% here made a 50% slide fill the whole right (or left) half,
+    // so the bar looked complete while the gesture was only halfway to the
+    // commit threshold — the reported "I still have to push after the bar is
+    // full". Half the track is the honest scale.
+    var width = Math.abs(p) * 50;
     fill.style.width = width + '%';
     // Fill from the middle outwards, in the direction of travel.
     fill.style.left = p >= 0 ? '50%' : (50 - width) + '%';
@@ -125,12 +130,25 @@ const PAGE = `<!doctype html>
     flashTimer = setTimeout(function () { root.className = ''; }, ${FLASH_MS});
   }
 
+  /* The left-hand window switcher has no cursor of its own, so this is the only
+     place that can say "yes, the pinch was seen" before anything has switched. */
+  function pinch(on) {
+    if (flashTimer) { clearTimeout(flashTimer); flashTimer = null; }
+    root.className = on ? 'on' : '';
+    if (!on) return;
+    label.textContent = 'THREE-FINGER PINCH';
+    sub.textContent = 'slide sideways to switch windows';
+    fill.style.width = '0%';
+    fill.style.left = '50%';
+    fill.style.right = 'auto';
+  }
+
   function hide() {
     if (flashTimer) return;
     root.className = '';
   }
 
-  window.hud = { slide: slide, flash: flash, hide: hide };
+  window.hud = { slide: slide, flash: flash, hide: hide, pinch: pinch };
   hide();
 </script>
 </body>
@@ -144,8 +162,21 @@ class GestureHud {
   /** Last values sent, so identical frames are not re-sent at 30 Hz. */
   private lastClosed = false;
   private lastStep = 99;
+  /** Whether the overlay is currently showing the three-finger pinch. */
+  private pinching = false;
   private lastFlash = { text: '', at: 0 };
   private hideTimer: NodeJS.Timeout | null = null;
+  /**
+   * The draw that was requested while the overlay page was still loading.
+   *
+   * The window is created lazily, on the first gesture that needs it, so the
+   * very first `run()` always lands before `did-finish-load` and used to be
+   * dropped. For the left fist that did not matter much (its progress keeps
+   * changing), but the pinch pill is static: the first draw was lost, the
+   * `pinching` flag said it had already been sent, and the feedback the gesture
+   * exists to give never appeared.
+   */
+  private pendingScript: string | null = null;
 
   /**
    * Show how far the left fist has slid toward the next screen.
@@ -154,6 +185,9 @@ class GestureHud {
    * the state or the rounded progress actually changed.
    */
   leftHand(closed: boolean, progress: number): void {
+    // The pinch pill owns the overlay while it is visible; the fist state is
+    // false during the pinch anyway, and letting this path run would hide it.
+    if (this.pinching) return;
     if (!closed) {
       if (!this.showing) return;
       this.showing = false;
@@ -182,6 +216,33 @@ class GestureHud {
     );
   }
 
+  /**
+   * Show that the left-hand three-finger pinch is being seen.
+   *
+   * The pinch has no cursor and no visible result until the shell's switcher
+   * opens, so a pose that is *not* recognised is indistinguishable from one that
+   * is. This is the feedback that was missing when the gesture "did nothing".
+   */
+  leftHandPinch(active: boolean): void {
+    if (active) {
+      if (this.hideTimer) {
+        clearTimeout(this.hideTimer);
+        this.hideTimer = null;
+      }
+      this.showing = true;
+      this.lastClosed = false;
+      this.lastStep = 99;
+      if (this.pinching) return;
+      this.pinching = true;
+      this.run('window.hud && hud.pinch(true)');
+      return;
+    }
+    if (!this.pinching) return;
+    this.pinching = false;
+    this.showing = false;
+    this.run('window.hud && hud.hide()');
+  }
+
   /** Announce a committed change: a desktop moved, or a cast window paged. */
   flash(text: string, detail: string): void {
     const now = Date.now();
@@ -190,6 +251,7 @@ class GestureHud {
     if (this.lastFlash.text === text && now - this.lastFlash.at < 400) return;
     this.lastFlash = { text, at: now };
     this.showing = false;
+    this.pinching = false;
     this.lastClosed = false;
     this.lastStep = 99;
     this.run(`window.hud && hud.flash(${JSON.stringify(text)}, ${JSON.stringify(detail)})`);
@@ -204,6 +266,8 @@ class GestureHud {
     this.win = null;
     this.loaded = false;
     this.showing = false;
+    this.pinching = false;
+    this.pendingScript = null;
     if (win && !win.isDestroyed()) win.destroy();
   }
 
@@ -215,7 +279,11 @@ class GestureHud {
   private run(script: string): void {
     const win = this.ensure();
     if (!win) return;
-    if (!this.loaded) return;
+    if (!this.loaded) {
+      // Keep only the newest intent; it is drawn once the page is ready.
+      this.pendingScript = script;
+      return;
+    }
     win.webContents.executeJavaScript(script, true).catch(() => undefined);
   }
 
@@ -256,6 +324,10 @@ class GestureHud {
       void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(PAGE)}`);
       win.webContents.once('did-finish-load', () => {
         this.loaded = true;
+        // Draw whatever was requested while the page was loading.
+        const pending = this.pendingScript;
+        this.pendingScript = null;
+        if (pending) this.run(pending);
       });
       win.once('ready-to-show', () => win.showInactive());
       win.on('closed', () => {

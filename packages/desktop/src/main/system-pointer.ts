@@ -13,8 +13,9 @@
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { mkdirSync, writeFileSync, existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { holdWhilePressed } from './click-hold.js';
 import { log } from './log.js';
 
 /**
@@ -74,6 +75,9 @@ public static class OrbitMouse {
 
   [DllImport("user32.dll")]
   public static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
+
+  [DllImport("user32.dll", SetLastError = true)]
+  public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
   [DllImport("user32.dll", SetLastError = true)]
   public static extern IntPtr SendMessageTimeout(
@@ -141,6 +145,10 @@ public static class OrbitMouse {
   public const uint MOUSEEVENTF_WHEEL = 0x0800;
   public const uint KEYEVENTF_KEYUP = 0x0002;
   public const byte VK_LWIN = 0x5B;
+  public const byte VK_MENU = 0x12;
+  // VK_TAB and VK_SHIFT already exist further down the class (the named-key
+  // block), and C# rejects a second definition - which made the whole helper
+  // fail to compile, taking every pointer gesture with it.
   public const byte VK_CONTROL = 0x11;
   public const byte VK_LEFT = 0x25;
   public const byte VK_RIGHT = 0x27;
@@ -160,6 +168,56 @@ public static class OrbitMouse {
    * arrow and always released, even if the arrow send fails, so a stuck Windows
    * key cannot swallow the user's next shortcut.
    */
+  // -- window switcher (Alt+Tab held open) ---------------------------------
+  //
+  // The shell's own switcher is used rather than an imitation of it: it already
+  // lists every window in the order the user knows, it draws itself, and letting
+  // go of Alt activates the highlighted window. All this has to do is hold Alt and
+  // tap Tab, which is exactly what a person does.
+
+  /** Open the switcher: Alt down, then one Tab. */
+  public static void CycleBegin() {
+    keybd_event(VK_MENU, 0, 0, UIntPtr.Zero);
+    keybd_event(VK_TAB, 0, 0, UIntPtr.Zero);
+    keybd_event(VK_TAB, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+  }
+
+  /**
+   * Move the highlight one step. Backward wraps a Tab in Shift.
+   *
+   * axis == 0 is the row the switcher opens on (Tab / Shift+Tab). Anything else is
+   * a *row* move, Up or Down, because with five or more windows the shell draws
+   * the switcher as a grid and Tab only walks along one row - the second row was
+   * simply unreachable by the gesture:
+   *
+   *   "it works for the first row, I can scroll left and right, but it doesn't
+   *    work on the rows below it. I should be able to move up and down as well."
+   *
+   * The arrows are only sent while Alt is held, so they move the switcher's
+   * highlight rather than the focused window. Verified against the real shell by
+   * tools/switcher-probe.py: with Alt held, Up, Down and Right each activate a
+   * different window.
+   */
+  public static void CycleStep(int direction, int axis) {
+    if (axis != 0) {
+      // The grid grows downwards, so "next row" is Down.
+      byte arrow = direction < 0 ? VK_UP : VK_DOWN;
+      keybd_event(arrow, 0, 0, UIntPtr.Zero);
+      keybd_event(arrow, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+      return;
+    }
+    bool back = direction < 0;
+    if (back) keybd_event(VK_SHIFT, 0, 0, UIntPtr.Zero);
+    keybd_event(VK_TAB, 0, 0, UIntPtr.Zero);
+    keybd_event(VK_TAB, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+    if (back) keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+  }
+
+  /** Commit: release Alt, which activates the highlighted window. */
+  public static void CycleEnd() {
+    keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+  }
+
   public static void Desktop(int direction) {
     byte arrow = direction < 0 ? VK_LEFT : VK_RIGHT;
     keybd_event(VK_LWIN, 0, 0, UIntPtr.Zero);
@@ -412,8 +470,20 @@ public static class OrbitMouse {
     return SetThreadDpiAwarenessContext(new IntPtr(-4)) != IntPtr.Zero;
   }
 
+  // When the pointer last *changed* position, so the press below can tell a fresh
+  // move (hover may not have registered yet) from a pointer that has been resting
+  // on the target for a while.
+  static int lastMoveTicks = 0;
+  static int lastMoveX = -1;
+  static int lastMoveY = -1;
+
   public static void Move(int x, int y) {
     SetCursorPos(x, y);
+    if (x != lastMoveX || y != lastMoveY) {
+      lastMoveX = x;
+      lastMoveY = y;
+      lastMoveTicks = Environment.TickCount;
+    }
   }
 
   public static void Down() {
@@ -433,7 +503,17 @@ public static class OrbitMouse {
     // A short pause between the move and the press is enough for the hover to
     // land. It is invisible during a normal click and is the difference between
     // the taskbar responding every time and almost never.
-    System.Threading.Thread.Sleep(25);
+    //
+    // Only when the pointer has just moved, though. Reported: "when I use the
+    // pinch to click, sometimes it just momentarily freezes." The cursor is held
+    // still while the button is down - that is what keeps the click on the target
+    // - so every millisecond spent in this helper is a millisecond of a frozen
+    // pointer. A hand that has settled before pinching sends the same position it
+    // was already at, the hover is long since registered, and the wait buys
+    // nothing.
+    if (Environment.TickCount - lastMoveTicks < 200) {
+      System.Threading.Thread.Sleep(25);
+    }
     mouse_event(LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
   }
 
@@ -461,10 +541,30 @@ public static class OrbitMouse {
     Up();
   }
 
-  /** One notch is 120 units; a positive value scrolls up (away from the user). */
-  public static void Wheel(int notches) {
-    if (notches == 0) return;
-    int delta = notches * 120;
+  /**
+   * Turn the wheel by delta Windows units. One detent is 120; a positive value
+   * scrolls up (away from the user).
+   *
+   * Reported: "I tried scrolling on instagram website, it wasn't smooth at all."
+   * Two things were wrong with the old implementation, and both are visible here.
+   *
+   * The delta was always a whole detent. notches * 120 meant the page could not
+   * move by less than a detent - about 100 px in Chrome - however slowly the hand
+   * travelled. Windows defines WHEEL_DELTA = 120 as one detent, but the message
+   * carries a signed delta and applications scale the scroll by delta / 120, so a
+   * smaller number is a smaller scroll. The service now sends the fractional
+   * remainder, one message per frame, the way a trackpad does.
+   *
+   * The message was sent synchronously. SendMessageTimeout blocks the caller
+   * until the target window has processed the message - and Chrome's wheel
+   * handling includes a scroll animation, so on a page like Instagram's feed that
+   * is tens of milliseconds per notch. The helper loop is serial, so while it
+   * waited the cursor stopped: scrolling anywhere made the whole pointer stutter.
+   * PostMessage queues the wheel and returns immediately; the wheel still
+   * arrives, just after the helper has moved on.
+   */
+  public static void Wheel(int delta, uint ownPid) {
+    if (delta == 0) return;
 
     // mouse_event delivers the wheel to the window with keyboard focus. While
     // the user watches the Gestures page that is ORBIT, so the wheel turned but
@@ -482,28 +582,44 @@ public static class OrbitMouse {
     if (GetCursorPos(out p)) {
       IntPtr child = WindowFromPoint(p);
       IntPtr root = child == IntPtr.Zero ? IntPtr.Zero : GetAncestor(child, 2);
+      // The pointer is frozen where the hand left it while the wheel turns, and
+      // that spot is very often over ORBIT's own window - the preview panel where
+      // the user watches their hand. Scrolling that is useless: the page they are
+      // driving is whatever is in front. So a pointer over our own process sends
+      // the wheel to the foreground window instead.
+      if (root != IntPtr.Zero && ownPid != 0) {
+        uint owner;
+        GetWindowThreadProcessId(root, out owner);
+        if (owner == ownPid) root = GetForegroundWindow();
+      }
       if (root != IntPtr.Zero) {
         // HIWORD of wParam is the signed wheel delta; LOWORD is key state.
         IntPtr wParam = new IntPtr(unchecked((int)((uint)delta << 16)));
         IntPtr lParam = new IntPtr(unchecked((p.Y << 16) | (p.X & 0xFFFF)));
-        IntPtr result;
-        // Bounded: a hung app must not stall the pointer helper.
-        IntPtr ok = SendMessageTimeout(root, 0x020A, wParam, lParam, 0x0002 | 0x0001, 100, out result);
-        if (ok != IntPtr.Zero) return;
+        // Posted, not sent: a page that is mid-animation must not hold up the
+        // pointer helper. If the post itself fails - an elevated window, a
+        // window belonging to another session, a handle that just died - fall
+        // through to the synthetic wheel rather than dropping the scroll.
+        if (PostMessage(root, 0x020A, wParam, lParam)) return;
       }
     }
 
     mouse_event(MOUSEEVENTF_WHEEL, 0, 0, unchecked((uint)delta), UIntPtr.Zero);
   }
 
-  public static bool IsCandidate(IntPtr h, uint ownPid) {
+  public static bool IsCandidate(IntPtr h, uint ownPid, IntPtr allow) {
     if (h == IntPtr.Zero || !IsWindowVisible(h) || IsIconic(h)) return false;
     // A titled, reasonably sized top-level window. This skips tooltips, the
     // desktop, and the invisible helper windows every app creates.
     if (GetWindowTextLength(h) == 0) return false;
     uint pid;
     GetWindowThreadProcessId(h, out pid);
-    if (pid == ownPid) return false;
+    // Our own windows are skipped, with one exception: the app's main window can
+    // be picked up and moved like any other. Reported: "whenever I try to grab the
+    // project orbit window with my right hand, it does nothing" - the exclusion was
+    // there to keep the click-through overlays from being grabbed, and it took the
+    // main window with them.
+    if (pid == ownPid && h != allow) return false;
     RECT r;
     if (!GetWindowRect(h, out r)) return false;
     if ((r.Right - r.Left) < 120 || (r.Bottom - r.Top) < 80) return false;
@@ -511,25 +627,72 @@ public static class OrbitMouse {
   }
 
   /** The topmost visible, titled window that is not one of our own. */
-  public static IntPtr FindForeign(uint ownPid) {
+  public static IntPtr FindForeign(uint ownPid, IntPtr allow) {
     IntPtr found = IntPtr.Zero;
     EnumWindows(delegate(IntPtr h, IntPtr l) {
-      if (!IsCandidate(h, ownPid)) return true;
+      if (!IsCandidate(h, ownPid, allow)) return true;
       found = h;
       return false;
     }, IntPtr.Zero);
     return found;
   }
 
+  /** How many real, visible top-level windows are open (ORBIT excluded). */
+  public static int Count(uint ownPid, IntPtr allow) {
+    int count = 0;
+    EnumWindows(delegate(IntPtr h, IntPtr l) {
+      if (IsCandidate(h, ownPid, allow)) count++;
+      return true;
+    }, IntPtr.Zero);
+    return count;
+  }
+
   /**
-   * Pick the window to move. The foreground window is the natural target. When
-   * ORBIT itself is focused — which is exactly what happens while the user is
-   * watching the Gestures page — fall back to the topmost other window so the
-   * gesture still has something to grab.
+   * Pick the window to move.
+   *
+   * The window **under the cursor** first, because the cursor is bound to the
+   * user's right hand: pointing is how they choose, and a grab that ignored the
+   * pointer picked whatever happened to be focused instead.
+   *
+   * Reported: "window grabbing is very buggy ... especially when multiple
+   * windows are open." It was: this used to return GetForegroundWindow(), and
+   * when ORBIT was focused - which it is while the user tests on the Gestures
+   * page - it fell back to FindForeign, the *topmost* window in Z-order. So
+   * with several windows open the fist picked the frontmost one rather than the
+   * one being aimed at, and with ORBIT focused it always picked the same
+   * arbitrary window. Two fall-backs remain for the cases where no window is
+   * under the pointer: the desktop, the taskbar, and our own click-through
+   * overlays.
    */
-  public static WindowInfo Grab(uint ownPid) {
-    IntPtr h = GetForegroundWindow();
-    if (!IsCandidate(h, ownPid)) h = FindForeign(ownPid);
+  public static WindowInfo Grab(uint ownPid, IntPtr allow, int cx, int cy) {
+    IntPtr h = IntPtr.Zero;
+
+    // 1. Whatever the hand is pointing at.
+    //
+    // The point is passed in, not read from the physical mouse. ORBIT already
+    // knows where the hand is - it is driving the cursor - and the real mouse may
+    // have been moved a moment ago, so reading GetCursorPos here would grab the
+    // window the mouse is over rather than the one being aimed at.
+    POINT p;
+    bool havePoint = cx >= 0 && cy >= 0;
+    if (!havePoint) {
+      havePoint = GetCursorPos(out p);
+    } else {
+      p.X = cx;
+      p.Y = cy;
+    }
+    if (havePoint) {
+      IntPtr child = WindowFromPoint(p);
+      IntPtr root = child == IntPtr.Zero ? IntPtr.Zero : GetAncestor(child, 2);
+      if (IsCandidate(root, ownPid, allow)) h = root;
+    }
+
+    // 2. The focused window, 3. the topmost window of another app.
+    if (h == IntPtr.Zero) {
+      IntPtr fg = GetForegroundWindow();
+      if (IsCandidate(fg, ownPid, allow)) h = fg;
+    }
+    if (h == IntPtr.Zero) h = FindForeign(ownPid, allow);
     if (h == IntPtr.Zero) return null;
 
     bool zoomed = IsZoomed(h);
@@ -571,6 +734,16 @@ public static class OrbitMouse {
 
   public static void ReleaseTarget() {
     Target = IntPtr.Zero;
+  }
+
+  /** Put a window back to full screen by handle. Used after a hand-off. */
+  public static void MaximizeById(IntPtr h) {
+    if (IsWindow(h)) ShowWindow(h, 3);
+  }
+
+  /** Hide a window in the taskbar while the iPad is showing it. */
+  public static void MinimizeById(IntPtr h) {
+    if (IsWindow(h)) ShowWindow(h, 6);
   }
 }
 "@
@@ -630,6 +803,61 @@ while ($true) {
     } catch {
       [Console]::Error.WriteLine('ORBIT pointer helper: pin failed: ' + $_)
     }
+    continue
+  }
+  if ($line.StartsWith('MAX ')) {
+    try {
+      [OrbitMouse]::MaximizeById([IntPtr][int64]$line.Substring(4).Trim())
+    } catch {
+      [Console]::Error.WriteLine('ORBIT pointer helper: maximize failed: ' + $_)
+    }
+    continue
+  }
+  if ($line.StartsWith('MIN ')) {
+    try {
+      [OrbitMouse]::MinimizeById([IntPtr][int64]$line.Substring(4).Trim())
+    } catch {
+      [Console]::Error.WriteLine('ORBIT pointer helper: minimize failed: ' + $_)
+    }
+    continue
+  }
+  if ($line -eq 'A') {
+    try {
+      [OrbitMouse]::CycleBegin()
+    } catch {
+      [Console]::Error.WriteLine('ORBIT pointer helper: switcher open failed: ' + $_)
+    }
+    continue
+  }
+  if ($line.StartsWith('J ')) {
+    try {
+      # "J <direction> [axis]": axis 1 steps a row with Up/Down instead of Tab.
+      $parts = $line.Substring(2).Trim().Split()
+      $step = [int]$parts[0]
+      $axis = if ($parts.Length -gt 1) { [int]$parts[1] } else { 0 }
+      [OrbitMouse]::CycleStep($step, $axis)
+    } catch {
+      [Console]::Error.WriteLine('ORBIT pointer helper: switcher step failed: ' + $_)
+    }
+    continue
+  }
+  if ($line -eq 'N') {
+    try {
+      [OrbitMouse]::CycleEnd()
+    } catch {
+      [Console]::Error.WriteLine('ORBIT pointer helper: switcher close failed: ' + $_)
+    }
+    continue
+  }
+  if ($line.StartsWith('COUNT ')) {
+    try {
+      $own = [uint32]$line.Substring(6).Trim()
+      $n = [OrbitMouse]::Count($own, [IntPtr]::Zero)
+      [Console]::Out.WriteLine('COUNT ' + $n)
+    } catch {
+      [Console]::Out.WriteLine('COUNT 0')
+    }
+    [Console]::Out.Flush()
     continue
   }
   if ($line.StartsWith('B ')) {
@@ -702,8 +930,12 @@ while ($true) {
   if ($line.StartsWith('S ')) {
     $parts = $line.Substring(2).Split(' ')
     if ($parts.Length -ge 1) {
+      # The optional second field is our own pid, used to redirect a wheel aimed
+      # at ORBIT's own window to the foreground one.
+      $own = 0
+      if ($parts.Length -ge 2) { [void][uint32]::TryParse($parts[1], [ref]$own) }
       try {
-        [OrbitMouse]::Wheel([int]$parts[0])
+        [OrbitMouse]::Wheel([int]$parts[0], [uint32]$own)
       } catch {
         # Never swallow this silently: a missing method here once meant every
         # scroll command did nothing while the helper stayed healthy.
@@ -714,10 +946,24 @@ while ($true) {
   }
   if ($line.StartsWith('G ')) {
     $ownPid = [uint32]0
+    $allow = [IntPtr]::Zero
+    $cx = -1
+    $cy = -1
     try {
-      $ownPid = [uint32]$line.Substring(2).Trim()
+      $parts = $line.Substring(2).Trim().Split(' ')
+      $ownPid = [uint32]$parts[0]
+      # The second argument is the one window of ours that may be grabbed.
+      if ($parts.Length -ge 2 -and $parts[1].Length -gt 0) {
+        $allow = [IntPtr][int64]$parts[1]
+      }
+      # Optional screen point the hand is pointing at; the grab prefers it over
+      # wherever the physical mouse happens to be.
+      if ($parts.Length -ge 4) {
+        $cx = [int]$parts[2]
+        $cy = [int]$parts[3]
+      }
     } catch { }
-    $info = [OrbitMouse]::Grab($ownPid)
+    $info = [OrbitMouse]::Grab($ownPid, $allow, $cx, $cy)
     if ($null -eq $info) {
       [Console]::Out.WriteLine('NOWINDOW')
     } else {
@@ -740,6 +986,34 @@ while ($true) {
 `;
 
 const SPAWN_READY_TIMEOUT_MS = 4000;
+
+/**
+ * Which shell runs the pointer helper.
+ *
+ * `powershell.exe` used to be spawned by name, which relies on it being on the
+ * PATH. On Windows 11 24H2 and later Windows PowerShell is an optional feature
+ * that can be removed, and `pwsh` is a separate install; when neither resolves,
+ * every pointer gesture silently did nothing. Resolve the absolute path first
+ * and fall back to PowerShell 7.
+ */
+let shellPath: string | null = null;
+function resolveShell(): string {
+  if (shellPath) return shellPath;
+  const systemRoot = process.env.SystemRoot ?? 'C:\\Windows';
+  const candidates = [
+    join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    'powershell.exe',
+    'pwsh.exe',
+  ];
+  for (const candidate of candidates) {
+    if (!candidate.includes('\\') || existsSync(candidate)) {
+      shellPath = candidate;
+      return candidate;
+    }
+  }
+  shellPath = 'powershell.exe';
+  return shellPath;
+}
 
 /**
  * How far the real cursor may travel while the left button is down before the
@@ -796,9 +1070,22 @@ export class SystemPointer {
   private last = { x: Number.NaN, y: Number.NaN };
   /** True while we have sent a mouse-down that has not been matched by an up. */
   private pressed = false;
+  /** True while the shell's window switcher is being held open with Alt. */
+  private cycling = false;
   /** Where the cursor was when the current press started. */
   private pressPoint: { x: number; y: number } | null = null;
   private pressedAt = 0;
+  /** Pending mouse-down, held back so Windows sees the hover first. */
+  private pressTimer: NodeJS.Timeout | null = null;
+  /**
+   * A press that started on the taskbar.
+   *
+   * Dragging a taskbar button is not a normal window drag: the shell takes the
+   * mouse capture and can leave the desktop in a jump-list/task-view state where
+   * later synthetic presses appear to do nothing. Keep the pointer on the button
+   * until release, so the gesture is a click even if the hand moves.
+   */
+  private taskbarPress = false;
   /** Set once a press has moved far enough to be a real drag. */
   private dragging = false;
   /** Throttle for the "helper backlog" warning. */
@@ -807,6 +1094,7 @@ export class SystemPointer {
   private grabResolve: ((target: WindowTarget | null) => void) | null = null;
   /** Answers to `B` commands, in the order the helper was asked. */
   private boundsQueue: ((rect: WindowRect | null) => void)[] = [];
+  private countResolve: ((count: number | null) => void) | null = null;
   private textFieldResolve: ((focused: boolean) => void) | null = null;
 
   constructor(private readonly scriptPath: string) {}
@@ -825,51 +1113,88 @@ export class SystemPointer {
    */
   move(x: number, y: number): void {
     if (!this.supported || !Number.isFinite(x) || !Number.isFinite(y)) return;
-    const px = Math.round(x);
-    const py = Math.round(y);
-    if (px === this.last.x && py === this.last.y) return;
 
-    // While a press is held, a little movement is the hand shaking, not a drag.
-    // Ignoring it keeps a pinch-click a click: the cursor stays on the icon (or
-    // button, or menu item) it was pressed on until the user really moves.
-    if (this.pressed && !this.dragging && this.pressPoint) {
-      const dx = px - this.pressPoint.x;
-      const dy = py - this.pressPoint.y;
-      const distance = Math.hypot(dx, dy);
-      const settling = Date.now() - this.pressedAt < CLICK_SETTLE_MS;
-      const limit = settling ? CLICK_SETTLE_PX : DRAG_THRESHOLD_PX;
-      if (distance < limit) return;
-      this.dragging = true;
-      log.debug('pointer', 'Press became a drag.', { from: this.pressPoint, to: { x: px, y: py } });
+    // While a press is held, the cursor is *kept* on the press point rather than
+    // frozen there.
+    //
+    // Ignoring the movement entirely left a dead pointer for up to ~250 ms after
+    // every click - "whenever I click, everything momentarily freezes". A click
+    // stays a click as long as the button-up lands on the control the button-down
+    // hit, so the cursor may follow the hand inside a tremor's distance of the
+    // press point. Anything further is a drag and is sent unclamped.
+    let px = Math.round(x);
+    let py = Math.round(y);
+    if (this.taskbarPress && this.pressPoint) {
+      // A click, not a drag. See `taskbarPress`.
+      px = this.pressPoint.x;
+      py = this.pressPoint.y;
+    } else if (this.pressed && !this.dragging && this.pressPoint) {
+      const held = holdWhilePressed(
+        { x: px, y: py },
+        this.pressPoint,
+        {
+          settling: Date.now() - this.pressedAt < CLICK_SETTLE_MS,
+          settleLimitPx: CLICK_SETTLE_PX,
+          dragLimitPx: DRAG_THRESHOLD_PX,
+        },
+      );
+      if (held.dragging) {
+        this.dragging = true;
+        log.debug('pointer', 'Press became a drag.', {
+          from: this.pressPoint,
+          to: { x: px, y: py },
+        });
+      }
+      px = Math.round(held.x);
+      py = Math.round(held.y);
     }
+
+    if (px === this.last.x && py === this.last.y) return;
 
     this.last = { x: px, y: py };
     this.send(`M ${px} ${py}`);
   }
 
   /** Put the pointer at a physical pixel position and hold the left button. */
-  press(x: number, y: number): void {
+  press(x: number, y: number, lockToPoint = false): void {
     if (!this.supported) return;
     if (Number.isFinite(x) && Number.isFinite(y)) {
       const px = Math.round(x);
       const py = Math.round(y);
       this.last = { x: px, y: py };
       this.pressPoint = { x: px, y: py };
+      this.taskbarPress = lockToPoint;
       this.send(`M ${px} ${py}`);
     }
     if (this.pressed) return;
     this.pressed = true;
     this.pressedAt = Date.now();
     this.dragging = false;
-    this.send('D');
+    // The taskbar (and several shell flyouts) only accepts a press after the
+    // pointer has been seen hovering over the button. Sending `M` and `D` in
+    // the same message turn meant the cursor moved and the button went down in
+    // one frame: clicks worked on ordinary windows but a taskbar icon only lit
+    // up and never opened. `C` has always held 25 ms for this reason; a held
+    // press gets the same hover time.
+    if (this.pressTimer) clearTimeout(this.pressTimer);
+    this.pressTimer = setTimeout(() => {
+      this.pressTimer = null;
+      if (this.pressed) this.send('D');
+    }, 24);
+    this.pressTimer.unref?.();
   }
 
   /** Release the left button. Safe to call when it is already up. */
   release(): void {
     if (!this.pressed) return;
+    if (this.pressTimer) {
+      clearTimeout(this.pressTimer);
+      this.pressTimer = null;
+    }
     this.pressed = false;
     this.pressPoint = null;
     this.dragging = false;
+    this.taskbarPress = false;
     this.send('U');
   }
 
@@ -898,14 +1223,19 @@ export class SystemPointer {
   }
 
   /**
-   * Turn the real mouse wheel. Positive notches scroll up, matching Windows'
-   * `MOUSEEVENTF_WHEEL` convention.
+   * Turn the real mouse wheel by `delta` Windows units (120 = one detent, which
+   * is three lines). Positive scrolls up, matching Windows' convention. Smaller
+   * values are deliberate: see `Wheel` in the helper for why smoothness needs
+   * them.
    */
-  wheel(notches: number): void {
+  wheel(delta: number): void {
     if (!this.supported) return;
-    const n = Math.trunc(notches);
-    if (!Number.isFinite(n) || n === 0) return;
-    this.send(`S ${n}`);
+    const d = Math.trunc(delta);
+    if (!Number.isFinite(d) || d === 0) return;
+    // The pid lets the helper notice that the pointer is sitting over ORBIT's own
+    // window - where it is frozen during a scroll - and aim the wheel at the
+    // foreground window instead.
+    this.send(`S ${d} ${process.pid}`);
   }
 
   /**
@@ -915,6 +1245,42 @@ export class SystemPointer {
   switchDesktop(direction: 1 | -1): void {
     if (!this.supported) return;
     this.send(`K ${direction}`);
+  }
+
+  /**
+   * Open the shell's window switcher, step through it, and commit.
+   *
+   * Sent as three separate commands because the Alt key has to stay down while the
+   * user decides - the whole point is that the switcher holds still and follows
+   * the hand, which cannot be done with a single keystroke.
+   */
+  cycleBegin(): void {
+    if (!this.supported) return;
+    // Re-opening a switcher that is already open would press Alt twice and
+    // make the single matching release ambiguous.
+    if (this.cycling) return;
+    this.cycling = true;
+    this.send('A');
+  }
+
+  /**
+   * Move the switcher's highlight one step; -1 is backwards.
+   *
+   * `axis` 'vertical' steps a *row* (Up/Down). The shell's switcher is a grid as
+   * soon as a few windows are open, and Tab never leaves the top row.
+   */
+  cycleStep(direction: 1 | -1, axis: 'horizontal' | 'vertical' = 'horizontal'): void {
+    if (!this.supported) return;
+    if (!this.cycling) return;
+    this.send(`J ${direction} ${axis === 'vertical' ? 1 : 0}`);
+  }
+
+  /** Release Alt, activating whatever the switcher has highlighted. */
+  cycleEnd(): void {
+    if (!this.supported) return;
+    if (!this.cycling) return;
+    this.cycling = false;
+    this.send('N');
   }
 
   /** Toggle Windows voice typing (Win+H) for the dictation gesture. */
@@ -973,7 +1339,11 @@ export class SystemPointer {
    * itself is focused. `ownerPid` is skipped so a grab never drags ORBIT's own
    * window as a side effect of testing the gesture on the Gestures page.
    */
-  grabWindow(ownerPid: number): Promise<WindowTarget | null> {
+  grabWindow(
+    ownerPid: number,
+    allowHwnd?: string,
+    at?: { x: number; y: number },
+  ): Promise<WindowTarget | null> {
     if (!this.supported) return Promise.resolve(null);
     // Only one grab can be outstanding; a newer one supersedes it.
     const previous = this.grabResolve;
@@ -989,7 +1359,16 @@ export class SystemPointer {
         resolve(target);
       };
       this.grabResolve = finish;
-      this.send(`G ${Math.round(ownerPid)}`);
+      // The second argument is the one window of ours that may be grabbed: the
+      // app's own main window, which the user should be able to drag like any
+      // other. Everything else of ours (the overlays) stays excluded.
+      // The point the hand is pointing at, so the grab does not depend on where
+      // the physical mouse was last left.
+      const point = at ? ` ${Math.round(at.x)} ${Math.round(at.y)}` : '';
+      // The handle slot is always present. Omitting it shifted the point into
+      // the handle position, so the helper set a bogus allowed window and
+      // ignored where the hand was pointing.
+      this.send(`G ${Math.round(ownerPid)} ${allowHwnd ?? 0}${point}`);
       const timer = setTimeout(() => finish(null), 1500);
       timer.unref?.();
     });
@@ -1006,6 +1385,18 @@ export class SystemPointer {
   endWindowMove(): void {
     if (!this.supported) return;
     this.send('E');
+  }
+
+  /** Restore a window to full screen, by handle. */
+  maximizeWindow(hwnd: string): void {
+    if (!this.supported || !/^\d+$/.test(hwnd)) return;
+    this.send(`MAX ${hwnd}`);
+  }
+
+  /** Minimize a window, by handle, once the iPad is showing it. */
+  minimizeWindow(hwnd: string): void {
+    if (!this.supported || !/^\d+$/.test(hwnd)) return;
+    this.send(`MIN ${hwnd}`);
   }
 
   /**
@@ -1034,6 +1425,31 @@ export class SystemPointer {
       }, 700);
       timer.unref?.();
     });
+  }
+
+  /**
+   * How many windows the shell's Alt+Tab switcher will show.
+   *
+   * The gesture maps hand travel to Tab presses. A fixed step that is fine for
+   * four windows needs more hand travel than an arm has for twelve, so the
+   * service scales its step once it knows the count. ORBIT itself is a window in
+   * that switcher and is excluded by `IsCandidate`, hence the +1 here.
+   */
+  windowCount(): Promise<number | null> {
+    if (!this.supported) return Promise.resolve(null);
+    return new Promise<number | null>((resolve) => {
+      let settled = false;
+      const finish = (count: number | null): void => {
+        if (settled) return;
+        settled = true;
+        if (this.countResolve === finish) this.countResolve = null;
+        resolve(count);
+      };
+      this.countResolve = finish;
+      this.send(`COUNT ${process.pid}`);
+      const timer = setTimeout(() => finish(null), 500);
+      timer.unref?.();
+    }).then((count) => (count === null ? null : count + 1));
   }
 
   /** Type literal text into whatever has keyboard focus. */
@@ -1072,6 +1488,13 @@ export class SystemPointer {
     this.pressed = false;
     this.pressPoint = null;
     this.dragging = false;
+    this.taskbarPress = false;
+    if (this.pressTimer) {
+      clearTimeout(this.pressTimer);
+      this.pressTimer = null;
+    }
+    const cycling = this.cycling;
+    this.cycling = false;
     this.pending = [];
     const grab = this.grabResolve;
     this.grabResolve = null;
@@ -1079,12 +1502,17 @@ export class SystemPointer {
     const bounds = this.boundsQueue;
     this.boundsQueue = [];
     for (const resolve of bounds) resolve(null);
+    const countResolve = this.countResolve;
+    this.countResolve = null;
+    countResolve?.(null);
     if (!child) return;
     log.info('pointer', 'Stopping the pointer helper.', { pid: child.pid });
     try {
       // Always send an up before quitting: a helper that exits mid-drag would
-      // leave the left button logically down across the whole desktop.
-      child.stdin.write('U\nE\nQ\n');
+      // leave the left button logically down across the whole desktop. The same
+      // is true of the Alt the window switcher holds - quitting with it down
+      // would leave every later keystroke opening menus.
+      child.stdin.write(`${cycling ? 'N\n' : ''}U\nE\nQ\n`);
     } catch {
       /* already gone */
     }
@@ -1106,6 +1534,13 @@ export class SystemPointer {
    * `W <hwnd> <left> <top> <right> <bottom> <zoomed>`.
    */
   private handleLine(line: string): void {
+    if (line.startsWith('COUNT ')) {
+      const resolve = this.countResolve;
+      this.countResolve = null;
+      const count = Number.parseInt(line.slice('COUNT '.length).trim(), 10);
+      resolve?.(Number.isFinite(count) ? count : null);
+      return;
+    }
     if (line.startsWith('TEXTFIELD ')) {
       const resolve = this.textFieldResolve;
       this.textFieldResolve = null;
@@ -1237,7 +1672,7 @@ export class SystemPointer {
     let child: ChildProcessWithoutNullStreams;
     try {
       child = spawn(
-        'powershell.exe',
+        resolveShell(),
         [
           '-NoLogo',
           '-NoProfile',
@@ -1312,6 +1747,15 @@ export class SystemPointer {
       if (this.child === child) {
         this.child = null;
         this.ready = false;
+      }
+      // The helper owned the Alt key. A helper that dies with the switcher open
+      // would otherwise leave Alt down for the rest of the Windows session, long
+      // after ORBIT is gone, and every later click and keystroke would be
+      // Alt-modified. Re-spawn one just to release it.
+      if (this.cycling) {
+        this.cycling = false;
+        log.warn('pointer', 'Pointer helper exited with the switcher open; releasing Alt.', {});
+        this.send('N');
       }
     });
 

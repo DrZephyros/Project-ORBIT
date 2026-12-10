@@ -6,6 +6,7 @@ Run: python -m pytest services/gestures/tests -q
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import sys
@@ -27,8 +28,6 @@ from orbit_gestures.geometry import (  # noqa: E402
     HAND_PINKY_TIP,
     HAND_THUMB_TIP,
     HAND_WRIST,
-    POINTER_CENTER,
-    POINTER_GAIN,
     Point,
     PointerCalibration,
     PointerSmoother,
@@ -38,13 +37,26 @@ from orbit_gestures.geometry import (  # noqa: E402
     detect_fist,
     detect_mouth_contact,
     detect_pointer,
+    hand_mouth_distance,
     left_fist_closed,
+    left_hand_in_front,
+    left_three_finger_pinch,
+    peace_sign_pose,
+    PinchLatch,
     palm_normal,
+    choose_hand,
+    dedupe_hands,
     pick_hand_index,
     pinch_distance,
-    pointer_anchor,
     face_width,
     finger_curl,
+    FINGER_CHAINS,
+    _closure_curls,
+    FIST_CURL_THRESHOLD,
+    GRAB_CURL_THRESHOLD,
+    POINTER_GAIN,
+    POINTER_POSITION_GAIN_X,
+    hand_width,
     finger_curls,
     finger_curls_3d,
     fist_pose,
@@ -54,13 +66,17 @@ from orbit_gestures.geometry import (  # noqa: E402
     swap_handedness,
     three_finger_pinch,
 )
-from orbit_gestures.machine import GestureConfig, MouthGestureMachine, Phase  # noqa: E402
+from orbit_gestures.machine import (  # noqa: E402
+    WHEEL_UNITS,
+    GestureConfig,
+    MouthGestureMachine,
+    Phase,
+)
 from orbit_gestures.gaze import (  # noqa: E402
     LAPTOP,
     TABLET,
     GazeCalibration,
     GazeRouter,
-    HeadPose,
     head_pose,
 )
 
@@ -89,8 +105,6 @@ def make_hand(tip: Point) -> list[Point]:
     hand[HAND_THUMB_TIP] = Point(tip.x - 0.01, tip.y)
     return hand
 
-
-HAND_WRIST = 0
 
 
 def make_fist(centred_at: Point, closed: bool = True, face_width_units: float = 0.16) -> list[Point]:
@@ -154,6 +168,40 @@ def make_partly_closed_hand(centred_at: Point) -> list[Point]:
     return hand
 
 
+def make_peace_hand(
+    centred_at: Point,
+    index_curl: float = 0.15,
+    middle_curl: float = 0.15,
+    ring_curl: float = 0.60,
+    pinky_curl: float = 0.60,
+) -> list[Point]:
+    """A hand with a chosen curl per finger, for the peace-sign predicate.
+
+    Curl is measured as tip-to-MCP span over the MCP-PIP bone, so each finger is
+    laid out straight up with a span that produces exactly the requested value:
+    span = (1.9 - 1.25 * curl) * bone, with a 0.04 bone. That keeps the fixture
+    independent of the thresholds under test — the numbers below are the pose,
+    not a copy of the detector.
+    """
+    hand = [Point(centred_at.x, centred_at.y + 0.18) for _ in range(21)]
+    hand[HAND_WRIST] = Point(centred_at.x, centred_at.y + 0.18)
+
+    bone = 0.04
+    mcp_y = centred_at.y
+    chains = (
+        (HAND_INDEX_MCP, HAND_INDEX_PIP, HAND_INDEX_TIP, -0.06, index_curl),
+        (HAND_MIDDLE_MCP, 10, HAND_MIDDLE_TIP, -0.02, middle_curl),
+        (13, 14, 16, 0.02, ring_curl),
+        (HAND_PINKY_MCP, 18, HAND_PINKY_TIP, 0.06, pinky_curl),
+    )
+    for mcp_i, pip_i, tip_i, dx, curl in chains:
+        span = (1.9 - 1.25 * curl) * bone
+        hand[mcp_i] = Point(centred_at.x + dx, mcp_y)
+        hand[pip_i] = Point(centred_at.x + dx, mcp_y - bone)
+        hand[tip_i] = Point(centred_at.x + dx, mcp_y - span)
+    return hand
+
+
 def make_anatomical_hand(centred_at: Point, curled: bool = False, pinching: bool = False) -> list[Point]:
     """A hand built with real finger proportions, not just tip/joint distances.
 
@@ -197,12 +245,22 @@ def feed(machine: MouthGestureMachine, t: int, at_mouth: bool = False, in_front:
          hand: bool = True, face: bool = True, distance: float = 0.3, curl: float = 0.9,
          confidence: float = 1.0, pointer=None, pinching: bool = False,
          scrolling: bool = False, left_fist: bool = False,
-         left_pointer=None) -> list:
-    """Call the machine with the full gesture signature."""
+         left_pointer=None, left_three_pinch: bool = False,
+         left_visible: bool | None = None) -> list:
+    """Call the machine with the full gesture signature.
+
+    `left_visible` defaults to whether a left-hand pointer was supplied, which
+    is what the service does: a visible left hand always has an anchor, and a
+    missing one supplies neither. Pass it explicitly to model the hand being in
+    frame but not pinched (a deliberate release).
+    """
+    if left_visible is None:
+        left_visible = left_pointer is not None
     return machine.update(
         t, at_mouth, in_front, hand, face, distance, confidence, curl,
         pointer=pointer, pinching=pinching, scrolling=scrolling,
         left_fist=left_fist, left_pointer=left_pointer,
+        left_three_pinch=left_three_pinch, left_visible=left_visible,
     )
 
 _results: list[tuple[str, bool, str]] = []
@@ -215,6 +273,114 @@ def check(name: str, condition: bool, detail: str = "") -> None:
 # ---------------------------------------------------------------------------
 # Geometry
 # ---------------------------------------------------------------------------
+
+def test_a_phone_does_not_steal_the_cursor_hand() -> None:
+    """Reported: a phone held in the left hand stopped the right hand working.
+
+    "I tried holding a phone on my left hand and move my right hand to move the
+    mouse pointer. But it didn't work. Only when I put down my phone, the mouse
+    pointer moves."
+
+    A phone is a large flat rectangle and the palm detector reports it as a hand,
+    sometimes twice. When two detected hands both claim the `Right` label, taking
+    the first one put the cursor on the phone - which does not move - while the
+    real hand did. The choice is now made on evidence: the hand that continues the
+    one already being tracked, then the highest score.
+    """
+    # Both hands claim to be the right one. The phone sits in the left of the
+    # frame and does not move; the cursor was last at the real hand.
+    labels = ["Left", "Right", "Right"]
+    anchors = [(0.15, 0.50), (0.62, 0.52), (0.20, 0.48)]
+    scores = [0.99, 0.71, 0.93]
+
+    chosen = pick_hand_index(labels, prefer="Right", anchors=anchors, near=(0.60, 0.50), scores=scores)
+    check(
+        "the hand that was already the cursor keeps it",
+        chosen == 1,
+        f"chose {chosen}",
+    )
+
+    # A hand cannot travel a quarter of the frame between frames. If nothing
+    # continues, the most confident hand wins rather than the first one listed.
+    far = pick_hand_index(labels, prefer="Right", anchors=anchors, near=(0.95, 0.95), scores=scores)
+    check("otherwise the most confident hand is chosen", far == 2, f"chose {far}")
+
+    # The persistence rule must not let a *stale* position hold onto a hand that
+    # has gone: with no anchor near the old one, the score decides.
+    moved = pick_hand_index(
+        ["Right", "Left"], prefer="Right", anchors=[(0.10, 0.10), (0.80, 0.80)], near=(0.70, 0.70),
+        scores=[0.6, 0.4],
+    )
+    check("a hand that is no longer there does not win", moved == 0, f"chose {moved}")
+
+    # And the deliberate rule stays: a lone left hand never drives the cursor.
+    check(
+        "a left hand still never moves the cursor",
+        pick_hand_index(["Left"], prefer="Right", anchors=[(0.5, 0.5)], scores=[0.99]) is None,
+    )
+    # Without anchors or scores the old behaviour is unchanged.
+    check("labels alone still work", pick_hand_index(["Left", "Right"]) == 1)
+
+    # And the log says which rule decided, so a phone that is still picking up
+    # the cursor is visible instead of being guessed at.
+    check(
+        "the rule that chose the hand is reported",
+        choose_hand(labels, anchors=anchors, near=(0.60, 0.50), scores=scores)[1] == "continuity"
+        and choose_hand(labels, anchors=anchors, near=(0.95, 0.95), scores=scores)[1] == "score"
+        and choose_hand(["Right"])[1] == "only"
+        and choose_hand(["Left"])[1] == "no preferred label",
+    )
+
+
+def test_a_held_object_is_not_two_hands() -> None:
+    """Reported: "It doesn't work when I have something on my hand. It gets confused."
+
+    From the live log, with a phone in the hand:
+
+        hand pick: chose None of 2 ([0] Left 1.00 at=0.03,0.62 [1] Left 1.00 at=0.03,0.64)
+
+    Two detections a hundredth of a frame apart, both labelled Left. That is one
+    object seen twice, and it has two costs: it spends the detection slots a real
+    hand needs, and its labels disagree with anything sane. So identical detections
+    are merged before the labels are read, and a hand that was already driving the
+    cursor keeps it even when no hand carries the expected label - a classifier's
+    opinion is not a reason to drop a hand that has not moved.
+    """
+    anchors = [(0.03, 0.62), (0.035, 0.64), (0.91, 0.65)]
+    scores = [1.00, 0.99, 0.70]
+    labels = ["Left", "Left", "Left"]
+
+    keep = dedupe_hands(anchors, scores)
+    check("two detections of one object merge into one", keep == [0, 2], str(keep))
+    check(
+        "and the more confident one survives",
+        dedupe_hands([(0.03, 0.62), (0.04, 0.63)], [0.61, 0.98]) == [1],
+    )
+
+    # The hand that was the cursor keeps it when its label is *missing*: that is
+    # what a held object does to the classifier. An explicit "Left" is different -
+    # that hand must never take over the right hand's pointer or grab.
+    kept, why = choose_hand(["", "", ""], prefer="Right", anchors=anchors, near=(0.90, 0.66), scores=scores)
+    check("a hand with a lost label keeps the cursor", kept == 2, f"chose {kept} ({why})")
+    check("and the log says why", why == "kept", why)
+
+    kept_left, why_left = choose_hand(
+        ["Left", "Left", "Left"], prefer="Right", anchors=anchors, near=(0.90, 0.66), scores=scores
+    )
+    check("a left hand cannot inherit the right hand's cursor", kept_left is None, f"{kept_left} ({why_left})")
+
+    # Half a hand's travel: an unrelated hand further away cannot take over.
+    taken, why_taken = choose_hand(
+        ["Left"], prefer="Right", anchors=[(0.30, 0.30)], near=(0.90, 0.66), scores=[1.0]
+    )
+    check("a hand far from the last cursor does not inherit it", taken is None, f"{taken} ({why_taken})")
+
+    # With no history at all the old rule stands: a lone left hand moves nothing.
+    check(
+        "a left hand with no history still does nothing",
+        choose_hand(["Left"], prefer="Right", anchors=[(0.5, 0.5)], scores=[1.0])[0] is None,
+    )
+
 
 def test_face_width() -> None:
     face = make_face(width=0.3)
@@ -455,6 +621,22 @@ def test_cup_at_mouth_is_detected() -> None:
     check("a cup is not reported as a front fist", not reading.in_front, reading.reason)
 
 
+def test_cup_at_mouth_wins_over_a_pinch_reading() -> None:
+    """A fist at the mouth is dictation, even when the pointer calls it a pinch.
+
+    The same curled fingers that rest against the mouth also put the thumb next
+    to the index, so `detect_pointer` reports a pinch on those frames. The mouth
+    distance is the stronger signal; it must not be swallowed by the pointer's
+    early return.
+    """
+    face = make_face()
+    hand = make_fist(Point(0.5, 0.42), closed=True)
+    reading = detect_fist(hand, face, pinching=True)
+    check("a cup at the mouth still reports at_mouth while pinching", reading.at_mouth, reading.reason)
+    check("the cup is not treated as a front fist", not reading.in_front, reading.reason)
+    check("the cup is still curled", reading.curled, reading.reason)
+
+
 def test_fist_in_front_is_detected() -> None:
     face = make_face()
     # A fist raised in front of the chest sits well below the mouth but is still
@@ -512,13 +694,16 @@ def test_a_loose_cup_with_an_extended_index_is_still_a_fist() -> None:
     """
     face = make_face()
     hand = make_anatomical_hand(Point(0.5, 0.75), curled=True)
-    # Index stays extended; the other three are loosely curled at ~0.56.
+    # Index stays extended; the other three are closed at ~0.72. They used to sit
+    # at ~0.56, which is a hand *resting* rather than gripping: FIST_CURL_THRESHOLD
+    # was raised to 0.65 so exactly that pose stops grabbing whatever is focused.
+    # What this test is about is the extended index, not a gate below the threshold.
     index_mcp = hand[HAND_INDEX_MCP]
     hand[HAND_INDEX_TIP] = Point(index_mcp.x, index_mcp.y - 0.145)
     for mcp_i, pip_i, tip_i in ((9, 10, 12), (13, 14, 16), (17, 18, 20)):
         mcp = hand[mcp_i]
-        hand[pip_i] = Point(mcp.x, mcp.y - 0.055)
-        hand[tip_i] = Point(mcp.x, mcp.y - 0.066)
+        hand[pip_i] = Point(mcp.x, mcp.y - 0.048)
+        hand[tip_i] = Point(mcp.x, mcp.y - 0.050)
 
     average = finger_curl(hand)
     reading = detect_fist(hand, face)
@@ -892,6 +1077,53 @@ def make_scroll_hand(x: float = 0.5, y: float = 0.5, ring_open: bool = True,
     return hand
 
 
+def make_folded_three_finger_pinch(x: float = 0.5, y: float = 0.5) -> list[Point]:
+    """Thumb + index + middle pinched with the index *folded*, as a hand does.
+
+    The scroll fixture reaches out with the index (curl ~0.14). A person making a
+    pinch on the hand that has no cursor bends it instead: on this fixture the
+    index curl is ~1.0 while the ring and pinky stay open, and the middle tip
+    still meets the thumb. That pose passed every distance gate and was rejected
+    only by the scroll's "index must stay straight" rule, which is why the
+    left-hand gesture did nothing on hardware.
+    """
+    hand = make_anatomical_hand(Point(x, y), curled=False)
+    pinch = Point(x - 0.06, y - 0.05)
+    hand[HAND_INDEX_TIP] = pinch
+    hand[HAND_MIDDLE_TIP] = Point(pinch.x + 0.004, pinch.y + 0.004)
+    hand[HAND_THUMB_TIP] = Point(pinch.x - 0.003, pinch.y - 0.003)
+    return hand
+
+
+def make_relaxed_fist(x: float = 0.5, y: float = 0.5) -> list[Point]:
+    """A fist as a hand actually holds one, not as a fixture draws a balled one.
+
+    This is the pose that made the window switcher open during a desktop swipe, and
+    it is built from the numbers a real session logged rather than from a guess:
+    the thumb rests *across* the curled index and middle tips (so the two tip-to-thumb
+    distances are small - live readings 0.44 and 0.38 hand widths), and the ring and
+    pinky are half tucked (outer curl 0.47) rather than fully balled (1.0).
+
+    Both of those are inside the distance gates, which is why the ring/pinky gate is
+    the only thing that can tell this hand from a three-finger pinch. Measured here:
+    index 0.09, middle 0.28, outer 0.47.
+    """
+    hand = list(make_anatomical_hand(Point(x, y), curled=True))
+    opened = make_anatomical_hand(Point(x, y), curled=False)
+    # Half way from the curled tip to the extended one: a hand waiting, not a fist
+    # clenched hard.
+    for mcp_i, _pip_i, tip_i in (FINGER_CHAINS[2], FINGER_CHAINS[3]):
+        base = hand[mcp_i]
+        extended = opened[tip_i]
+        hand[tip_i] = Point(
+            base.x + (extended.x - base.x) * 0.5,
+            base.y + (extended.y - base.y) * 0.5,
+        )
+    # Thumb resting on the curled fingertips.
+    hand[HAND_THUMB_TIP] = Point(x - 0.05, y + 0.005)
+    return hand
+
+
 def cursor_at(cx: float, cy: float, calibration=None) -> tuple[float, float]:
     reading = detect_pointer(make_aiming_hand(cx, cy), calibration=calibration)
     return (reading.x, reading.y)
@@ -952,22 +1184,26 @@ def test_cursor_follows_the_palm() -> None:
 
 
 def test_a_comfortable_sweep_reaches_both_edges() -> None:
-    """A hand sweep of +-0.2 of the frame must cover the whole screen.
+    """A hand sweep of +-0.25 of the frame must cover the whole screen.
 
     A person's hand travels about 40% of the camera frame width comfortably, so
     the gain has to turn that into the full screen width or the corners are
     unreachable — which is what made the orientation version useless.
     """
-    left = cursor_at(0.30, 0.50)
-    right = cursor_at(0.70, 0.50)
+    # The sweep this must cover, given the current gains. The master gain is 0.75
+    # (1.0 was too fast to control, 0.60 felt slow), and at this gain a +-0.25
+    # sweep reaches both edges. Sensitivity is taste, reachability is the
+    # contract.
+    left = cursor_at(0.25, 0.50)
+    right = cursor_at(0.75, 0.50)
     check("a hand at the left of the sweep reaches the left edge", left[0] <= 0.01, f"{left[0]:.3f}")
     check("a hand at the right of the sweep reaches the right edge", right[0] >= 0.99, f"{right[0]:.3f}")
 
 
 def test_a_comfortable_lift_reaches_top_and_bottom() -> None:
     """The same for vertical travel, which is shorter, so the gain is higher."""
-    up = cursor_at(0.50, 0.31)
-    down = cursor_at(0.50, 0.69)
+    up = cursor_at(0.50, 0.28)
+    down = cursor_at(0.50, 0.72)
     check("raising the hand reaches the top", up[1] <= 0.01, f"{up[1]:.3f}")
     check("lowering the hand reaches the bottom", down[1] >= 0.99, f"{down[1]:.3f}")
 
@@ -1067,19 +1303,21 @@ def test_calibration_centres_the_cursor() -> None:
     check("the calibrated position is dead centre",
           abs(centred[0] - 0.5) < 1e-9 and abs(centred[1] - 0.5) < 1e-9, f"{centred}")
 
-    # 0.10 of frame width right of the calibrated point = 0.35 of screen at the
-    # current gain of 3.5.
+    # 0.10 of frame width right of the calibrated point scales by the master
+    # gain, so the expected value comes from the constants rather than a number
+    # that has to be re-typed every time sensitivity is tuned.
+    expected = 0.5 + 0.10 * POINTER_POSITION_GAIN_X * POINTER_GAIN
     shifted = cursor_at(0.52, 0.58, calibration)
     check("a shift from the calibrated point scales by the gain",
-          abs(shifted[0] - 0.85) < 1e-9, f"{shifted[0]:.3f}")
+          abs(shifted[0] - expected) < 1e-9, f"{shifted[0]:.3f} vs {expected:.3f}")
 
 
 def test_calibration_keeps_the_full_screen_reachable() -> None:
     """Calibrating off-centre must not eat the range on one side."""
     calibration = calibration_from(make_aiming_hand(0.40, 0.55))
     assert calibration is not None
-    left = cursor_at(0.20, 0.55, calibration)
-    right = cursor_at(0.60, 0.55, calibration)
+    left = cursor_at(0.15, 0.55, calibration)
+    right = cursor_at(0.65, 0.55, calibration)
     check("the left edge is still reachable after calibrating", left[0] <= 0.01, f"{left[0]:.3f}")
     check("the right edge is still reachable after calibrating", right[0] >= 0.99, f"{right[0]:.3f}")
 
@@ -1430,14 +1668,14 @@ def test_a_fist_with_the_thumb_beside_the_index_is_not_a_scroll() -> None:
     itself: a fist folds it (curl 0.57-0.74, tip-to-knuckle span ~0.5) while a
     scroll reaches with it (curl ~0.1, span ~1.0).
     """
-    hand = make_anatomical_hand(Point(0.5, 0.5), curled=False)
-    # Fold index and middle into the palm, as a fist does.
-    for mcp_i, tip_i in ((HAND_INDEX_MCP, HAND_INDEX_TIP), (HAND_MIDDLE_MCP, HAND_MIDDLE_TIP)):
-        mcp = hand[mcp_i]
-        hand[tip_i] = Point(mcp.x, mcp.y + 0.02)
-    # Thumb resting across both curled fingertips.
-    hand[HAND_THUMB_TIP] = Point(hand[HAND_INDEX_TIP].x - 0.004, hand[HAND_INDEX_TIP].y - 0.004)
-    hand[HAND_MIDDLE_TIP] = Point(hand[HAND_THUMB_TIP].x + 0.005, hand[HAND_THUMB_TIP].y + 0.005)
+    # Built from the live numbers, not from an idealised balled hand: index and
+    # middle folded, ring and pinky only half tucked, thumb resting across the
+    # folded tips. The earlier version of this fixture folded only the index and
+    # middle and left the ring and pinky *fully extended* - which is a folded
+    # three-finger pinch, not a fist, and it is the shape the right hand makes
+    # for scrolling. A fist has to close the outer fingers as well, because they
+    # are the only thing that separates the two poses.
+    hand = make_relaxed_fist(0.5, 0.5)
 
     curls = finger_curls(hand)
     detail = (
@@ -1450,6 +1688,58 @@ def test_a_fist_with_the_thumb_beside_the_index_is_not_a_scroll() -> None:
     check("a fist is not a three-finger scroll", not three_finger_pinch(hand), detail)
     reading = detect_pointer(hand)
     check("a fist never reports scrolling", not reading.scrolling, reading.reason)
+
+
+def test_a_folded_three_finger_pinch_scrolls_instead_of_clicking() -> None:
+    """Reported: "The right hand 3 pinch gesture does not work. It clicks instead."
+
+    The scroll pose was only accepted when the index *reaches* out to the thumb
+    (curl < 0.40). The same gesture made with a folded hand - all three tips
+    together, ring and pinky open - was rejected by that rule, fell through to the
+    thumb-index pinch and pressed the button. Both hands make both poses, so the
+    folded one has to be a wheel on the right hand as well.
+
+    The ring and pinky are the separator, not the index: a fist, however relaxed,
+    cannot keep them open.
+    """
+    hand = make_folded_three_finger_pinch(0.30, 0.50)
+    curls = finger_curls(hand)
+    reading = detect_pointer(hand)
+    detail = (
+        f"index={pinch_distance(hand):.2f} middle={middle_pinch_distance(hand):.2f} "
+        f"curls={[round(c, 2) for c in curls]} reason={reading.reason}"
+    )
+    check("the fixture folds the index onto the thumb", curls[0] > 0.9, detail)
+    check("and keeps the ring and pinky open", max(curls[2], curls[3]) < 0.30, detail)
+    check("a folded three-finger pinch is a scroll", three_finger_pinch(hand), detail)
+    check("and it is not a click", not reading.pinch and reading.scrolling, detail)
+
+    # End to end: a sweeping folded pinch must turn the wheel and never press.
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    events: list = []
+    # The wheel reads vertical travel, so the sweep has to go up the frame.
+    y = 0.30
+    for t in range(0, 1600, 33):
+        pose = detect_pointer(make_folded_three_finger_pinch(0.50, y))
+        y += 0.008
+        events += feed(
+            machine, t, in_front=False,
+            pointer=(pose.x, pose.y), pinching=pose.pinch, scrolling=pose.scrolling,
+        )
+    kinds = [e.kind for e in events]
+    check("the folded pinch never clicks", "pointer.press" not in kinds, str(kinds))
+    check("and it turns the wheel", "pointer.scroll" in kinds, str(kinds))
+
+    # The click it was being confused with has to keep working.
+    click = detect_pointer(make_anatomical_hand(Point(0.5, 0.5), pinching=True))
+    check("a two-finger pinch still clicks", click.pinch and not click.scrolling, click.reason)
+    # And a real fist must still not become a wheel (see the relaxed-fist test).
+    check(
+        "a fist is still not a scroll",
+        not three_finger_pinch(make_relaxed_fist(0.5, 0.5)),
+        "read as a scroll",
+    )
 
 
 def test_a_two_finger_click_is_not_a_scroll() -> None:
@@ -1582,6 +1872,62 @@ def test_a_capped_frame_keeps_the_rest_of_the_sweep() -> None:
     check("the travel the cap held back still arrives", bool(more), str(more))
 
 
+def test_a_slow_sweep_sends_sub_detent_deltas() -> None:
+    """Reported: "I tried scrolling on instagram website, it wasn't smooth at all."
+
+    The wheel was accumulated to a whole 120-unit detent and sent as one message,
+    so a page could not move by less than a detent (about 100 px in Chrome,
+    three lines) however slowly the hand travelled, and a sweep arrived as a
+    stream of those steps.
+
+    Windows' WHEEL_DELTA is one detent, but the message carries a signed delta and
+    Chrome - and therefore Instagram - scales the scroll by `delta / 120`. Sending
+    the fractional remainder gives a trackpad: many small deltas, one per frame.
+    """
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    feed(machine, 0, pointer=(0.5, 0.50), scrolling=True)
+
+    deltas = []
+    y = 0.50
+    for i in range(1, 21):
+        y -= 0.02  # 2% of the frame per frame: a slow, deliberate sweep
+        events = feed(machine, i * 33, pointer=(0.5, y), scrolling=True)
+        deltas += [e.detail["delta"] for e in events if e.kind == "pointer.scroll"]
+
+    check(
+        "a slow sweep sends a delta on almost every frame",
+        len(deltas) >= 14,
+        f"{len(deltas)} deltas over 20 frames",
+    )
+    check(
+        "and every delta is smaller than one detent",
+        all(abs(d) < WHEEL_UNITS for d in deltas),
+        str(deltas),
+    )
+    check(
+        "so the page moves by a fraction of a detent at a time",
+        sum(1 for d in deltas if abs(d) <= 30) >= len(deltas) - 1,
+        str(deltas),
+    )
+    check(
+        "while the total travel still adds up",
+        sum(deltas) <= -2 * WHEEL_UNITS,
+        f"total {sum(deltas)} units for 34% of hand travel",
+    )
+
+    # The old shape is kept for anything that still reads it.
+    events = feed(machine, 21 * 33, pointer=(0.5, y - 0.02), scrolling=True)
+    for event in events:
+        if event.kind == "pointer.scroll":
+            check(
+                "the notch count still matches the delta",
+                abs(event.detail["notches"] - event.detail["delta"] / WHEEL_UNITS) < 1e-6,
+                str(event.detail),
+            )
+            break
+
+
 def test_a_held_fist_grabs_instead_of_scrolling() -> None:
     """The live bug: a fist held up to grab turned the wheel instead.
 
@@ -1708,6 +2054,61 @@ def test_the_left_hand_switches_desktops_with_no_right_hand_in_frame() -> None:
         "left" in switched[first_count:],
         str(switched),
     )
+
+
+def test_a_peace_sign_is_never_read_as_a_fist() -> None:
+    """Bug: holding a V drove the desktop swipe with the left hand.
+
+    Reported as "everything is broken now". The log has the sequence at
+    11:50:19-23: `peace hold 0%` attempts interleaved with `left hand closed`,
+    then three `desktop.switch` calls 1.6 s apart, alternating direction, from a
+    hand that was not sweeping anywhere.
+
+    The cause is in `fist_pose`: it ignored the index and decided on the other
+    three, tolerating one weak finger. A peace sign folds the ring and pinky and
+    raises the middle, so those two folded fingers outvoted the straight one and
+    the V became a fist. The middle finger is curled in every real fist, and it
+    is exactly the finger a V keeps straight, so it is now decisive.
+    """
+    from orbit_gestures.geometry import fist_pose
+
+    for curl in (0.80, 0.90, 0.95, 1.0):
+        hand = make_peace_hand(Point(0.5, 0.5), ring_curl=curl, pinky_curl=curl)
+        check(
+            f"a V sign with ring and pinky folded to {curl} is not a fist",
+            not fist_pose(hand),
+        )
+
+    balled = make_anatomical_hand(Point(0.5, 0.5), curled=True)
+    check("a balled hand is still a fist", fist_pose(balled))
+
+    # A relaxed fist - the pose a grab is actually made from - must survive too.
+    check(
+        "a relaxed fist is still a fist",
+        fist_pose(balled, curl_threshold=GRAB_CURL_THRESHOLD),
+    )
+
+
+def test_one_wild_landmark_frame_does_not_switch_the_desktop() -> None:
+    """A re-segmented frame must not be spent as a swipe.
+
+    The left-hand anchor is only re-taken on a real release, so one bad frame can
+    move the reported position by a third of the frame. That is a whole
+    `desktop_step` in a single frame, and nothing checked whether the hand could
+    have got there: it committed a desktop.
+    """
+    machine = MouthGestureMachine()
+    machine.arm(0)
+
+    events: list = []
+    for t, x in [(0, 0.30), (33, 0.31), (66, 0.90), (99, 0.32), (132, 0.33)]:
+        events += feed(
+            machine, t, in_front=False, hand=False, face=False,
+            left_fist=True, left_pointer=(x, 0.5),
+        )
+
+    switched = [e.detail["direction"] for e in events if e.kind == "desktop.switch"]
+    check("a single wild landmark frame does not switch the desktop", not switched, str(switched))
 
 
 def test_a_relaxed_fist_is_never_read_as_a_scroll() -> None:
@@ -1873,7 +2274,7 @@ def test_a_window_drag_is_not_cancelled_by_the_scroll_pose() -> None:
     machine = MouthGestureMachine()
     machine.arm(0)
     events: list = []
-    for t in range(0, 660, 33):
+    for t in range(0, 760, 33):
         events += feed(machine, t, in_front=True, distance=1.6, pointer=(0.5, 0.5))
     check(
         "the fist grabs before any scroll pose appears",
@@ -1883,7 +2284,7 @@ def test_a_window_drag_is_not_cancelled_by_the_scroll_pose() -> None:
 
     # The hand now drifts into the scroll pose without leaving `in_front`.
     after = []
-    for t in range(660, 1200, 33):
+    for t in range(760, 1300, 33):
         after += feed(machine, t, in_front=True, distance=1.6, pointer=(0.5, 0.5), scrolling=True)
     check(
         "the held grab survives the scroll pose",
@@ -1901,10 +2302,18 @@ def test_a_continuous_left_sweep_keeps_switching_without_releasing() -> None:
     machine = MouthGestureMachine()
     machine.arm(0)
 
+    # Distances come from the configured step, so moving the sensitivity knob
+    # does not silently turn this into a test of the knob.
+    step = machine.config.desktop_step
+    per_frame = step / 3.0
     events: list = []
-    # One uninterrupted sweep: the fist is never released.
-    for i in range(20):
-        events += feed(machine, i * 150, left_fist=True, left_pointer=(0.20 + 0.035 * i, 0.5))
+    # One uninterrupted sweep: the fist is never released. Frames are 400 ms
+    # apart, past `desktop_cooldown_ms`, so the cooldown cannot swallow a step
+    # and the count below is about the gesture rather than the timer.
+    for i in range(13):
+        events += feed(
+            machine, i * 400, left_fist=True, left_pointer=(0.02 + per_frame * i, 0.5)
+        )
 
     directions = [e.detail["direction"] for e in events if e.kind == "desktop.switch"]
     check(
@@ -2002,11 +2411,13 @@ def test_a_held_left_fist_walks_desktops_as_it_moves() -> None:
     machine = MouthGestureMachine()
     machine.arm(0)
 
-    # Hold the fist and sweep steadily right across the frame.
+    # Hold the fist and sweep steadily right across the frame, one configured
+    # step at a time.
+    step = machine.config.desktop_step
     events: list = []
-    events += feed(machine, 0, left_fist=True, left_pointer=(0.30, 0.5))
-    for i, x in enumerate([0.42, 0.54, 0.66, 0.78], start=1):
-        events += feed(machine, i * 150, left_fist=True, left_pointer=(x, 0.5))
+    events += feed(machine, 0, left_fist=True, left_pointer=(0.25, 0.5))
+    for i, x in enumerate([0.25 + step * k for k in (1, 2, 3)], start=1):
+        events += feed(machine, i * 400, left_fist=True, left_pointer=(x, 0.5))
 
     directions = [e.detail["direction"] for e in events if e.kind == "desktop.switch"]
     check(
@@ -2018,8 +2429,8 @@ def test_a_held_left_fist_walks_desktops_as_it_moves() -> None:
 
     # Sweeping back the other way, still without releasing the fist.
     back: list = []
-    for i, x in enumerate([0.66, 0.54, 0.42], start=10):
-        back += feed(machine, i * 150, left_fist=True, left_pointer=(x, 0.5))
+    for i, x in enumerate([0.25 + step * k for k in (2, 1, 0)], start=10):
+        back += feed(machine, i * 400, left_fist=True, left_pointer=(x, 0.5))
     directions = [e.detail["direction"] for e in back if e.kind == "desktop.switch"]
     check(
         "reversing the hand reverses the switches",
@@ -2069,6 +2480,75 @@ def test_a_short_nudge_does_not_switch_a_desktop() -> None:
     )
 
 
+def test_a_long_row_of_windows_uses_a_smaller_step() -> None:
+    """Twelve windows in one row must be reachable by one comfortable sweep.
+
+    The fixed 0.16 step needed 1.76 frame widths of hand travel for eleven
+    steps; the service now scales the step down once the shell reports its
+    window count.
+    """
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    machine.set_window_count(12)
+    # Open on two steady frames.
+    feed(machine, 0, left_three_pinch=True, left_pointer=(0.40, 0.5))
+    feed(machine, 33, left_three_pinch=True, left_pointer=(0.40, 0.5))
+
+    steps = 0
+    for i in range(1, 31):
+        x = 0.40 + 0.012 * i
+        events = feed(
+            machine,
+            33 + i * 33,
+            left_three_pinch=True,
+            left_pointer=(x, 0.5),
+        )
+        steps += sum(1 for e in events if e.kind == "window.cycle.step")
+
+    check(
+        "one sweep crosses a whole row",
+        steps >= 3,
+        f"{steps} steps from 0.36 of hand travel",
+    )
+
+
+def test_a_stopped_hand_keeps_its_desktop_progress() -> None:
+    """Standing still mid-slide must not snap the bar back to the middle.
+
+    A held hand jitters by a pixel or two; the old code treated any backwards
+    movement as a reversal and zeroed the travel.
+    """
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    step = machine.config.desktop_step
+    feed(machine, 0, left_fist=True, left_pointer=(0.50, 0.5))
+    feed(machine, 33, left_fist=True, left_pointer=(0.50 + 0.6 * step, 0.5))
+    built = machine._desk_progress
+    check("progress built before stopping", built > 0.5, f"{built:.2f}")
+
+    events = feed(
+        machine, 66, left_fist=True, left_pointer=(0.50 + 0.6 * step - 0.004, 0.5)
+    )
+    check(
+        "a stopped hand switches nothing",
+        not [e for e in events if e.kind == "desktop.switch"],
+        str([e.kind for e in events]),
+    )
+    check(
+        "and keeps the banked progress",
+        abs(machine._desk_progress - built) < 1e-6,
+        f"progress={machine._desk_progress:.2f} (was {built:.2f})",
+    )
+
+    # A deliberate reverse still starts over.
+    feed(machine, 99, left_fist=True, left_pointer=(0.50 + 0.2 * step, 0.5))
+    check(
+        "a real reverse still resets it",
+        abs(machine._desk_progress) < built,
+        f"progress={machine._desk_progress:.2f}",
+    )
+
+
 def test_sliding_past_a_full_step_commits_exactly_one_desktop() -> None:
     """Continuing the slide eventually reaches the next desktop — once."""
     machine = MouthGestureMachine()
@@ -2093,12 +2573,14 @@ def test_reversing_mid_slide_cancels_the_progress() -> None:
     """
     machine = MouthGestureMachine()
     machine.arm(0)
+    step = machine.config.desktop_step
     feed(machine, 0, left_fist=True, left_pointer=(0.50, 0.5))
-    feed(machine, 33, left_fist=True, left_pointer=(0.60, 0.5))
+    # 0.7 of a step: real progress without committing a desktop.
+    feed(machine, 33, left_fist=True, left_pointer=(0.50 + 0.7 * step, 0.5))
     forward_progress = machine._desk_progress
     check("progress built going right", forward_progress > 0.5, f"{forward_progress:.2f}")
 
-    events = feed(machine, 66, left_fist=True, left_pointer=(0.52, 0.5))
+    events = feed(machine, 66, left_fist=True, left_pointer=(0.50 + 0.2 * step, 0.5))
     check(
         "reversing switches nothing on the way past",
         not [e for e in events if e.kind == "desktop.switch"],
@@ -2122,10 +2604,14 @@ def test_the_desktop_sweep_carries_partial_travel_between_frames() -> None:
     """
     machine = MouthGestureMachine()
     machine.arm(0)
+    step = machine.config.desktop_step
+    per_frame = step / 8.0
     events: list = []
-    # 0.02 per frame against a 0.12 step: six frames per desktop.
-    for i in range(30):
-        events += feed(machine, i * 150, left_fist=True, left_pointer=(0.30 + 0.02 * i, 0.5))
+    # Eight frames per desktop, 400 ms apart, so the cooldown never eats a step.
+    for i in range(28):
+        events += feed(
+            machine, i * 400, left_fist=True, left_pointer=(0.05 + per_frame * i, 0.5)
+        )
     directions = [e.detail["direction"] for e in events if e.kind == "desktop.switch"]
     check(
         "a slow steady sweep still switches",
@@ -2593,9 +3079,9 @@ def test_a_held_grab_survives_the_hand_sweeping_out_wide() -> None:
     machine = MouthGestureMachine()
     machine.arm(0)
     events: list = []
-    for t in range(0, 600, 33):
+    for t in range(0, 760, 33):
         events += feed(machine, t, in_front=True, distance=1.8, curl=0.9, pointer=(0.4, 0.5))
-        if t >= 400:
+        if t >= 500:
             # Swept far out to the side: the band the pickup needed is gone, but
             # `held` keeps `in_front` true.
             events += feed(
@@ -2641,6 +3127,62 @@ def test_the_left_hand_is_recognised_away_from_the_mouth_band() -> None:
     check("and a missing hand is not a swipe", not left_fist_closed(None))
 
 
+def test_a_left_fist_resting_on_the_chin_is_not_a_gesture() -> None:
+    """A closed hand held against the face must not move desktops or windows.
+
+    Requested: "differentiate between me keeping a fist in front of me and me say
+    rest my fist on my chin. I need it to only switch desktops or windows if I
+    keep my fist in front of me."
+
+    The two poses are the same shape; only the distance from the face separates
+    them. A chin-resting fist is closed and sits a few tenths of a face width
+    from the mouth, while the same fist held out - front *or* side - is more than
+    one face width away. The earlier 1.15..3.5 band failed because it also had an
+    upper bound; this rule only has a lower one.
+    """
+    face = make_face()
+    chin = make_anatomical_hand(Point(0.5, 0.50), curled=True)
+    distance = hand_mouth_distance(chin, face)
+    check("the chin fist is closed", fist_pose(chin))
+    check("it is close to the mouth", distance < 0.9, f"{distance:.2f}")
+    check("so it is not in front", not left_hand_in_front(chin, face), f"{distance:.2f}")
+    check(
+        "and it cannot start a desktop swipe",
+        not left_fist_closed(chin, face=face),
+        f"{distance:.2f}",
+    )
+
+    # A pinch held against the chin must not open the window switcher either.
+    chin_pinch = make_anatomical_hand(Point(0.5, 0.50), pinching=True)
+    check("nor a pinch made at the chin", not left_hand_in_front(chin_pinch, face))
+
+    front = make_anatomical_hand(Point(0.5, 0.70), curled=True)
+    check(
+        "the same fist held in front is accepted",
+        left_fist_closed(front, face=face),
+        f"{hand_mouth_distance(front, face):.2f}",
+    )
+    side = make_anatomical_hand(Point(0.06, 0.92), curled=True)
+    check(
+        "and out to the side it is still accepted",
+        left_fist_closed(side, face=face),
+        f"{hand_mouth_distance(side, face):.2f}",
+    )
+
+
+def test_the_left_hand_still_works_without_a_face() -> None:
+    """The chin rule must not kill the gesture whenever the face is missing.
+
+    Without a face there is no chin to rest on and no scale to measure with, so
+    the honest answer is "in front": refusing would make a dropped face frame
+    cancel a swipe that is already moving.
+    """
+    closed = make_anatomical_hand(Point(0.06, 0.92), curled=True)
+    check("no face means no measurable distance", hand_mouth_distance(closed, None) == float("inf"))
+    check("so the hand counts as in front", left_hand_in_front(closed, None))
+    check("and the swipe still recognises the fist", left_fist_closed(closed, face=None))
+
+
 def test_a_left_fist_held_out_wide_still_walks_desktops() -> None:
     """The whole path, with the hand where a swipe actually starts."""
     machine = MouthGestureMachine()
@@ -2651,6 +3193,1201 @@ def test_a_left_fist_held_out_wide_still_walks_desktops() -> None:
                        left_fist=True, left_pointer=(x, 0.55))
     switched = [e.detail["direction"] for e in events if e.kind == "desktop.switch"]
     check("a closed left hand out wide switches desktops", bool(switched), str(switched))
+
+
+def test_a_left_three_finger_pinch_opens_the_window_switcher() -> None:
+    """Requested: "pinch with 3 fingers on my LEFT HAND ... like pressing alt + tab".
+
+    The pose has to hold for two frames before the desktop is told to open the
+    shell switcher: a single misread frame would otherwise flash Alt+Tab over
+    whatever the user is doing, while two frames sit inside the pinch latch's own
+    50 ms of smoothing and add no felt latency.
+    """
+    machine = MouthGestureMachine()
+    machine.arm(0)
+
+    first = feed(machine, 0, left_three_pinch=True, left_pointer=(0.5, 0.5))
+    check(
+        "one pinched frame does not open the switcher",
+        not [e for e in first if e.kind.startswith("window.cycle")],
+        str([e.kind for e in first]),
+    )
+
+    second = feed(machine, 33, left_three_pinch=True, left_pointer=(0.5, 0.5))
+    kinds = [e.kind for e in second]
+    check("the second frame opens it", "window.cycle.start" in kinds, str(kinds))
+    check("opening does not also step", "window.cycle.step" not in kinds, str(kinds))
+
+
+def test_the_left_switcher_survives_the_right_hand_leaving_the_frame() -> None:
+    """The pointer hand is not required for a left-hand gesture.
+
+    Live log: the left pinch opened the switcher, then the right hand left the
+    frame while the user was still holding it. `tracking_ok` failed, emitted
+    `gesture.reset`, and ipc closed the shell's Alt+Tab underneath the gesture.
+    """
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    feed(machine, 0, left_three_pinch=True, left_pointer=(0.5, 0.5))
+    opened = feed(machine, 33, left_three_pinch=True, left_pointer=(0.5, 0.5))
+    check("the switcher opens", "window.cycle.start" in [e.kind for e in opened], str(opened))
+
+    events = []
+    for i in range(20):
+        events += feed(
+            machine,
+            100 + i * 33,
+            hand=False,
+            face=False,
+            confidence=0.0,
+            left_three_pinch=True,
+            left_pointer=(0.5, 0.5),
+        )
+    check(
+        "the right hand leaving does not close it",
+        "window.cycle.end" not in [e.kind for e in events],
+        str([e.kind for e in events]),
+    )
+
+
+
+def test_two_pinched_frames_may_straddle_a_dropped_frame() -> None:
+    """The detector drops the left hand for single frames; that is not a release.
+
+    Hardware log: every real pinch attempt lasted one or two frames and the hand
+    went missing in between, so the two-frame confirmation was reset before it
+    could complete and the switcher never opened at all.
+    """
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    feed(machine, 0, left_three_pinch=True, left_pointer=(0.5, 0.5))
+
+    gap = feed(machine, 66, left_three_pinch=False, left_pointer=None)
+    check(
+        "the dropped frame alone opens nothing",
+        not [e for e in gap if e.kind == "window.cycle.start"],
+        str([e.kind for e in gap]),
+    )
+
+    # The count survived the dropout, so this pinched frame completes the pair.
+    second = feed(machine, 120, left_three_pinch=True, left_pointer=(0.5, 0.5))
+    check(
+        "the pinched frame after the dropout still opens it",
+        "window.cycle.start" in [e.kind for e in second],
+        str([e.kind for e in second]),
+    )
+
+
+def test_single_pinches_far_apart_do_not_add_up() -> None:
+    """The open confirmation must not survive a real absence of the hand."""
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    feed(machine, 0, left_three_pinch=True, left_pointer=(0.5, 0.5))
+    feed(machine, 66, left_three_pinch=False, left_pointer=None)
+
+    # Longer than the missing-hand grace: the pending count has to be dropped.
+    feed(machine, 66 + machine.config.switch_missing_ms + 100,
+         left_three_pinch=False, left_pointer=None)
+
+    later = feed(machine, 900, left_three_pinch=True, left_pointer=(0.5, 0.5))
+    check(
+        "one pinch much later does not open the switcher",
+        not [e for e in later if e.kind.startswith("window.cycle")],
+        str([e.kind for e in later]),
+    )
+
+
+def test_sliding_the_pinch_steps_through_windows() -> None:
+    """Holding the pinch and sliding sideways moves the switcher's highlight."""
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    feed(machine, 0, left_three_pinch=True, left_pointer=(0.5, 0.5))
+    feed(machine, 33, left_three_pinch=True, left_pointer=(0.5, 0.5))
+
+    under = feed(machine, 66, left_three_pinch=True, left_pointer=(0.55, 0.5))
+    check(
+        "a nudge shorter than a step does nothing",
+        not [e for e in under if e.kind == "window.cycle.step"],
+        str([e.kind for e in under]),
+    )
+
+    left = feed(machine, 100, left_three_pinch=True, left_pointer=(0.33, 0.5))
+    steps = [e.detail["direction"] for e in left if e.kind == "window.cycle.step"]
+    check("sliding left steps backward", steps == ["backward"], str(steps))
+
+
+def test_a_long_slide_moves_through_several_windows() -> None:
+    """One continuous slide keeps stepping, without re-pinching between windows."""
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    step = machine.config.switch_step
+    feed(machine, 0, left_three_pinch=True, left_pointer=(0.20, 0.5))
+    feed(machine, 33, left_three_pinch=True, left_pointer=(0.20, 0.5))
+    # The third pinched frame opens the switcher, and it anchors the slide.
+    feed(machine, 66, left_three_pinch=True, left_pointer=(0.20, 0.5))
+
+    steps: list = []
+    # One step per `switch_step_ms`: every step is a Tab for the shell, and the
+    # shell drops taps that arrive faster than that, so the machine holds them
+    # back. The frames below are spaced like a real slide (and a little wider than
+    # the throttle) so each one is allowed through.
+    gap = max(40, machine.config.switch_step_ms + 10)
+    for k in range(1, 5):
+        events = feed(
+            machine, 66 + k * gap, left_three_pinch=True, left_pointer=(0.20 + step * k, 0.5)
+        )
+        steps += [e.detail["direction"] for e in events if e.kind == "window.cycle.step"]
+
+    check("a long slide steps repeatedly", len(steps) >= 4, str(steps))
+    check("and all in the hand's direction", set(steps) == {"forward"}, str(steps))
+
+
+def test_releasing_the_pinch_closes_the_switcher_once_after_a_brief_grace() -> None:
+    """Letting go commits the highlighted window, exactly once.
+
+    Not on the first frame, though: the left-hand detector drops the hand
+    completely for single frames, and closing on that frame released Alt and
+    re-opened the shell switcher every few hundred milliseconds.
+    """
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    feed(machine, 0, left_three_pinch=True, left_pointer=(0.5, 0.5))
+    feed(machine, 33, left_three_pinch=True, left_pointer=(0.5, 0.5))
+    feed(machine, 66, left_three_pinch=True, left_pointer=(0.5, 0.5))
+
+    # The hand is lowered out of frame, which is how the pinch usually ends.
+    dropped = feed(machine, 100, left_three_pinch=False, left_pointer=None)
+    check(
+        "one missing frame does not close the switcher",
+        not [e for e in dropped if e.kind == "window.cycle.end"],
+        str([e.kind for e in dropped]),
+    )
+
+    resumed = feed(machine, 133, left_three_pinch=True, left_pointer=(0.5, 0.5))
+    check(
+        "the pinch resumes without reopening it",
+        not [e for e in resumed if e.kind == "window.cycle.start"],
+        str([e.kind for e in resumed]),
+    )
+
+    released = feed(machine, 166, left_three_pinch=False, left_pointer=None)
+    check(
+        "the grace restarts on the next loss",
+        not [e for e in released if e.kind == "window.cycle.end"],
+        str([e.kind for e in released]),
+    )
+
+    gone = feed(machine, 166 + machine.config.switch_missing_ms,
+                left_three_pinch=False, left_pointer=None)
+    ends = [e for e in gone if e.kind == "window.cycle.end"]
+    check("it closes once the hand is really gone", len(ends) == 1, str([e.kind for e in gone]))
+
+    again = feed(machine, 500 + machine.config.switch_missing_ms,
+                 left_three_pinch=False, left_pointer=None)
+    check(
+        "and it does not close a second time",
+        not [e for e in again if e.kind == "window.cycle.end"],
+        str([e.kind for e in again]),
+    )
+
+
+def test_letting_go_commits_without_waiting_for_the_dropout_grace() -> None:
+    """A visible hand that stops pinching is a release, not a tracker dropout.
+
+    The two cases need different waits: the user expects the window to activate
+    as soon as they open their fingers, while a hand that vanishes from the frame
+    is usually the detector and must not close the switcher.
+    """
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    feed(machine, 0, left_three_pinch=True, left_pointer=(0.5, 0.5))
+    feed(machine, 33, left_three_pinch=True, left_pointer=(0.5, 0.5))
+    feed(machine, 66, left_three_pinch=True, left_pointer=(0.5, 0.5))
+
+    # The hand is still in frame, but the three-finger pose is gone.
+    early = feed(machine, 100, left_three_pinch=False, left_pointer=None, left_visible=True)
+    check(
+        "a visible release does not close instantly",
+        not [e for e in early if e.kind == "window.cycle.end"],
+        str([e.kind for e in early]),
+    )
+
+    committed = feed(
+        machine, 100 + machine.config.switch_release_ms,
+        left_three_pinch=False, left_pointer=None, left_visible=True,
+    )
+    check(
+        "it commits after the short release window",
+        len([e for e in committed if e.kind == "window.cycle.end"]) == 1,
+        str([e.kind for e in committed]),
+    )
+
+
+def test_a_visible_frame_does_not_cut_the_missing_hand_grace_short() -> None:
+    """A dropout is not turned into a release by one visible-but-unpinched frame.
+
+    The two graces were recomputed from the current frame, so a single visible
+    frame during a long dropout switched the wait from 800 ms to 200 ms and closed
+    a switcher the user was still holding. A visible release now starts its own
+    short countdown from that frame; it no longer shortens the one already running.
+    """
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    feed(machine, 0, left_three_pinch=True, left_pointer=(0.5, 0.5))
+    feed(machine, 33, left_three_pinch=True, left_pointer=(0.5, 0.5))
+    feed(machine, 66, left_three_pinch=True, left_pointer=(0.5, 0.5))
+
+    # The hand vanishes from the frame: a detector dropout.
+    lost = feed(machine, 100, left_three_pinch=False, left_pointer=None)
+    check(
+        "the dropout alone closes nothing",
+        not [e for e in lost if e.kind == "window.cycle.end"],
+        str([e.kind for e in lost]),
+    )
+
+    # Most of the long grace passes with the hand still missing.
+    still = feed(machine, 100 + machine.config.switch_missing_ms - 150,
+                 left_three_pinch=False, left_pointer=None)
+    check(
+        "it is still open near the end of the dropout grace",
+        not [e for e in still if e.kind == "window.cycle.end"],
+        str([e.kind for e in still]),
+    )
+
+    # One visible frame where the pose is not a pinch: the short countdown starts
+    # here, so the long elapsed time does not commit the switcher immediately.
+    seen = feed(machine, 100 + machine.config.switch_missing_ms - 100,
+                left_three_pinch=False, left_pointer=None, left_visible=True)
+    check(
+        "a brief visible frame does not commit an old dropout",
+        not [e for e in seen if e.kind == "window.cycle.end"],
+        str([e.kind for e in seen]),
+    )
+
+    # The hand is pinched again: the switcher survives the whole episode.
+    resumed = feed(machine, 100 + machine.config.switch_missing_ms,
+                   left_three_pinch=True, left_pointer=(0.5, 0.5))
+    check(
+        "the pinch resumes without closing or reopening",
+        not [e for e in resumed if e.kind.startswith("window.cycle")],
+        str([e.kind for e in resumed]),
+    )
+
+
+def test_pinching_never_switches_desktops() -> None:
+    """A hand read as both a fist and a pinch must only drive the switcher."""
+    machine = MouthGestureMachine()
+    machine.arm(0)
+
+    events: list = []
+    for i in range(10):
+        events += feed(
+            machine,
+            i * 40,
+            left_three_pinch=True,
+            left_fist=True,
+            left_pointer=(0.20 + 0.06 * i, 0.5),
+        )
+
+    check(
+        "no desktop switch while the hand is pinched",
+        not [e for e in events if e.kind == "desktop.switch"],
+        str([e.kind for e in events]),
+    )
+    check(
+        "the switcher still stepped",
+        any(e.kind == "window.cycle.step" for e in events),
+        str([e.kind for e in events]),
+    )
+
+
+def test_the_left_pinch_reaches_the_second_row_of_the_switcher() -> None:
+    """Reported: the pinch only walks the first row of the shell's switcher.
+
+    With five windows the shell draws Alt+Tab as a grid - three above, two below -
+    and Tab never leaves the top row, so the second row was unreachable:
+
+        "it works for the first row, I can scroll left and right, but it doesn't
+         work on the rows below it. I should be able to move up and down as well."
+
+    The shell's switcher does accept the arrow keys while Alt is held (verified
+    against the real switcher by tools/switcher-probe.py). So the hand now steps
+    whichever axis it actually travelled furthest along, and the desktop sends
+    Up/Down for a vertical step instead of Tab.
+    """
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    step = machine.config.switch_step
+    gap = machine.config.switch_step_ms + 10
+
+    feed(machine, 0, left_three_pinch=True, left_pointer=(0.50, 0.30))
+    feed(machine, 33, left_three_pinch=True, left_pointer=(0.50, 0.30))
+
+    # Hand down the frame: the highlight should move a row *down*.
+    down = feed(machine, 66, left_three_pinch=True, left_pointer=(0.50, 0.30 + step))
+    down_steps = [e for e in down if e.kind == "window.cycle.step"]
+    check("moving the hand down steps a row", len(down_steps) == 1, str(len(down_steps)))
+    check(
+        "and it is a vertical step towards the next row",
+        down_steps and down_steps[0].detail.get("axis") == "vertical"
+        and down_steps[0].detail.get("direction") == "forward",
+        str(down_steps[0].detail) if down_steps else "no step",
+    )
+
+    # Hand back up: one row up.
+    up = feed(machine, 66 + gap, left_three_pinch=True, left_pointer=(0.50, 0.30))
+    up_steps = [e for e in up if e.kind == "window.cycle.step"]
+    check(
+        "moving the hand up steps back a row",
+        up_steps and up_steps[0].detail.get("axis") == "vertical"
+        and up_steps[0].detail.get("direction") == "backward",
+        str(up_steps[0].detail) if up_steps else "no step",
+    )
+
+    # Sideways is still Tab: the top row has to keep working.
+    right = feed(machine, 66 + gap * 2, left_three_pinch=True, left_pointer=(0.50 + step, 0.30))
+    right_steps = [e for e in right if e.kind == "window.cycle.step"]
+    check(
+        "sideways is still a horizontal step",
+        right_steps and right_steps[0].detail.get("axis") == "horizontal"
+        and right_steps[0].detail.get("direction") == "forward",
+        str(right_steps[0].detail) if right_steps else "no step",
+    )
+
+
+def test_a_diagonal_pinch_steps_one_axis_not_two() -> None:
+    """One hand movement must cost one step, however diagonal it is.
+
+    Both axes are live now, so a sweep that travels a step in x *and* a step in y
+    on the same frame would otherwise send Tab and Down together - two rows of the
+    grid in one frame, which is not what the hand did.
+    """
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    step = machine.config.switch_step
+
+    feed(machine, 0, left_three_pinch=True, left_pointer=(0.50, 0.50))
+    feed(machine, 33, left_three_pinch=True, left_pointer=(0.50, 0.50))
+
+    # Dominated by the vertical: a stray sideways drift must not add a Tab.
+    events = feed(machine, 66, left_three_pinch=True, left_pointer=(0.50 + step * 0.4, 0.50 + step))
+    steps = [e for e in events if e.kind == "window.cycle.step"]
+    check("a diagonal move sends one step", len(steps) == 1, str(len(steps)))
+    check(
+        "and the dominant axis decides which",
+        steps and steps[0].detail.get("axis") == "vertical",
+        str(steps[0].detail) if steps else "no step",
+    )
+
+
+def test_a_downward_pinch_with_sideways_drift_still_steps_down() -> None:
+    """Reported again after the arrows were added: "it did not move up and down."
+
+    A hand moving down the frame rotates the palm a little as the arm drops, so
+    the sideways drift can be nearly as large as the downward travel. Choosing
+    the axis per frame by "whichever is larger" then sends a Tab for most of the
+    downward move, and the highlight walks along the row - which is exactly what
+    the user saw. The axis is locked for the gesture instead.
+    """
+    machine = MouthGestureMachine()
+    machine.arm(0)
+
+    x, y = 0.40, 0.30
+    feed(machine, 0, left_three_pinch=True, left_pointer=(x, y))
+    feed(machine, 33, left_three_pinch=True, left_pointer=(x, y))
+
+    steps: list = []
+    for i in range(1, 25):
+        x += 0.012   # drift, not intent
+        y += 0.020   # the gesture
+        steps += [
+            e for e in feed(machine, 33 + i * 40, left_three_pinch=True, left_pointer=(x, y))
+            if e.kind == "window.cycle.step"
+        ]
+
+    axes = [e.detail.get("axis") for e in steps]
+    check("the downward sweep steps several times", len(steps) >= 3, str(len(steps)))
+    check("every step of it is a row step", axes == ["vertical"] * len(axes), str(axes))
+
+
+def test_the_pinch_can_turn_a_corner_without_losing_a_step() -> None:
+    """Walking along the row and then down it must work in one gesture.
+
+    The down-the-frame travel that follows a sideways step is measured from where
+    the sideways step left the anchor, so the corner is taken without the hand
+    having to go back first - and without the banked sideways travel being spent
+    as a second Tab when the axis changes.
+    """
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    step_h = machine.config.switch_step
+    step_v = machine.config.switch_step_vertical
+    gap = machine.config.switch_step_ms + 10
+
+    feed(machine, 0, left_three_pinch=True, left_pointer=(0.30, 0.30))
+    feed(machine, 33, left_three_pinch=True, left_pointer=(0.30, 0.30))
+
+    across = feed(machine, 66, left_three_pinch=True, left_pointer=(0.30 + step_h, 0.30))
+    across_steps = [e for e in across if e.kind == "window.cycle.step"]
+    check(
+        "the first move goes along the row",
+        across_steps and across_steps[0].detail.get("axis") == "horizontal",
+        str([e.detail for e in across_steps]),
+    )
+
+    # Corner: from where the sideways step left the anchor, go down.
+    down = feed(
+        machine, 66 + gap, left_three_pinch=True,
+        left_pointer=(0.30 + step_h, 0.30 + step_v),
+    )
+    down_steps = [e for e in down if e.kind == "window.cycle.step"]
+    check("the corner drops a row", len(down_steps) == 1, str(len(down_steps)))
+    check(
+        "and it is a row step, not a second Tab",
+        down_steps and down_steps[0].detail.get("axis") == "vertical",
+        str(down_steps[0].detail) if down_steps else "no step",
+    )
+
+    # A row is less reach than a column, because the grid is short.
+    check(
+        "a row step needs less travel than a window step",
+        step_v < step_h,
+        f"vertical={step_v} horizontal={step_h}",
+    )
+
+
+def test_the_switcher_steps_at_most_once_per_shell_tap() -> None:
+    """Steps go to the shell as Tab keystrokes, and the shell drops fast ones.
+
+    Reported: "the 3 pinch on the left hand to switch windows is very buggy,
+    especially when multiple windows are open." With ten windows, a hand sliding
+    at 30 fps crossed a whole step in two frames, so two Tabs went out inside
+    70 ms; the shell coalesced them and the highlight moved one window instead of
+    two. The travel is banked, not thrown away, so the next step lands where the
+    hand actually got to.
+    """
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    step = machine.config.switch_step
+    feed(machine, 0, left_three_pinch=True, left_pointer=(0.20, 0.5))
+    feed(machine, 33, left_three_pinch=True, left_pointer=(0.20, 0.5))
+
+    # Two whole steps of travel inside one tap interval: one step now, the other
+    # held back.
+    burst = feed(machine, 66, left_three_pinch=True, left_pointer=(0.20 + step * 2, 0.5))
+    first = [e for e in burst if e.kind == "window.cycle.step"]
+    check("a fast slide does not send two Tabs at once", len(first) == 1, str(len(first)))
+
+    later = feed(machine, 66 + machine.config.switch_step_ms + 10, left_three_pinch=True,
+                 left_pointer=(0.20 + step * 2, 0.5))
+    check(
+        "the banked travel steps as soon as the shell can take it",
+        any(e.kind == "window.cycle.step" for e in later),
+        str([e.kind for e in later]),
+    )
+
+
+def test_one_wild_frame_does_not_run_through_the_switcher() -> None:
+    """A re-segmented frame must not be spent as a burst of steps.
+
+    The step remainder is kept across frames on purpose, so a single frame that
+    jumped half the frame used to be paid out one window per frame for the next
+    several frames - the highlight ran off on its own.
+    """
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    feed(machine, 0, left_three_pinch=True, left_pointer=(0.30, 0.5))
+    feed(machine, 33, left_three_pinch=True, left_pointer=(0.30, 0.5))
+
+    glitch = feed(machine, 66, left_three_pinch=True, left_pointer=(0.95, 0.5))
+    check(
+        "a wild frame does not step the switcher",
+        not [e for e in glitch if e.kind == "window.cycle.step"],
+        str([e.kind for e in glitch]),
+    )
+    # And the hand is re-anchored where it now is, so the next real slide works
+    # from there rather than paying out the phantom travel.
+    after = feed(machine, 200, left_three_pinch=True, left_pointer=(0.95, 0.5))
+    check(
+        "and the phantom travel is not paid out afterwards",
+        not [e for e in after if e.kind == "window.cycle.step"],
+        str([e.kind for e in after]),
+    )
+
+
+def test_a_pinched_thumb_is_not_a_peace_sign() -> None:
+    """The window switcher's own pose is a V once the thumb is ignored.
+
+    Reported: "it confuses a lot of gestures with the peace symbol." The
+    three-finger pinch is thumb + index + middle with ring and pinky folded -
+    exactly the finger shape of a peace sign. It is also held far longer than the
+    three-second peace hold, so using the switcher could disarm every other
+    gesture mid-use. The thumb is now part of the test.
+    """
+    from orbit_gestures.geometry import peace_sign_pose
+
+    switcher = make_folded_three_finger_pinch(0.5, 0.4)
+    check("the switcher's pinch is not a peace sign", not peace_sign_pose(switcher))
+
+    click = make_aiming_hand(0.5, 0.4, pinched=True)
+    check("a right-hand click is not a peace sign", not peace_sign_pose(click))
+
+    # A V with the thumb held away - to the side, or across the palm - still is.
+    spread = make_peace_hand(Point(0.5, 0.4))
+    check("a spread V is still a peace sign", peace_sign_pose(spread, require_orientation=False))
+
+def test_the_right_hand_keeps_working_while_the_switcher_is_open() -> None:
+    """Both hands at once: the left holds the switcher, the right points and clicks.
+
+    Reported: "while the left hand holds the window switcher open, the right hand
+    should be able to point and click the close button on a preview". The two
+    hands are read from separate landmarks and the pointer path never consulted
+    the switcher, but nothing tested that, and one `elif` in the update order was
+    all it would have taken to make the right hand dead for the whole Alt hold.
+    """
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    # The left hand opens the switcher and stays pinched for the whole test.
+    for t in (0, 33, 66):
+        feed(machine, t, left_three_pinch=True, left_pointer=(0.40, 0.50))
+
+    events: list = []
+    for i, t in enumerate(range(100, 900, 80)):
+        events += feed(
+            machine,
+            t,
+            pointer=(0.30 + 0.02 * i, 0.40),
+            pinching=i >= 3,
+            left_three_pinch=True,
+            left_pointer=(0.40, 0.50),
+        )
+
+    check(
+        "the pointer kept moving while the switcher was open",
+        machine.pointer is not None and machine.pointer[0] > 0.40,
+        str(machine.pointer),
+    )
+    check(
+        "the right hand still pressed while the switcher was open",
+        any(e.kind == "pointer.press" for e in events),
+        str([e.kind for e in events]),
+    )
+    check(
+        "and the right hand did not step the switcher",
+        not [e for e in events if e.kind == "window.cycle.step"],
+        str([e.kind for e in events]),
+    )
+
+
+def test_a_window_is_not_grabbed_while_the_switcher_is_open() -> None:
+    """The two hands are independent, but the two *results* cannot overlap.
+
+    Opening the shell switcher leaves the Alt key held. A right-hand grab that
+    completed during that hold picked a window up underneath the switcher, and
+    then whichever gesture released first decided what happened to the other. The
+    carry wins, because it is the one physically moving something.
+    """
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    for t in (0, 33, 66):
+        feed(machine, t, in_front=False, left_three_pinch=True, left_pointer=(0.40, 0.50))
+
+    events: list = []
+    for t in range(100, 1200, 60):
+        events += feed(
+            machine, t, in_front=True, distance=0.9, curl=0.9,
+            left_three_pinch=True, left_pointer=(0.40, 0.50),
+        )
+
+    check(
+        "no window is grabbed while the switcher is open",
+        not [e for e in events if e.kind == "window.grab"],
+        str([e.kind for e in events]),
+    )
+    check("but the switcher stayed open", machine.switcher_open)
+
+
+def test_the_switcher_does_not_open_under_a_held_window() -> None:
+    """And the other way round: a carried window is not handed to the switcher."""
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    events: list = []
+    for t in range(0, 800, 60):
+        events += feed(machine, t, in_front=True, distance=0.9, curl=0.9)
+    check("the fist grabbed the window", any(e.kind == "window.grab" for e in events),
+          str([e.kind for e in events]))
+
+    more: list = []
+    for t in range(800, 1400, 60):
+        more += feed(machine, t, in_front=True, distance=0.9, curl=0.9,
+                     left_three_pinch=True, left_pointer=(0.40, 0.50))
+    check(
+        "the switcher did not open while a window was held",
+        not [e for e in more if e.kind == "window.cycle.start"],
+        str([e.kind for e in more]),
+    )
+
+
+def test_a_folded_three_finger_pinch_counts_as_the_left_hand_gesture() -> None:
+    """The pose the user actually makes was rejected by the scroll gate.
+
+    Requested: "pinch with 3 fingers on my LEFT HAND ... like pressing alt + tab",
+    then reported back as "there is something wrong because now nothing works".
+    The reused scroll detector requires the index to stay nearly straight
+    (curl < 0.40) so the right hand's fist cannot become a wheel. A real pinch
+    bends the index to bring its tip to the thumb - measured here at curl ~1.0 -
+    so every left-hand pinch was discarded, and the left hand has no cursor that
+    would have shown why.
+    """
+    folded = make_folded_three_finger_pinch()
+    curls = finger_curls(folded)
+    check(
+        "the fixture really folds the index",
+        curls[0] > 0.9,
+        str([round(c, 2) for c in curls]),
+    )
+    # The right hand makes the same pose for scrolling, and used to be refused by
+    # the same rule - reported as "the right hand 3 pinch gesture does not work, it
+    # clicks instead". The ring and pinky being open is what tells this hand from a
+    # fist, so the scroll gate accepts it as well now.
+    check("and the right hand's scroll gate accepts it too", three_finger_pinch(folded))
+    check(
+        "so it is a scroll and never a click",
+        detect_pointer(folded).reason == "scroll" and not detect_pointer(folded).pinch,
+        detect_pointer(folded).reason,
+    )
+    check("the left-hand pinch accepts it", left_three_finger_pinch(folded))
+    check(
+        "index and middle both meet the thumb",
+        pinch_distance(folded) < 0.2 and middle_pinch_distance(folded) < 0.2,
+        f"{pinch_distance(folded):.2f}, {middle_pinch_distance(folded):.2f}",
+    )
+
+
+def test_the_left_hand_pinch_still_refuses_a_fist_and_an_open_hand() -> None:
+    """Allowing a folded index must not turn a balled hand into the switcher.
+
+    The left hand's competing gesture is the desktop swipe, made with a fist. If
+    the pinch detector accepted that too, a resting hand would hold Alt down and
+    the desktop would stop switching, so both directions have to be tested.
+    """
+    fist = make_anatomical_hand(Point(0.5, 0.5), curled=True)
+    check("a fist is not the left pinch", not left_three_finger_pinch(fist))
+    check(
+        "a relaxed fist is not the left pinch",
+        not left_three_finger_pinch(make_partly_closed_hand(Point(0.5, 0.5))),
+    )
+    check(
+        "an open hand is not the left pinch",
+        not left_three_finger_pinch(make_anatomical_hand(Point(0.5, 0.5))),
+    )
+    check("no hand is not the left pinch", not left_three_finger_pinch(None))
+    check(
+        "the right hand's reaching scroll pose still counts",
+        left_three_finger_pinch(make_scroll_hand(0.5, 0.5)),
+    )
+
+
+def test_a_slightly_further_middle_finger_is_still_a_pinch() -> None:
+    """The middle tip is allowed to sit further out than the index.
+
+    The first hardware build rejected any pinch where the middle tip was more
+    than 0.12 hand widths further from the thumb than the index tip. The middle
+    finger is longer, so a comfortable pinch naturally puts it further out; on
+    the live log several genuine pinches sat just inside that margin. Both tips
+    only have to meet the thumb, which is the rule the gesture actually needs.
+    """
+    hand = make_folded_three_finger_pinch()
+    tip = hand[HAND_MIDDLE_TIP]
+    hand[HAND_MIDDLE_TIP] = Point(tip.x + 0.03, tip.y + 0.02)
+    check(
+        "the middle tip is well outside the old margin",
+        middle_pinch_distance(hand) - pinch_distance(hand) > 0.12,
+        f"{middle_pinch_distance(hand):.2f} - {pinch_distance(hand):.2f}",
+    )
+    check("but it still meets the thumb", middle_pinch_distance(hand) < 0.55)
+    check("so the pinch is accepted", left_three_finger_pinch(hand))
+
+
+def test_the_left_pinch_latch_steadies_a_flickering_hand() -> None:
+    """Raw pinch distances chatter on hardware; the latch must not.
+
+    Measured on the real service: with the hand held in a pinch the measured
+    distances crossed the gate every other frame. The service logged 82 on/off
+    transitions in two minutes, the switcher's two-frame confirmation never saw
+    two pinched frames in a row, and the gesture did nothing at all.
+
+    Two kinds of flicker are covered: a genuine pinch whose middle distance
+    spikes just past the gate on some frames, and a detector that loses the hand
+    outright for one frame at a time.
+    """
+    pinch = make_folded_three_finger_pinch()
+    loose = make_folded_three_finger_pinch()
+    tip = loose[HAND_MIDDLE_TIP]
+    loose[HAND_MIDDLE_TIP] = Point(tip.x + 0.05, tip.y + 0.04)
+    open_hand = make_anatomical_hand(Point(0.5, 0.5))
+
+    check(
+        "the loose pose really is outside the raw gate",
+        not left_three_finger_pinch(loose),
+        f"{middle_pinch_distance(loose):.2f}",
+    )
+
+    latch = PinchLatch()
+    states = [
+        latch.update(pinch if i % 2 == 0 else loose, None, i * 33)
+        for i in range(12)
+    ]
+    check("a spiking distance still latches on", states[-1], str(states))
+    check(
+        "and never chatters off while the hand is held",
+        not any(not state for state in states[3:]),
+        str(states),
+    )
+
+    # A dropped frame is not a release. The session log that produced these
+    # numbers had 133 single-frame dropouts inside 437 "pinch off" transitions -
+    # the hand was measured again on the next frame, having never moved.
+    latch = PinchLatch()
+    latch.update(pinch, None, 0)
+    held = latch.update(None, None, 33)
+    check("one dropped frame keeps the pinch", held, str(held))
+    back = latch.update(pinch, None, 66)
+    check("and the pinch is still on when the hand returns", back, str(back))
+    check("with the history intact", latch.index is not None)
+
+    # Believing the hand is gone still has to happen, and quickly: the switcher
+    # cannot be left with Alt down. The latch now holds a missing hand for
+    # 450 ms because a live slide dropped frames for longer than 150 ms, so the
+    # test waits past that window.
+    latch = PinchLatch()
+    latch.update(pinch, None, 0)
+    states = [latch.update(None, None, 33 + i * 33) for i in range(20)]
+    check("the latch lets go once the hand is really gone", not states[-1], str(states))
+    latch.update(None, None, latch.forget_ms + 500)
+    check("a long loss clears it", latch.index is None and not latch.on)
+
+    released = [latch.update(open_hand, None, 600 + i * 33) for i in range(8)]
+    check("an open hand releases it", not released[-1], str(released))
+
+
+def test_the_pinch_latch_ignores_a_bimodal_distance_reading() -> None:
+    """The log that made the switcher useless, replayed as a test.
+
+    A real two-minute session recorded 436 pinch-on and 437 pinch-off
+    transitions and opened the shell's Alt+Tab switcher 192 times while the user
+    held the pinch still. The readings were bimodal, not noisy: the
+    thumb-to-middle distance alternated between a pinched ~0.05 and a
+    re-segmented ~0.95 every few frames, so an exponential average sat on the
+    threshold and crossed it on every frame.
+
+    With the median filter and the asymmetric release the latch should come on
+    once and stay on, which is what makes the switcher holdable.
+    """
+    pinch = make_folded_three_finger_pinch()
+    # The same hand, on the frames where MediaPipe puts the middle fingertip back
+    # at the knuckle. Only the depth is wrong; the pose never moved.
+    spiked = make_folded_three_finger_pinch()
+    tip = spiked[HAND_MIDDLE_TIP]
+    spiked[HAND_MIDDLE_TIP] = Point(tip.x - 0.02, tip.y - 0.14)
+
+    check(
+        "the spike really does read as an open middle finger",
+        middle_pinch_distance(spiked) > 1.0,
+        f"{middle_pinch_distance(spiked):.2f}",
+    )
+
+    latch = PinchLatch()
+    states = []
+    for i in range(30):
+        # Two pinched frames, then one spike: the pattern from the log.
+        hand = spiked if i % 3 == 2 else pinch
+        states.append(latch.update(hand, None, i * 33))
+
+    transitions = sum(
+        1 for a, b in zip(states, states[1:]) if a != b
+    )
+    check("the latch turns on", any(states), str(states))
+    check(
+        "and does not chatter while the hand is held",
+        transitions <= 2,
+        f"{transitions} transitions: {states}",
+    )
+
+
+def test_a_relaxed_fist_is_not_a_three_finger_pinch() -> None:
+    """The reported confusion, with the numbers that caused it.
+
+    Reported: "it keeps getting confused between left fist moving left and right
+    and left 3 pinch left and right". The session log showed both gestures firing
+    for the same hand, and the second report finally made the reason obvious: the
+    accepted "pinches" printed `outer=0.48, 0.51, 0.50, 0.52` while genuine ones
+    printed `0.00-0.11`. The old 0.55 ring/pinky gate sat in the middle of the
+    fist's own range.
+
+    The two tip-to-thumb distances cannot help here - a relaxed fist rests its
+    thumb on the curled fingertips, so it reads inside the same gate a pinch does -
+    which is why this fixture is built to have both of them pass.
+    """
+    fist = make_relaxed_fist()
+    pinch = make_folded_three_finger_pinch()
+    curls = _closure_curls(fist, None)
+
+    check(
+        "the fist fixture really does pass both distance gates",
+        pinch_distance(fist) < PinchLatch().pinch_on
+        and middle_pinch_distance(fist) < PinchLatch().pinch_on,
+        f"index={pinch_distance(fist):.2f} middle={middle_pinch_distance(fist):.2f}",
+    )
+    check(
+        "and it is the outer fingers that give it away",
+        max(curls[2], curls[3]) > PinchLatch().open_curl,
+        f"outer={max(curls[2], curls[3]):.2f}",
+    )
+
+    latch = PinchLatch()
+    states = [latch.update(fist, None, i * 33) for i in range(12)]
+    check("a held fist never opens the window switcher", not any(states), str(states))
+
+    # The same hand *moving* - which is what a desktop swipe is - must not either.
+    latch = PinchLatch()
+    moving = []
+    for i in range(12):
+        hand = make_relaxed_fist(x=0.5 + i * 0.03)
+        moving.append(latch.update(hand, None, i * 33))
+    check("a fist sweeping sideways stays a fist", not any(moving), str(moving))
+
+    # A real pinch still opens on the second frame, and keeps holding while the
+    # outer fingers relax a little (the hold gate is deliberately looser).
+    latch = PinchLatch()
+    check("a real pinch still latches on", latch.update(pinch, None, 0), str(latch.on))
+    relaxed = make_folded_three_finger_pinch()
+    for mcp_i, _pip_i, tip_i in (FINGER_CHAINS[2], FINGER_CHAINS[3]):
+        base = relaxed[mcp_i]
+        tip = relaxed[tip_i]
+        relaxed[tip_i] = Point(base.x + (tip.x - base.x) * 0.62, base.y + (tip.y - base.y) * 0.62)
+    check(
+        "and survives the hand turning while it is held",
+        latch.update(relaxed, None, 66),
+        f"outer={max(_closure_curls(relaxed, None)[2:4]):.2f}",
+    )
+
+
+def test_the_pinch_latch_releases_when_the_pose_really_ends() -> None:
+    """Sticky must not mean stuck: a released hand still ends the gesture.
+
+    The switcher has to close and commit on a real release, so the debounce is
+    bounded - `off_ms` of a sustained open pose, not "until the hand leaves".
+    """
+    pinch = make_folded_three_finger_pinch()
+    open_hand = make_anatomical_hand(Point(0.5, 0.5))
+
+    latch = PinchLatch()
+    check("a clean pinch latches immediately", latch.update(pinch, None, 0))
+    for i in range(1, 4):
+        latch.update(pinch, None, i * 33)
+
+    # The hand opens. The first frames are still held - that is the debounce.
+    states = [latch.update(open_hand, None, 100 + i * 33) for i in range(20)]
+    first_off = next((i for i, state in enumerate(states) if not state), None)
+    check("it does release", first_off is not None, str(states))
+    check(
+        "after the debounce, not on the first open frame",
+        first_off is not None and first_off * 33 >= latch.off_ms - 33,
+        f"released after {None if first_off is None else first_off * 33} ms",
+    )
+    check(
+        "and it stays released",
+        first_off is not None and not any(states[first_off:]),
+        str(states),
+    )
+
+
+def test_a_held_switcher_survives_a_loosened_pinch() -> None:
+    """A hand sliding sideways must not have to keep a perfect pinch.
+
+    Live log: while the left hand travelled, the latch saw index 0.51-0.94 and
+    middle 0.89-1.04, and the 0.78 hold gate ended the switcher after about two
+    windows. The same frames also brought the hand to 0.25-0.66 face widths,
+    inside the old 0.90 front hold gate. Neither is a release; an open hand is.
+    """
+    tight = make_folded_three_finger_pinch()
+    latch = PinchLatch()
+    for i in range(4):
+        check("the tight pinch is held", latch.update(tight, None, i * 33), str(i))
+
+    # The thumb drifts off the two fingertips as the wrist rolls: a real
+    # loosened pinch, measured at index ~1.01 and middle ~1.05 on this fixture.
+    loosened = list(tight)
+    for tip in (HAND_INDEX_TIP, HAND_MIDDLE_TIP):
+        loosened[tip] = Point(loosened[tip].x, loosened[tip].y + 0.12)
+    states = [
+        latch.update(loosened, None, 132 + i * 33, distance=0.35) for i in range(12)
+    ]
+    check("a loosened pinch stays latched", all(states), str(states))
+
+    # Opening the hand is still the release, and it still commits.
+    open_hand = make_anatomical_hand(Point(0.5, 0.5))
+    opened = [
+        latch.update(open_hand, None, 600 + i * 33, distance=1.6) for i in range(20)
+    ]
+    first_off = next((i for i, state in enumerate(opened) if not state), None)
+    check("an open hand releases it", first_off is not None, str(opened))
+    check(
+        "and it stays released",
+        first_off is not None and not any(opened[first_off:]),
+        str(opened),
+    )
+
+
+def test_a_peace_sign_is_recognised_with_a_relaxed_ring_finger() -> None:
+    """The pause gesture has to survive a natural V sign, not a perfect one.
+
+    The old thresholds (extended < 0.30, folded >= 0.60) demanded a ramrod
+    straight index/middle plus an almost fully balled ring and pinky, so the
+    pose the user actually makes — ring finger half-following the middle one —
+    never registered and the pause toggle could not be fired at all.
+    """
+    v_sign = make_peace_hand(Point(0.5, 0.5), ring_curl=0.50, pinky_curl=0.55)
+    check("a relaxed V sign is a peace sign", peace_sign_pose(v_sign))
+
+    tight = make_peace_hand(Point(0.5, 0.5), ring_curl=0.75, pinky_curl=0.80)
+    check("a tight V sign is still a peace sign", peace_sign_pose(tight))
+
+    # One outer finger reading low must not veto the pose: the pinky hides behind
+    # the palm in most views.
+    lopsided = make_peace_hand(Point(0.5, 0.5), ring_curl=0.38, pinky_curl=0.70)
+    check("one half-curled outer finger is tolerated", peace_sign_pose(lopsided))
+
+    open_hand = make_peace_hand(Point(0.5, 0.5), ring_curl=0.10, pinky_curl=0.10)
+    check("an open hand is not a peace sign", not peace_sign_pose(open_hand))
+
+    fist = make_peace_hand(Point(0.5, 0.5), ring_curl=0.90, pinky_curl=0.90, index_curl=0.85, middle_curl=0.85)
+    check("a fist is not a peace sign", not peace_sign_pose(fist))
+
+    # Three fingers up (index, middle, ring) is a common slip and must not pause
+    # gesture control by accident.
+    three_up = make_peace_hand(Point(0.5, 0.5), ring_curl=0.12, pinky_curl=0.75)
+    check("three fingers up is not a peace sign", not peace_sign_pose(three_up))
+
+    # Reported: "the peace sign doesn't register... it only works when I lift my
+    # right hand and cross my fingers". A hand held up naturally - fingers
+    # relaxed rather than stiffened - reads around 0.5 of the curl scale, and the
+    # old `curl < 0.42` gate rejected it. Nothing about the shape changed; only
+    # the finger had to be jammed straight.
+    relaxed_v = make_peace_hand(
+        Point(0.5, 0.5), index_curl=0.50, middle_curl=0.52, ring_curl=0.85, pinky_curl=0.88
+    )
+    check("a relaxed, un-crossed V sign is a peace sign", peace_sign_pose(relaxed_v))
+
+    # The other side of the same coin: the looser raised gate must not turn a
+    # flat hand with two lazy fingers into a pause gesture.
+    flat = make_peace_hand(
+        Point(0.5, 0.5), index_curl=0.45, middle_curl=0.48, ring_curl=0.30, pinky_curl=0.28
+    )
+    check("a flat hand with lazy fingers is not a peace sign", not peace_sign_pose(flat))
+
+    check("no hand is not a peace sign", not peace_sign_pose(None))
+
+
+def test_releasing_the_switcher_does_not_also_slide_the_desktop() -> None:
+    """Ending a window-switch gesture must not move a virtual desktop too.
+
+    Reported from a real session log: the pinch slid sideways to move through
+    windows, and the moment it was released the hand closed into what the tracker
+    calls a fist - with most of a `desktop_step` of sideways travel already
+    behind it. The service logged `desktop.switch right` 56 ms after the pinch
+    ended, underneath the switcher that was still committing.
+    """
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    # A fist already anchored the swipe before the pinch began, which is the case
+    # that broke: the anchor then sat well behind the hand.
+    feed(machine, 0, left_fist=True, left_pointer=(0.30, 0.5))
+    feed(machine, 33, left_three_pinch=True, left_pointer=(0.32, 0.5))
+    # Two pinched frames open it, and this one anchors the slide.
+    opened = feed(machine, 66, left_three_pinch=True, left_pointer=(0.44, 0.5))
+    check(
+        "the slide opens the switcher",
+        "window.cycle.start" in [e.kind for e in opened],
+        str([e.kind for e in opened]),
+    )
+
+    released: list = []
+    # The hand closes as the pinch lets go: the service reports it as a fist, and
+    # it is 0.3 of the frame away from where the swipe anchor was.
+    for t in (130, 200, 300, 480):
+        released += feed(machine, t, left_fist=True, left_pointer=(0.62, 0.5))
+
+    kinds = [e.kind for e in released]
+    check("releasing the pinch closes the switcher", kinds.count("window.cycle.end") == 1, str(kinds))
+    check(
+        "the closing hand does not slide a desktop as well",
+        "desktop.switch" not in kinds,
+        str(kinds),
+    )
+
+    # Once the hand has settled, a deliberate fist sweep still works: the reset
+    # must not disable the desktop gesture for the rest of the session.
+    machine2 = MouthGestureMachine()
+    machine2.arm(0)
+    feed(machine2, 0, left_three_pinch=True, left_pointer=(0.30, 0.5))
+    feed(machine2, 33, left_three_pinch=True, left_pointer=(0.30, 0.5))
+    feed(machine2, 66, left_three_pinch=False, left_pointer=(0.30, 0.5))
+    feed(machine2, 200, left_three_pinch=False, left_pointer=None)
+    settled: list = []
+    for t, x in [(900, 0.30), (933, 0.36), (966, 0.44), (999, 0.52), (1032, 0.60)]:
+        settled += feed(machine2, t, left_fist=True, left_pointer=(x, 0.5))
+    check(
+        "a fist sweep after the switcher still switches desktops",
+        "desktop.switch" in [e.kind for e in settled],
+        str([e.kind for e in settled]),
+    )
+
+
+def test_the_left_pinch_latch_refuses_a_fist() -> None:
+    """Smoothing must not turn a closed hand into a held Alt key."""
+    latch = PinchLatch()
+    fist = make_anatomical_hand(Point(0.5, 0.5), curled=True)
+    states = [latch.update(fist, None, i * 33) for i in range(12)]
+    check("a fist never latches the pinch", not any(states), str(states))
+
+    latch.reset()
+    check("no hand resets it", not latch.update(None, None, 500))
+    check("and clears the history", latch.index is None and not latch.on)
+
+
+def _fist_at_curl(target: float) -> list[Point]:
+    """A closed hand relaxed until `finger_curl` reads `target`.
+
+    Bisects a single scale factor applied to every fingertip about its own
+    knuckle, which is the one degree of freedom that changes the curl reading
+    without changing the pose.
+    """
+
+    opened = make_anatomical_hand(Point(0.5, 0.75), curled=False)
+    closed = make_anatomical_hand(Point(0.5, 0.75), curled=True)
+
+    def build(t: float) -> list[Point]:
+        hand = [Point(p.x, p.y, p.z) for p in opened]
+        for tip_index in (8, 12, 16, 20):
+            a, b = opened[tip_index], closed[tip_index]
+            hand[tip_index] = Point(
+                a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t
+            )
+        return hand
+
+    low, high = 0.0, 1.0
+    for _ in range(40):
+        mid = (low + high) / 2
+        if finger_curl(build(mid)) < target:
+            low = mid
+        else:
+            high = mid
+    return build((low + high) / 2)
+
+
+def test_a_relaxed_fist_still_grabs_with_the_grab_gate() -> None:
+    """Reported: "grabbing windows with my right hand is also very buggy now."
+
+    The shared fist gate is 0.65, which was raised so a hand folded *at rest* stops
+    grabbing. A real fist held out in front on an extended arm is not squeezed -
+    it reads 0.55-0.62 - so with the entry gate at the shared value the grab fired
+    late, or not at all, and had to be re-made. The service now passes
+    `GRAB_CURL_THRESHOLD` (0.58), which is safe here because the grab also has to
+    be in front of the mouth and held still for `grab_hold_ms`.
+    """
+    face = make_face()
+    hand = _fist_at_curl(0.60)
+    curl = finger_curl(hand)
+    check(
+        "the relaxed fist sits between the two gates",
+        GRAB_CURL_THRESHOLD <= curl < FIST_CURL_THRESHOLD,
+        f"curl={curl:.2f}",
+    )
+    strict = detect_fist(hand, face)
+    check(
+        "the shared gate is why it used to miss the grab",
+        not strict.curled,
+        f"curl={strict.curl:.2f} reason={strict.reason}",
+    )
+    relaxed = detect_fist(hand, face, curl_threshold=GRAB_CURL_THRESHOLD)
+    check(
+        "a relaxed fist in front now grabs",
+        relaxed.curled and relaxed.in_front,
+        f"curl={relaxed.curl:.2f} reason={relaxed.reason}",
+    )
+
+
+def test_a_held_grab_survives_a_squeeze_that_would_not_start_one() -> None:
+    """The window must not drop out of the user's hand mid-drag.
+
+    A drag relaxes the fingers, and one frame reading below the entry gate used to
+    release the window - the hand then had to be re-clenched. Once a grab exists it
+    is judged against `GRAB_HOLD_CURL`, so it survives what would not start it.
+    """
+    face = make_face()
+    hand = _fist_at_curl(0.26)
+    fresh = detect_fist(hand, face, curl_threshold=GRAB_CURL_THRESHOLD)
+    check("a fresh grab at this squeeze does not start", not fresh.curled, f"curl={fresh.curl:.2f}")
+    held = detect_fist(hand, face, curl_threshold=GRAB_CURL_THRESHOLD, held=True)
+    check(
+        "but a grab already held keeps the window",
+        held.curled and held.in_front,
+        f"curl={held.curl:.2f} reason={held.reason}",
+    )
+
+
+def test_the_pinch_latch_survives_a_finger_that_relaxes() -> None:
+    """A held switcher must not drop because the middle finger eased off.
+
+    Reported: "the 3 pinch on my left hand is not very responsive". Part of that
+    was the latch letting go the moment one distance crept past 0.70 of a hand
+    width, which happens constantly while the hand travels - a pinch does not stay
+    at its tightest for a whole Alt+Tab. The hold gate is now 0.78, so a relaxed
+    finger keeps the switcher open while a balled fist still cannot hold it (its
+    ring and pinky are curled, which is what refuses it, not the distance).
+    """
+    pinch = make_folded_three_finger_pinch()
+    latch = PinchLatch()
+    check("a clean pinch latches", latch.update(pinch, None, 0))
+
+    # Ease the middle fingertip away from the thumb until the distance sits in the
+    # relaxed band the old gate would have refused.
+    relaxed = copy.deepcopy(pinch)
+    thumb = relaxed[HAND_THUMB_TIP]
+    # `middle_pinch_distance` is already in hand widths, so walk the tip out until
+    # it measures 0.73 - between the new hold gate (0.78) and the old one (0.70).
+    target = 0.73
+    step = 0.0005 * hand_width(relaxed)
+    for _ in range(4000):
+        if middle_pinch_distance(relaxed) >= target:
+            break
+        middle = relaxed[HAND_MIDDLE_TIP]
+        dx, dy = middle.x - thumb.x, middle.y - thumb.y
+        norm = (dx * dx + dy * dy) ** 0.5 or 1.0
+        relaxed[HAND_MIDDLE_TIP] = Point(middle.x + dx / norm * step, middle.y + dy / norm * step)
+    measured = middle_pinch_distance(relaxed)
+    check(
+        "the relaxed pose really is outside the old hold gate",
+        measured > 0.70,
+        f"{measured:.2f}",
+    )
+    states = [latch.update(relaxed, None, 100 + i * 33) for i in range(10)]
+    check("a relaxed pinch keeps the switcher open", all(states), str(states))
+
+
+def test_every_check_passed() -> None:
+    """Fail the suite if any `check(...)` failed.
+
+    Every assertion in this file is *recorded* by `check()` rather than raised, so
+    that `python tests/test_gesture.py` can print one readable table. Under pytest
+    that meant a failing check was collected, ignored, and the run reported green:
+    the suite claimed 161 passing tests while 22 real checks were failing. This
+    last test is what makes `pytest` honest.
+    """
+    failures = [f"{name}  ({detail})" for name, ok, detail in _results if not ok]
+    assert not failures, "failed checks:\n" + "\n".join(failures)
 
 
 def main() -> int:

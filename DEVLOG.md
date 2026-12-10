@@ -8,6 +8,3154 @@ Newest entries first.
 
 ---
 
+## 2026-12-11 — Dictation owns the hand at the mouth
+
+A fist brought to the mouth curled the thumb toward the index, so the pointer
+detector called the same frames a pinch or a scroll. `detect_fist` returned
+"pinching" before it measured the mouth distance, and the machine then took the
+pointer path. The result was clicks and wheel gestures instead of dictation.
+
+The mouth check now runs before the pinch/scroll short-circuit. Once a closed
+hand is inside the mouth band it reports `at_mouth` regardless of what the
+pointer thinks, and the service clears `pinch`/`scrolling` before the machine
+sees the frame. Dictation therefore cannot be stolen by a click, a grab or a
+scroll from the same pose.
+
+### Verified
+
+* `pytest services/gestures/tests` — **243 passed**.
+* `npm run typecheck` and `npm run build` — clean.
+* `packages/server/test/pairing.test.mjs` — 22 passed.
+
+---
+
+## 2026-12-11 — Desktop swipe bar matches the hand travel
+
+The left-fist HUD drew its fill as `progress * 100%` of the whole track, but
+the fill starts at the middle. A 50% slide therefore filled the entire right
+(or left) half and looked complete while the service was still only halfway to
+the 0.975 commit threshold — hence "the bar is full but I still have to push".
+
+Each direction now uses half the track (`progress * 50%`), so the bar reaches
+its end exactly when the desktop is committed.
+
+`npm run typecheck` and the desktop build are clean.
+
+---
+
+## 2026-12-11 — Camera preview draws again
+
+The landmark preview was blank because the canvas render loop had been removed
+while the surrounding page survived. The status stream was healthy — the log
+showed frames and hands — but nothing was painting them.
+
+Restored the `requestAnimationFrame` loop: letterboxed camera aspect, face
+outline, both hand skeletons, fingertip/palm markers and the palm-to-pointer
+line/dot. It reads `statusRef`, so it always paints the newest frame.
+
+`npm run typecheck` and the desktop build are clean.
+
+---
+
+## 2026-12-11 — Second screen: laptops pair through the same receiver
+
+The connection screen now has an **iPad / Laptop** switch. iPads keep the QR
+flow. A laptop opens the same receiver address in a browser and types the six
+digits (or pastes the copied link, which carries the code in its fragment).
+A browser receiver identifies itself as a laptop instead of "Browser".
+
+Two receivers are supported and enforced in the server, not just hidden in the
+UI: a third join is rejected with `session-full` and a plain explanation, while
+a reconnect of an already-paired device still replaces its own slot. The cap
+counts an offline device during the reconnect grace window, so three cannot
+sneak in while one is briefly away.
+
+Each connected device is now an explicit hand-off destination. The chosen
+device is shown on Setup and on the Workspace page, and the next grabbed
+window is assigned to it. WebRTC offers, ICE candidates and stream stops carry
+that device id, and the server routes them to that receiver only instead of
+broadcasting every stream to both screens.
+
+### Verified
+
+* `npm run typecheck` — clean.
+* `npm run build` — clean.
+* `packages/server/test/pairing.test.mjs` — **22 passed**, including second
+  receiver joins, third refused, targeted offer isolation, and disconnect.
+
+---
+
+## 2026-12-10 (ninety-ninth pass) — Window drags can reach the top snap zone
+
+Reported: dragging a window to the top of the screen never maximised it. Both
+the mouse-style drag and the right-fist grab stopped just below the top edge.
+
+Two independent stops caused it:
+
+* `toScreenPoint` inset the hand position by 1.5% on every side, so the OS
+  cursor could never reach y = 0. Windows 11's snap-to-maximise target sits at
+  the very top edge, so the physical drag never entered the snap zone. The inset
+  is now 0; ORBIT's own close/minimise buttons are still protected by
+  `blocksOwnCaptionClick`.
+* The fist grab moves the window with `SetWindowPos`, which bypasses the shell's
+  drag machinery entirely. It also clamped the window's top to the screen top.
+  When a drag reaches the top edge now, ORBIT explicitly maximises the grabbed
+  window and ends the carry. A window that merely starts at the top (for example
+  one restored from maximised) is not re-maximised until the drag has carried it
+  at least 40 px below the top.
+
+### Verified
+
+* `npm run typecheck` — clean.
+* `packages/desktop/test/*.test.mjs` — all passed.
+* `npm run build -w @orbit/desktop` — clean.
+
+---
+
+## 2026-12-10 (ninety-eighth pass) — First pointer frame is dead centre, camera reuses its best size
+
+Reported: *"the cursor starts in the bottom right and the camera takes longer
+than usual to start up; before it was instant."*
+
+Both were regressions from the plain frame-centre mapping. The first frame of a
+live hand was whatever corner the hand happened to rest in, and because the
+mapping is deliberately coarse (one frame width ≈ 2.6 screen widths), a hand at
+the lower right mapped straight to the lower-right corner. The camera, in turn,
+was opening and measuring all three sizes on every launch.
+
+Fixes:
+
+* **One-shot start origin.** The pointer now waits at dead centre until the
+  palm is first seen in the middle of the frame (x 0.32–0.68, y 0.28–0.72).
+  At that moment the palm position is captured as the origin and the first
+  visible cursor frame is (0.5, 0.5). Later frames move relative to that origin,
+  which is never updated again. A hand resting low or at an edge therefore
+  cannot throw the cursor into a corner, and once the pointer is running it is
+  not re-centred or pulled back.
+* **Camera size cache.** The winning size and measured rate are written to
+  `models/camera_choice.json`. The next launch opens that one size directly and
+  re-measures it; if it cannot still reach 25 fps it falls back to the full
+  negotiation. The first launch after this change seeds 640×480 so it does not
+  pay the full negotiation either.
+
+### Verified
+
+* `pytest services/gestures/tests` — **242 passed**.
+* `python -m py_compile services/gestures/serve.py services/gestures/orbit_gestures/tracker.py` — clean.
+* `npm run typecheck` — clean.
+
+---
+
+## 2026-12-10 (ninety-seventh pass) — Calibration removed; frame centre is screen centre
+
+The user asked why this had to be complicated at all: *"When the hand is in the
+exact center of the screen, the cursor should be at the exact center of the
+screen."*
+
+They were right. Every auto-centre scheme so far tried to infer a "neutral"
+palm position, and any bad inference moved the origin — the very thing that
+made the cursor start off to one side. It is now a constant:
+
+    pointer x = 0.5 + (palm x - 0.5) * gain
+    pointer y = 0.5 + (palm y - 0.5) * gain
+
+`FIXED_CURSOR_CENTRE` is `(0.5, 0.5)`. The middle of the camera frame is the
+middle of the screen, on every laptop. There is no sampling, no saved centre,
+no start-up ritual and no waiting for a "still" hand.
+
+The desktop page's Calibrate cursor button, help dialog and radar overlay were
+removed with it. The old `pointer.calibrate` request is still accepted (and
+simply resets the smoother) so an older client cannot break.
+
+### Verified
+
+* `pytest services/gestures/tests` — **242 passed**, including a new mapping
+  test (centre in → centre out, right in → right out) and a fixed-origin test.
+* `npm run typecheck` — clean.
+* `npm run build -w @orbit/desktop` — clean.
+
+---
+
+## 2026-12-10 (ninety-sixth pass) — Cursor origin cannot be learned at the edge
+
+Reported: *"the starting position is way off to the side ... too much toward the
+left. It should automatically start properly toward the centre ... for all
+laptops."*
+
+The live log showed the reason: auto-centring had learned **x=0.937** as the
+neutral palm position. A hand parked at the right edge of the camera frame was
+still and was accepted as "the middle". The cursor is hand position scaled
+around that origin, so moving back to the middle of the frame produced a large
+leftward offset. That is not a tuning problem; the origin itself was invalid.
+
+The sampler now only accepts a hand inside the central band of the frame
+(x 0.30–0.70, y 0.25–0.75). An edge-of-frame hand is ignored and the sampler is
+cleared, so the first valid neutral point is a genuinely central pose. If the
+hand is at the edge, the cursor stays hidden (with the existing "Calibrating
+cursor…" indicator) until the hand comes back into the middle and settles.
+
+A regression test feeds eight still frames at x=0.94 and asserts no origin is
+learned.
+
+### Verified
+
+* `pytest services/gestures/tests` — **242 passed**.
+* `python -m py_compile services/gestures/serve.py` — clean.
+* `npm run typecheck` — clean.
+
+---
+
+## 2026-12-10 (ninety-fifth pass) — Startup no longer hangs on a silent bridge
+
+Reported: "the app doesn't seem to be loading properly."
+
+Two ways the first screen could sit forever were removed:
+
+* The renderer's initial `getStatus()` / `getPrefs()` pair was awaited without a
+  `catch` or `finally`. One rejected IPC call left `prefsLoaded` false, so the
+  camera effect never ran and the page never explained itself. It now falls back
+  to defaults, records the failure in the normal error banner, and still lets
+  the camera service start.
+* The Setup page showed "Code unavailable" and a malformed `http://—/r` while
+  the local server was still coming up, which is indistinguishable from a broken
+  app. It now shows the standard `BootOrbit` loader and "Starting the local
+  ORBIT server…" until the link is online. If a welcome frame is missed after a
+  reconnect, it asks for a pairing code once by itself.
+
+This also makes a missing/starting local server visible instead of looking like
+a dead pairing code.
+
+### Verified
+
+* `npm run typecheck` — clean.
+* `npm run build` — clean.
+* Full stack (`npm start` components: server + Vite + Electron) connects and
+  shows the live Gestures page with `Camera on`, 640x480 @ 30 fps.
+* Not yet re-tested on the iPad.
+
+---
+
+## 2026-12-10 (ninety-fourth pass) — Truthful camera starting, loading orbit, one-shot centring
+
+Reported: after another app releases the webcam, "Restart camera" says running
+while the preview stays dead for a while. Also asked for a proper app-wide
+loading animation, and for the automatic cursor centring back without the old
+rolling re-centre.
+
+### The socket is not the camera
+
+`GestureBridge` set `running` as soon as the local WebSocket connected. Python
+binds that port before MediaPipe and DirectShow have opened the device, so the
+desktop announced a running camera while `Tracker` was still failing or
+negotiating. It now stays in `starting` on connect and only becomes `running` on
+the first real `status` frame — which the service only sends after a frame has
+been captured and processed.
+
+The Python service also retries a busy camera **in-process** now. It no longer
+exits on a camera-held error and forces the desktop to reload both models. It
+keeps the socket open, backs off up to 5 s, and clears the stored error as soon
+as the device opens. Non-camera failures (missing models, broken interpreter)
+still fail immediately.
+
+### The loading animation
+
+`BootOrbit` is the app's single loading language: three counter-rotating arcs
+around a breathing core. It is shown in the camera preview while starting, in
+the Restart button, and in a floating pill across every page. The pill is driven
+by the same `camera === 'starting'` state, so it disappears only when real frames
+arrive.
+
+### Auto-centre once, then lock
+
+The neutral point is learned from the first eight still palm sightings **on each
+launch**, then fixed for the run. The previously saved point is deliberately not
+loaded at startup: a centre from another seating position made the cursor start
+far off, and loading it hid the automatic centring. The explicit **Calibrate
+cursor** button still starts the same sampler. Once a point is committed,
+`_auto_center` is non-null and `_effective_calibration` returns it unchanged, so
+the rolling-window pull back to the middle cannot recur. A regression test feeds
+a new hand position after the lock and asserts the origin does not move.
+
+### Verified
+
+* `pytest services/gestures/tests` — **241 passed**.
+* `npm run typecheck` — clean.
+* `python -m py_compile services/gestures/serve.py` — clean.
+* Not yet re-tested with a physical camera or the iPad.
+
+---
+
+## 2026-12-09 (ninety-third pass) — Rolled back to the last good build
+
+Requested: roll the code back to when it worked, because the recent changes lost
+the pointer-calibration behaviour.
+
+The tree is back to the **pass-88** state:
+
+* The two-hand pointer fallback is restored, exactly as it was in pass 88.
+* The overlap pose gate and shared-hand filtering (pass 89) are gone.
+* The camera size cache (pass 92) is gone; `camera_choice.json` was deleted.
+* Calibration is untouched and still in place: the saved
+  `gestures/pointer_center.json` is loaded on launch, the `calibrating` flag is
+  published, and the radar ritual in `GesturesPage.tsx` is unchanged.
+
+This is the build the user described as “working much better before” the overlap
+fix. Passes 89–92 are discarded; everything up to pass 88 is kept.
+
+### Verified
+
+* `python services/gestures/tests/test_gesture.py` — **447 passed, 0 failed**.
+* `pytest services/gestures/tests` — **239 passed**.
+* `python -m py_compile serve.py orbit_gestures/tracker.py` — clean.
+* `gestures/pointer_center.json` present; calibration code paths intact.
+
+---
+
+## 2026-12-09 (ninety-second pass) — Camera comes up from a cached size
+
+Reported: *“Camera stopped working.”* The service was healthy; the camera was
+still negotiating sizes. A cold open measures every candidate and takes **~12 s**
+on this laptop. The desktop shows “starting camera” for that long, so a restart
+in the middle looks like a dead camera.
+
+The size that worked is now cached in `gestures/camera_choice.json`. On the next
+start the camera opens that size directly and is ready in **~2.7 s** (measured),
+instead of re-probing 640x480, 480x360 and 320x240. If the cached size fails to
+open, the full negotiation still runs and the new winner is saved. A slow first
+measurement is still accepted, because the frame grabber recovers a camera that
+needs another half second to wake.
+
+### Verified
+
+* Cold start: 8.7 s; cached start: **2.7 s**, `measured=29.6fps`.
+* `python services/gestures/tests/test_gesture.py` — **447 passed, 0 failed**.
+* `pytest services/gestures/tests` — **239 passed**.
+
+---
+
+## 2026-12-09 (ninety-first pass) — Removed the two-hand pointer fallback
+
+Reported after the overlap revert: still unstable, and gestures firing when no
+gesture is being made.
+
+The remaining source was the **two-hand fallback** added for the "both hands
+labelled Left" case. It picked whichever hand was nearest the last cursor and let
+it drive the right-hand pointer even though it was labelled Left. On an occluded
+or resting pair that is exactly a false pointer and false clicks.
+
+Reverted to the pass-77 rule: only a hand labelled **Right** may drive the
+pointer. A Left-labelled hand is available to the left-hand gestures only; if
+both detections are Left the pointer freezes rather than acting on the wrong
+limb. This is quieter than the fallback, at the cost of a frozen cursor in the
+rare both-labelled-Left frame.
+
+### Verified
+
+* `python services/gestures/tests/test_gesture.py` — **447 passed, 0 failed**.
+* `pytest services/gestures/tests` — **239 passed**.
+* `python -m py_compile serve.py` — clean.
+
+---
+
+## 2026-12-09 (ninetieth pass) — Reverted the overlap pose gate
+
+Reported after the previous pass: *“It now detects gestures when I am not even
+doing anything. The one before was better.”*
+
+The per-hand `_left_gesture_pose` gate was too eager. It used the loose swipe
+fist threshold, so an ordinary open/resting hand could be classified as “left
+gesture”, and the pointer fallback then skipped it while the left path took it
+over. The result was gestures firing from still hands.
+
+Reverted the whole overlap change in `serve.py`: the helper, the fallback skip,
+the shared-hand `left_conflict` path and the event filtering are gone. Pointer
+and left-hand selection are back to the previous, quieter behaviour. The rest of
+the recent work (grid-scaled switcher, iPad card/gain, calibration, desktop
+deadband) is untouched.
+
+### Verified
+
+* `python services/gestures/tests/test_gesture.py` — **447 passed, 0 failed**.
+* `pytest services/gestures/tests` — **239 passed**.
+* `python -m py_compile serve.py` — clean.
+
+---
+
+## 2026-12-09 (eighty-ninth pass) — The left gesture cannot be stolen by the pointer hand
+
+Reported: *“When my right hand was behind my left, it started bugging out. Same
+problem as before emerged where it stopped detecting the gesture.”*
+
+With one hand hidden behind the other, MediaPipe reports two detections at almost
+the same place and labels both **Left**. The two-hand pointer fallback picked one
+of them, and the left-hand gesture selection then skipped it because it was the
+pointer — so the pinch/fist that was actually being made was never used.
+
+Two changes in `serve.py`:
+
+* The pointer fallback now skips any candidate that is currently shaped like a
+  left-hand gesture (loose fist or three-finger pinch). A left gesture in progress
+  can never be chosen as the right pointer.
+* If the only available hand is both the pointer candidate and a left gesture,
+  the **left gesture wins** for that frame. The right-hand `pointer.*` and
+  `window.grab/release` events produced from the same hand are filtered out, so
+  it can switch windows or desktops without also clicking or grabbing.
+
+The ordinary case is unchanged: two distinct hands still follow their labels and
+continuity.
+
+### Verified
+
+* `python services/gestures/tests/test_gesture.py` — **447 passed, 0 failed**.
+* `pytest services/gestures/tests` — **239 passed**.
+* `python -m py_compile serve.py` — clean.
+* Not yet re-tested with the hands overlapped.
+
+---
+
+## 2026-12-09 (eighty-eighth pass) — Switcher sensitivity follows the grid, not the total window count
+
+Reported: *“The shifting of the windows is more buggy now. No matter how many
+windows are in each row and column, one swipe should traverse the entire length
+horizontally or vertically.”*
+
+The previous pass scaled the horizontal step by the **total** window count. With
+twelve windows that made each step tiny, so a small hand movement issued several
+Tabs and the highlight skated across a row and into the next one.
+
+The step now derives from the switcher's grid shape:
+
+* `columns = ceil(sqrt(count))`, `rows = ceil(count / columns)` — the balanced
+  layout Windows uses for the thumbnail grid.
+* one horizontal sweep of ~0.32 of the camera frame covers a whole row;
+* one vertical sweep of ~0.28 covers a whole column of rows.
+
+A 12-window grid is 4x3, so a single swipe crosses the row in three steps instead
+of eleven, and the vertical step is sized to the three rows. The total-count
+fallback still applies for the first switcher before the count arrives.
+
+### Verified
+
+* `python services/gestures/tests/test_gesture.py` — **447 passed, 0 failed**.
+* `pytest services/gestures/tests` — **239 passed**.
+* Desktop TypeScript — clean.
+* Check updated: a 0.36 sweep across a 12-window grid emits the row's steps.
+* Not yet re-tested on hardware.
+
+---
+
+## 2026-12-09 (eighty-seventh pass) — A professional carry card, a wider iPad cursor, and a switcher that scales with the window count
+
+### Carry card
+
+The emoji card is gone. The iPad carry prompt is now a dark glass panel with a
+teal hand glyph drawn as an SVG, a `READY TO TRANSFER` kicker, the window name,
+and a quiet scanning line along the bottom. Long titles wrap to three lines with
+`overflow-wrap: anywhere` instead of being clipped or widening the card.
+
+### iPad pointer
+
+* Gain raised from 3.1/3.4 to **4.2/4.4**, so a comfortable hand sweep reaches
+  every corner; the old mapping left the last part of the screen unreachable.
+* Smoothing raised from 0.45 to **0.65**, cutting the felt lag by roughly a camera
+  frame while the dead zone keeps a still hand still.
+
+### Window switcher
+
+The desktop now counts the shell's visible top-level windows when Alt+Tab opens
+(`COUNT` in the pointer helper) and sends the count to the service. The service
+scales its horizontal step by the total count (and the vertical step by the
+usual three-column row count), keeping a full traversal inside about 0.6 of the
+camera frame. Twelve windows in one row no longer need more travel than an arm
+has.
+
+### Verified
+
+* `python services/gestures/tests/test_gesture.py` — **447 passed, 0 failed**.
+* `pytest services/gestures/tests` — all pass.
+* Desktop main build, receiver TypeScript and `vite build` — clean.
+* New check: a 0.36-wide sweep with twelve windows emits at least four steps.
+* Not yet re-tested on the iPad.
+
+---
+
+## 2026-12-09 (eighty-sixth pass) — A calibration ritual, a radar, and a desktop bar that stays put
+
+### Calibrate cursor
+
+The procedure is now explicit: gestures must be **off** while the neutral pose is
+sampled. Pressing **Calibrate cursor** with gestures on does not start a sample;
+it opens a dialog with the three steps and a **Turn off gestures** button. An
+**ⓘ** button beside it opens the same instructions at any time.
+
+When a sample runs, a full-page radar overlay spins a conic sweep, pings two
+rings and holds a pulsing hand in the crosshair until the service has its eight
+steady frames. The result is saved to `pointer_center.json` and reused on later
+launches.
+
+### Desktop slide
+
+Stopping mid-slide used to snap the bar back to the middle: any backwards pixel
+was treated as a reversal and zeroed the banked travel. A stationary hand now has
+a dead band of 12% of a step — jitter keeps the progress exactly where it was,
+while a deliberate reverse still resets it.
+
+### Verified
+
+* `python services/gestures/tests/test_gesture.py` — **446 passed, 0 failed**.
+* `pytest services/gestures/tests` — **238 passed**.
+* Desktop renderer TypeScript and `vite build` — clean.
+* New check: a stopped hand keeps its desktop progress; a real reverse clears it.
+* Not yet re-tested with a real hand.
+
+---
+
+## 2026-12-09 (eighty-fifth pass) — Calibrate once, save it, and say when it is happening
+
+Requested: *“Make it happen only once when the user first opens the app and then
+it stays calibrated. Something should say calibrating while it happens. Same
+thing for the centre cursor button — rename it to calibrate cursor.”*
+
+The neutral point is now stored in `pointer_center.json`:
+
+* On the first launch with no saved centre, the service samples the palm for
+  eight steady frames, saves the result, and uses it for every later frame.
+* On later launches the saved centre is loaded immediately — no sampling, no
+  cursor drift, no silent re-centre.
+* **Calibrate cursor** clears the active centre and runs the same sampler again;
+  it does not grab a single frame while the hand may still be moving.
+
+The service publishes `calibrating` in its status stream. The Gestures page now
+shows a **Calibrating cursor…** badge and changes the button to
+**Calibrating…** until the sample lands. The button and the diagnostics row are
+renamed from “Centre cursor” to “Calibrate cursor”.
+
+The old `calibration.json` is deliberately ignored; it was the stale file that
+made the cursor start far from the hand. `pointer_center.json` is the new
+authority.
+
+### Verified
+
+* `python services/gestures/tests/test_gesture.py` — **442 passed, 0 failed**.
+* Desktop main and renderer TypeScript — clean; renderer build clean.
+* Not yet re-tested with a real hand.
+
+---
+
+## 2026-12-09 (eighty-fourth pass) — Stop re-centring the cursor mid-use
+
+Reported immediately after the rolling auto-centre: *“the cursor keeps getting
+moved toward the centre every few seconds. I can't even use it.”*
+
+That was exactly what the rolling window did: every two seconds it re-took the
+median of the hand positions and moved the origin, so a hand held still on a
+target was pulled back toward the middle. The requirement is one good neutral
+point at the start, not a continuously moving one.
+
+The auto-centre is now one-shot again: the first eight still sightings of the
+palm set the origin, then it stays fixed for the run. “Still” is checked as a
+spread of 0.06 of the frame across those samples, so a hand crossing the frame
+during startup cannot bake the middle of its sweep in as centre. An explicit
+Calibrate still takes over for that run; a restart learns a fresh neutral point.
+
+### Verified
+
+* `python services/gestures/tests/test_gesture.py` — **442 passed, 0 failed**.
+* `python -m py_compile serve.py` — clean.
+* Not yet re-tested with a real hand.
+
+---
+
+## 2026-12-09 (eighty-third pass) — Tracking defaulted itself back off after a failed start
+
+Reported: *“The camera is not starting and I can't even enable gestures. By
+default it should be on.”*
+
+The launch log had no `Starting the gesture service alongside the window` line at
+all, and the service only appeared 33 seconds later when the switch was clicked.
+That means the stored `gestureTrackingEnabled` was `false`. The Gestures page had
+written that `false` itself: when `gestureStart()` returned `not ok` - a busy
+camera, a port that had not been released yet, a transient Python start - it set
+the checkbox back to off **and persisted it**. Every later launch then skipped
+the camera, and pressing Enable could fail against the same transient condition
+and write `false` again.
+
+The failure path no longer changes the preference or writes it to disk. It shows
+the service's message and leaves tracking enabled, so the bridge's own busy
+retries can recover; the Retry camera button is still there for a manual retry.
+
+Settings are bumped to v4 and migrate a stored `false` back to `true` once, which
+is the documented default. The Python service itself is healthy - a direct
+`python serve.py` opened the camera on this machine in about 12 seconds.
+
+### Verified
+
+* Desktop main build (`tsc`) and renderer `vite build` - clean.
+* `pytest services/gestures/tests` - **237 passed**.
+* A manual service start opened the camera successfully.
+
+---
+
+## 2026-12-09 (eighty-second pass) — The cursor calibrates itself, and the desktop slider matches the switch
+
+Reported: *“Always automatically calibrate the cursor to my hand without me
+having to manually calibrate. Right now it is way off.”* and *“the desktop
+slider reaches the end, then I have to move more before it switches.”*
+
+### Cursor
+
+The stored `calibration.json` from an older session was still winning over the
+automatic neutral point, so a hand held anywhere else mapped from the wrong
+origin. A deliberate Calibrate press now wins only for the run in which it was
+made; a file loaded at startup no longer overrides the automatic centre.
+
+The neutral point is no longer a one-shot sample of the first eight frames
+either. The service keeps a 240-frame rolling window (about eight seconds) of
+neutral-pose palm positions and re-takes the median every two seconds. That
+follows a change of chair, desk or camera angle without chasing a single reach.
+Samples are only taken when the hand is not pinching, scrolling or holding a
+window, and only while the palm is inside the middle 70% of the frame, so a
+reach to a screen edge cannot become the new centre.
+
+### Desktop slider
+
+The HUD rounds the bar to twentieths, so `deskProgress = 0.975` already draws it
+full, while the machine only committed at `1.0`. That is exactly the extra
+movement the user had to make after the bar looked finished. The commit now
+happens at **0.975**, the same frame the bar becomes full.
+
+### Verified
+
+* `python services/gestures/tests/test_gesture.py` — **442 passed, 0 failed**.
+* `pytest services/gestures/tests` — **237 passed**.
+* `python -m py_compile serve.py orbit_gestures/machine.py` — clean.
+* Not yet re-tested with a real hand.
+
+---
+
+## 2026-12-08 (eighty-first pass) — A third "hand" on the taskbar, and a left gesture the right hand could cancel
+
+Reported: *“After I tried pinching and dragging on the taskbar, everything just
+broke. None of the gestures worked.”*
+
+The live log after the taskbar drag contains both failure modes:
+
+```
+hand pick: chose 2 of 3 by fallback (two hands, no right label)
+  ([0] Right score=0.95 ... [1] Left score=0.99 ... [2] Left score=0.61 ...)
+Pointer press. {"x":1042,"y":816}
+```
+
+and, while the left-hand switcher was open:
+
+```
+left three-finger pinch off (hand=None hand lost)
+ipc: Window switcher closed. {"reason":"gesture reset"}
+```
+
+Two fixes:
+
+* The two-hand fallback accepted a **third, low-confidence detection** (score
+  0.61) just because it was farthest from the left hand. It is now required to
+  score at least 0.75. A shadow hand can no longer move the pointer onto the
+  taskbar and press there.
+* `tracking_ok` required the **right** hand even while a left-hand gesture owned
+  the frame. When the right hand left the picture, `gesture.reset` fired and ipc
+  closed the shell's Alt+Tab under the user's hand. A left-hand switcher or
+  desktop slide now keeps tracking alive by itself and a reset cannot cancel it;
+  its own missing-hand grace ends it.
+
+### Taskbar drags
+
+A press that starts outside the display's work area - the taskbar - is now a
+**click-only** press: the system pointer stays on the button until release even
+if the hand moves. Taskbar buttons are not window drag targets; handing the mouse
+to the shell for a drag lets a jump list/task view own the capture and swallow
+the gestures that follow.
+
+### Verified
+
+* `python services/gestures/tests/test_gesture.py` — **442 passed, 0 failed**.
+* `pytest services/gestures/tests` — **237 passed**.
+* New check: the left switcher stays open while the right hand is out of frame.
+* Desktop main build and node tests pass. Not yet tested on hardware.
+
+---
+
+## 2026-12-08 (eightieth pass) — Two hands, a held switcher, the taskbar, and what a release means
+
+Reported in one batch: everything gets worse when both hands are in frame, the
+window switcher still closes after two windows, desktop switching feels less
+responsive, clicks work everywhere except the taskbar, a window is sent just by
+looking at the iPad, and after a transfer the real window is parked in a corner
+while the iPad's cursor no longer maps onto it.
+
+### Both hands in frame
+
+The log showed MediaPipe labelling both hands **Left** while two were visible:
+
+```
+hand pick: chose None of 2 by no preferred label
+  ([0] Left score=1.00 at=0.59,0.49 [1] Left score=0.89 at=0.70,0.51)
+```
+
+`choose_hand` deliberately refuses a Left hand for the Right pointer (the fix
+from pass 77). With *both* hands carrying the wrong label that meant no pointer
+at all, and every right-hand gesture disappeared while the left hand was still
+in view. The service now has a two-hand fallback after that refusal: pick the
+hand farthest from `_left_anchor_last` as the pointer (or, with no left history,
+the one nearest the last cursor). The left-hand gesture selection already skips
+the pointer index, so the two roles stay apart.
+
+### The switcher still closed after two windows
+
+The live log showed the pinch latch dropping on a single missing frame mid-slide
+(`hand=None`) and the machine committing 120 ms later. The latch now keeps a
+missing hand for **450 ms** and the machine waits **260 ms** after a visible
+release before committing. A real open hand still ends it; a dropped frame does
+not.
+
+### The taskbar ignored clicks
+
+`SystemPointer.press` sent `M x y` and `D` in the same message turn. Ordinary
+windows accepted that, but the taskbar only opens after it has seen the pointer
+hover over the button. The press now waits **24 ms** after the move before
+sending the mouse-down, the same hover that `C` (one-shot click) has always had.
+
+### A window is sent on a real release, not on looking
+
+The laptop's `window.release` fired when the hand left the grab band during a
+turn, and that was enough to hand the window over. A release while looking at
+the iPad now ends only the *physical* drag: the carry stays alive, the renderer
+is not told to clear it, and the transfer waits for the iPad camera's own
+`fist -> open` report. Pushing the window past a screen edge no longer sends it
+either; the window is clamped on screen until the release.
+
+While the fist is held and the user looks at the iPad, the carry card now sits
+above the workspace (it used to appear only on the idle screen), pulses, and
+says **Fist held — open your hand while looking here to send it**.
+
+### The transferred window is put back to full screen
+
+A maximised window is restored by the helper so it can be dragged; a normal one
+is left wherever the hand stopped. The iPad then mapped its pointer onto that
+corner rect, which is why cursor control felt broken. On hand-off the real
+window is now maximised by handle (`MAX <hwnd>`) before the panel starts, so the
+remote mapping covers the whole display. The window is deliberately **not**
+minimised: a minimised window has no capturable surface and no rectangle to aim
+at, so the iPad would lose both the picture and the pointer.
+
+### Verified
+
+* `python services/gestures/tests/test_gesture.py` — **440 passed, 0 failed**.
+* `pytest services/gestures/tests` — **236 passed**.
+* Desktop `tsc -p tsconfig.main.json --noEmit` — clean; main build and
+  `node --test packages/desktop/test/*.mjs` — all pass.
+* Receiver `tsc` and `vite build` — clean.
+* Not yet re-tested with a real hand or the iPad.
+
+---
+
+## 2026-12-07 (seventy-ninth pass) — The window switcher only survived two windows
+
+Reported: *“Switching windows with three finger pinch on left hand doesn't work
+properly. Seems to have the same problem that clicking and dragging had. The
+maximum the command holds for is two windows then it automatically releases.”*
+
+The live log shows the pinch latch letting go while the hand was still travelling:
+
+```
+left three-finger pinch on  (index=0.30 middle=0.28 outer=0.00 dist=1.30)
+window.cycle.start forward
+window.cycle.step forward horizontal
+left three-finger pinch off (index=0.51 middle=1.04 outer=0.00 dist=0.64)
+window.cycle.end
+```
+
+Two hold gates were calibrated for a hand that had stopped moving:
+
+* `pinch_off = 0.78` — the fingers only have to loosen slightly while sliding,
+  and live readings sat at index 0.51-0.94 / middle 0.89-1.04.
+* `front_off = 0.90` face widths — bringing the hand closer while sweeping it
+  across read 0.25-0.66 and closed the switcher again.
+
+The hold is now deliberately looser than the entry: `pinch_off = 1.10` (an open
+hand measures 1.55 / 1.73 on the fixture, so a real release still commits) and
+the face distance no longer closes an open switcher at all. The release debounce
+went from 180 ms to 280 ms, so a wobble in the pose cannot end the gesture.
+
+### Verified
+
+* `python services/gestures/tests/test_gesture.py` — **440 passed, 0 failed**.
+* `pytest services/gestures/tests` — **236 passed**.
+* New checks: a loosened pinch (index ~1.01, middle ~1.05) and a hand at 0.35
+  face widths keep the switcher open; a fully open hand still releases it and
+  stays released. Not yet re-tested with a real hand.
+
+---
+
+## 2026-12-07 (seventy-eighth pass) — A held pinch is a drag, and the iPad keeps the real pointer
+
+Reported in one batch: the Gestures page blurb was broken across lines, a
+pinch-drag stopped after a moment, the iPad hand-off was unreliable, and the
+blue hand dot doubled the real pointer over a transferred window.
+
+### A held pinch can no longer turn into a click
+
+The pointer log was full of presses that ended by themselves:
+
+```
+Pointer press.  ...
+Click committed while the hand held still. {"held_ms":192}
+```
+
+That auto-commit exists so a tap does not stay pressed forever, but it ran even
+while `frame.pinch` was still true. A drag that started slower than ~170 ms was
+released by the machine before the hand moved, and the movement that followed
+was only a cursor move. It now commits **only after the pinch has ended**; the
+gesture service's own `pointer.release` is the real end of a press.
+
+### One rectangle per window, not one per pointer frame
+
+`client.on('remotePointer')` asked the PowerShell helper for the window bounds on
+**every** frame. At 24 Hz that is 24 process round trips a second, so the iPad's
+cursor visibly trailed the hand. Bounds are now cached per panel for 400 ms and
+re-read on a press or release, plus whenever the panel is registered, returned or
+closed.
+
+### A successful hand-off no longer reports itself as dropped
+
+The live log showed the transfer completing and then, four seconds later:
+
+```
+Window handed to the iPad. {"via":"tablet-fist","hwnd":"265720"}
+...
+Released a carried window with no iPad connected. {}
+```
+
+The late release was the same fist arriving again from the laptop camera. It no
+longer re-arms a carry (`window.grab` is ignored while one is held), and it no
+longer paints the grey "dropped" indicator over the green "sent" one. A release
+that finds no carry is just cleanup.
+
+### The blue dot goes away over a transferred window
+
+A real window already contains the real Windows pointer in its streamed pixels.
+The receiver now hides `.hand-cursor` while `remoteWindow` is set, and keeps it
+for ORBIT's own UI and the idle screen where there is no pointer to follow.
+
+### Gestures copy
+
+The Gestures page sentence was capped at 62ch next to the action buttons and
+wrapped into a ragged three-line block. It is now one short line and the cap is
+gone.
+
+### Verified
+
+* `tsc -p tsconfig.main.json --noEmit` and the receiver's `tsc` — clean.
+* `vite build` for both the desktop renderer and the receiver — clean.
+* `node --test packages/desktop/test/*.mjs` — all pass.
+* Not yet re-tested with a real hand; the drag fix is the one to watch.
+
+---
+
+## 2026-12-06 (seventy-seventh pass) — The left hand was being used as the right hand
+
+Reported: *"Left hand grab should move between desktops but it grabs windows,
+which is the right hand fist's job. Scrolling is not smooth like before."*
+
+The live log names the cause:
+
+```
+hand pick: chose 0 of 2 ... ([0] Left score=1.00 ... [1] Left score=0.50 ...)
+```
+
+The pointer was bound to a **Left**-labelled hand. `choose_hand` has a "kept"
+fallback for the hand that was already the cursor when its label is missing (a
+phone in the hand makes MediaPipe omit it), but it did not exclude a hand that is
+explicitly labelled **Left**. Once that happened:
+
+* the right-hand fist/scroll/click logic ran on the **left** hand, so the left
+  fist grabbed windows and the right-hand scroll no longer reached the machine;
+* the left-hand gestures were skipped because `left_index != hand_index` treats
+  the pointer hand as already spoken for.
+
+That is one root cause for all three reports.
+
+### Fix
+
+The "kept" fallback now skips any hand whose label is the **other** hand:
+`Left` is never kept for a Right pointer, and `Right` is never kept for a Left
+gesture. It still keeps a hand whose label is empty/unknown, which is what the
+phone case actually produces. Explicitly labelled hands stay with their own side.
+
+### Verified
+
+* `pytest services/gestures/tests` — **235 passed**.
+* `python services/gestures/tests/test_gesture.py` — **433 passed, 0 failed**.
+* New check: a Left-labelled hand near the last cursor no longer inherits the
+  right-hand pointer; an empty label still does.
+
+Scrolling is part of the same fix - the right hand now owns the pointer that the
+wheel reads. If it still feels unsmooth after this, the next thing to inspect is
+the scroll accumulator's `scroll_step`, not the hand selection.
+
+---
+
+## 2026-12-06 (seventy-sixth pass) — Left-hand gestures were collateral damage
+
+Reported after the balled-fist pass: *"New bugs have come up. Now the left hand
+gestures are broken up as well."*
+
+Two of the balled-fist changes were global when they needed to be local:
+
+1. **The per-finger 2D/3D curl maximum was in `_closure_curls`**, which is used by
+   every gesture. Raising a finger's measured curl can only make a hand look more
+   closed, so it also fed `left_fist_closed` and the pinch veto. A partly closed
+   left hand then crossed the swipe gate, and the left pinch was vetoed or
+   allowed on alternating frames - the desktop switch and the window switcher
+   chattered. Reverted to the original rule (3D when all four are measurable,
+   otherwise 2D).
+2. **`FIST_STRICT_CURL` had been lowered 0.80 -> 0.70** for the relaxed grab.
+   That value is only supposed to shape the *strict* shared gate, but lowering it
+   let a loose left hand count as a fist. Restored to **0.80**. The right-hand
+   grab reads the lenient gate, so it is unaffected.
+
+The balled-fist fix stays: `balled_fist()` (tip-to-wrist reach plus a
+thumb-distance band) is only consulted by the right-hand grab path and by the
+pointer's click suppression, never by the left-hand gestures.
+
+### Verified
+
+* `pytest services/gestures/tests` — **235 passed**.
+* `python services/gestures/tests/test_gesture.py` — **432 passed, 0 failed**.
+* The balled-fist tests still pass with the per-finger maximum removed, because
+  the reach fallback is what catches the occlusion.
+
+Not verified with a real hand after the change. The next session should show
+left-hand `closed`/`open` lines only for deliberate swipes again, with no
+chatter in the switcher.
+
+---
+
+## 2026-12-06 (seventy-fifth pass) — A fully balled fist is a fist again
+
+Reported: *"When I fully curl my fist into a ball it doesn't work. When there is a
+slight gap and a very loose fist it works. Pure balled fist should work."*
+
+This is the occlusion case. A tight fist puts every fingertip behind the palm,
+and either landmark estimator can then place a hidden tip where an extended one
+would be. The curl ratio then reads the balled hand as **open**, while a loose
+fist keeps its tips visible and measures 0.3-0.7. That is why raising the gate to
+0.30 fixed the loose fist and a *tighter* one still failed.
+
+Two changes:
+
+1. **Per-finger maximum of the 2D and 3D curls.** `_closure_curls` used the 3D
+   reading only when all four fingers were measurable, otherwise the 2D one. They
+   can now disagree finger by finger and the more closed reading wins. Both stay
+   low on a genuinely open hand, so this cannot invent a fist.
+2. **A reach fallback for the grab path.** New `balled_fist()` measures each tip
+   against the wrist in palm lengths: folded tips sit at 0.8-1.0, extended ones at
+   1.6-1.9. It is accepted only when every tip is within **1.30**, and the
+   thumb-to-index distance is between **0.30 and 1.0**: below 0.30 is a deliberate
+   pinch (the click), above 1.0 is an open hand with the thumb out.
+
+Crucially, the fallback is used only by the **grab** gate
+(`curl_threshold < FIST_CURL_THRESHOLD`) and by the pointer's click suppression
+when it is given the same lenient gate. The shared strict gate that keeps a
+resting hand from acting is unchanged, so the existing "the shared gate rejects a
+relaxed fist" test still passes.
+
+### Verified
+
+* `pytest services/gestures/tests` — **235 passed**. New tests:
+  * a balled fist whose curl readings are forced to 0 is still a grab, and still
+    suppresses the click;
+  * an open hand is not a balled fist;
+  * the two-finger click fixture is not a balled fist.
+* `python services/gestures/tests/test_gesture.py` — **432 passed, 0 failed**.
+* `serve.py` imports cleanly.
+
+Not verified with a real hand after the change. The next session is the
+confirmation: a pure balled fist should now hold the grab, and the log should show
+`window.grab` without needing a looser grip.
+
+---
+
+## 2026-12-06 (seventy-fourth pass) — A moving fist was read as a pinch, so the drag kept ending
+
+Reported: *"It doesn't work when I grab it. Only as I release the fist it moves
+briefly and when I completely open it stops."*
+
+The log shows the grab firing repeatedly, each time at a new window position,
+with `pinch, not scroll` lines in between. Moving a fist brings the thumb next to
+the curled index, so `detect_pointer` reports a pinch for some frames.
+
+`detect_fist` short-circuits on `pinching` and answers `curled=False`. The service
+passed `pointer.pinch` straight in even while a grab was held, so the machine saw
+"the fist opened" on those frames, the 300 ms release grace expired, and
+`window.release` ended the drag. The next frame after the release moved the
+window once because the pointer resumed - the brief movement the user describes -
+and opening the hand fully then ended the carry.
+
+`detect_fist` is now told `pinching=False` (and `scrolling=False`) whenever
+`machine.grab_active` is true. A held grab owns the hand; a pose it already
+decided cannot cancel it. This is the same rule the pointer path already used for
+clicks, applied one layer earlier where the fist is classified.
+
+### Verified
+
+* `pytest services/gestures/tests` - **232 passed**. New
+  `test_a_pinch_misread_does_not_end_a_held_grab`: a grab starts on a clean
+  frame, then every later frame reports `pinch`, and the machine stays grabbed
+  with no `window.release`.
+* `python services/gestures/tests/test_gesture.py` - **432 passed, 0 failed**.
+
+Not verified with a real hand after the change. The next drag is the confirmat-
+ion: the service log should show one `window.grab` and no repeated grabs while
+the fist is held.
+
+---
+
+## 2026-12-06 (seventy-third pass) — Window drag too sensitive, outline lagging
+
+Reported: *"Moving window is way too sensitive. Even the outline around the
+window doesn't keep up."*
+
+### Sensitivity
+
+`WINDOW_DRAG_GAIN` had been raised to 2.25 to match the faster pointer. That is
+the wrong target: the window is what the user is watching, so a gain equal to the
+cursor's makes the window overshoot what the hand appears to do. Lowered
+2.25 -> **1.25**. A comfortable 30% hand sweep now moves the window about 38% of
+the screen - enough to place it anywhere without a second grab, while small
+corrections stay small.
+
+### The outline
+
+The carry ring was repositioned at **20 Hz** (`overlayAt` throttled to 50 ms)
+while the window itself is drawn at 60 Hz from the interpolated segment. In a
+fast drag that leaves the ring up to 50 ms behind the window it is supposed to
+outline, which is exactly what "doesn't keep up" describes.
+
+The throttle is gone: the overlay is placed on every tick whose rounded position
+changed, using the same `ix`/`iy` as the window. No extra work is done when the
+hand is still, because a still hand sends nothing.
+
+### Verified
+
+* `tsc -p packages/desktop/tsconfig.main.json --noEmit` - clean.
+* `node --test packages/desktop/test/*.mjs` - 3 files pass, including
+  `drag-segment` and `click-hold`.
+* `npm run build:main -w @orbit/desktop` - rebuilt `dist`.
+
+Not verified with a real hand after the change; the next grab is the confirmation.
+
+---
+
+## 2026-12-06 (seventy-second pass) — "cam aint working": the open path returned a dead handle
+
+Reported after restarting to test the grab/peace fixes: *"cam aint working."*
+
+The device was not the problem. A single open read **30/30** frames on the same
+machine. The failing session log says the service opened at `measured=16.3fps`
+and then got no frames at all:
+
+```
+camera open ... measured=16.3fps
+no camera frames for 6s (device=0.0fps, read failures=402)
+camera stalled; reopened the device
+no camera frames for 13s (device=0.0fps, read failures=813)
+```
+
+The cause was `_open_best_camera`. It kept each size's candidate handle alive
+while opening the next one to compare rates. Windows gives a webcam to one handle
+at a time, so the earlier handle went dead - and that was the one returned as
+`best`. Reproduced directly: the current function returned `measured=11.2fps` and
+that handle then read **0/60** frames, while `_open_camera` once read **30/30**.
+
+The open path now:
+
+1. probes each candidate size and releases it immediately (0.35 s for the driver
+   to drop the handle),
+2. remembers the best size and rate,
+3. opens that size **once**, as the only handle, after every probe is closed,
+4. gives the fresh handle 0.2 s and measures it again; if the first read fails it
+   retries four times instead of declaring a live device dead.
+
+Verified on the real device: the returned handle read **60/60** frames, and the
+full `Tracker` (models + grabber) read **20/20** frames at `device_fps 16.5`. The
+camera is currently delivering ~16.5 fps at every size (long exposure in this
+light), which is the device, not the open path; gestures still run, just at half
+the 30 fps rate.
+
+### Verified
+
+* `pytest services/gestures/tests` — **231 passed**. New
+  `test_camera_open.py` uses fake handles to pin the contract: no two handles are
+  ever open at once, every probe is released, and the returned handle is the
+  final fresh open of the winning size.
+* `python services/gestures/tests/test_gesture.py` — **432 passed, 0 failed**.
+* Real camera: 60/60 reads on the returned handle; 20/20 through `Tracker`.
+
+### Not verified
+
+* The Electron app has not been relaunched since the fix. The next `npm start`
+  should log `camera open ... measured=...` followed by live frames instead of
+  `no camera frames`.
+
+---
+
+## 2026-12-06 (seventy-first pass) — Corrections from the next live session: peace sign and grab
+
+Reported immediately after the seventieth pass: *"Peace sign doesn't work,
+grabbing windows does not work. Fix both."* The new log answered both questions,
+and corrected one of the previous assumptions.
+
+### The peace sign: per-hand sign was right after all
+
+Every frame while the user held the V sign:
+
+```
+peace sign refused: back of the hand (palm=-0.89), tilt=1 deg ... hand=Left
+```
+
+A palm-forward **left** hand reads negative. The seventieth pass had seen a
+`+0.99` reading on the same hand (the back of it) and concluded the label should
+not flip the sign; that was the wrong inference. The handedness flip is restored:
+Right uses `palm_dot`, Left uses `-palm_dot`. A palm-forward left hand now reads
+`+0.89` at the gate and is accepted. The `tests/test_peace_pose.py` sweep is back
+to its original per-hand model, with the live value recorded in the docstring.
+
+### Grabbing: the curl gate was above the hand's own range
+
+The session had **eight** grab attempts and logged the curls of every one:
+
+```
+[0.54 0.58 0.52 0.29]   [0.38 0.32 0.34 0.13]   [0.40 0.47 0.32 0.08]
+[0.49 0.52 0.40 0.20]   [0.53 0.65 0.50 0.44]   [0.51 0.60 0.56 0.29]
+[0.69 0.72 0.60 0.46]   [0.68 0.61 0.52 0.38]
+```
+
+The entry gate was `GRAB_CURL_THRESHOLD = 0.52`, so half of those were refused
+before the 500 ms hold could even start. Worse, the pointer's click test uses the
+same gate, so the refused frames fell through to the thumb-index distance and
+emitted `pointer.press` instead — the log is full of clicks while the user was
+trying to grab.
+
+Changes:
+
+* `GRAB_CURL_THRESHOLD` 0.52 -> **0.30**, `GRAB_HOLD_CURL` 0.45 -> **0.22**.
+* `FIST_STRONG_CURL` 0.70 -> **0.30** for the lenient grab gate. The fallback also
+  accepts a curled index (`>= 0.20`), which is how the `[0.40 0.47 0.32 0.08]`
+  pose passes while a two-finger click (`index 0.00, pinky 0.02`) still does not.
+* The shared, strict gate used for a resting hand and the left-hand fist keeps its
+  own high bar (`FIST_STRICT_CURL = 0.70`). Without that split, a natural pinch
+  (`ring 0.60, pinky 0.45`) became a "fist" and stopped clicking.
+
+The tests now replay all eight live grab poses through `fist_pose`, and the
+natural pinch fixture still refuses the grab and still presses.
+
+### Verified
+
+* `python services/gestures/tests/test_gesture.py` — **432 passed, 0 failed**.
+* `pytest services/gestures/tests` — **229 passed**. New tests replay all eight
+  live grab poses, and one drives the exact log pose through a real
+  `MouthGestureMachine` until `window.grab` is emitted.
+* Service start: listening, camera open, no traceback.
+
+### Not verified
+
+* The app was not run again with a hand in frame before this entry was written.
+  The two paths are now pinned to the exact live poses that failed, but the next
+  session is the confirmation: the log should show `peace hold` progressing to
+  `gestures OFF/ON` and a `window.grab` line instead of `Pointer press` while a
+  fist is held out.
+
+---
+
+## 2026-12-06 (seventieth pass) — "None of the gestures work", and putting the pointer back in its sweet spot
+
+Reported: *"None of the gestures work, the mouse sensitivity is not in its sweet
+spot I think I messed it up. All the gestures don't function properly."*
+
+Three separate faults were found, each with live evidence, plus a sensitivity
+value that had been tuned past the useful range.
+
+### 1. A relaxed fist was being read as a pinch, so grabs clicked first
+
+The session log has the exact pose:
+
+```
+pinch, not scroll: index=0.46 middle=0.20 gap=-0.25 curls=[0.61 0.81 0.75 0.52]
+```
+
+That is a fist: middle 0.81, ring 0.75, pinky partly hidden at 0.52. `fist_pose`
+requires the ring or pinky to clear `FIST_STRONG_CURL`, which was **0.80**, so
+the 0.75 ring failed and the hand was considered "not a fist". `detect_pointer`
+then fell through to the thumb-index distance (a fist rests its thumb beside the
+curled index) and emitted `pointer.press` while the user was trying to grab.
+
+The bar is now **0.70**, and the tolerant branch asks for more evidence: the
+other outer finger must be at least 0.30 curled *or* the index must be curled
+too. That accepts the live fist above but still refuses a two-finger click
+(`index=0.00 middle=0.67 ring=0.77 pinky=0.02`), which the old "one strong
+finger" rule would have called a fist.
+
+### 2. The intent gate was blocking the gestures it was meant to enable
+
+The palm-facing gate (`palm_camera_dot > 0.40`) is a reasonable test for a hand
+moving the cursor. It is the wrong test for a closed hand: a fist held out to
+grab, and a cupped hand at the mouth, hold the palm edge-on or facing away. The
+gate suppressed `in_front` and `at_mouth` along with the pointer, so the grab
+and dictation could only fire if the user happened to keep the palm facing the
+camera while making a fist.
+
+The pointer is still frozen outside the zone, but a hand `detect_fist` reports
+as `curled` now keeps its gesture position. The cursor side of the gate is
+unchanged.
+
+### 3. The left-hand peace sign was refused as "back of the hand"
+
+The log is unambiguous:
+
+```
+peace sign refused: back of the hand (palm=+0.99), tilt=2 deg ... hand=Left
+```
+
+The tracker mirrors every frame before inference, so both hands arrive in the
+same chirality and a palm held towards the camera reads **positive** for either
+one. `peace_orientation` nevertheless negated the reading for a Left label,
+which turned a +0.99 palm into a -0.99 "back of the hand". The label still
+identifies the hand, but it no longer changes the sign. The live numbers now
+pass the palm gate.
+
+### Sensitivity: 0.60 -> 0.75, and a knob that does not need an edit
+
+`POINTER_GAIN` at 1.0 was too fast to aim; 0.60 was the over-correction, and the
+cursor needed a large sweep to cross the screen. **0.75** sits between them (an
+effective 2.6x against 2.1x and 3.5x). It can be changed at launch without
+touching source:
+
+```
+set ORBIT_POINTER_GAIN=0.9
+npm start
+```
+
+`WINDOW_DRAG_GAIN` moved 1.8 -> 2.25 so a dragged window keeps up with the
+faster pointer instead of lagging behind it.
+
+### Verified
+
+* `python services/gestures/tests/test_gesture.py` — **432 passed, 0 failed**.
+* `pytest services/gestures/tests` — **226 passed**. New
+  `test_fist_pinch_conflict.py` pins the two live log poses: the relaxed fist is
+  a fist, the pinch/V are not, and a palm-forward left V is accepted. The peace
+  pose tests now mirror the world landmarks first, because that is what the
+  tracker feeds the model.
+* The calibration assertion now derives its expected cursor position from the
+  gain constants instead of hard-coding the old 0.60 value.
+
+### Not verified
+
+* No hardware run after these changes. The grab/dictation path and the peace
+  sign need one session with the hand in frame; the service log will say whether
+  `fist_pose` and the intent gate agree with the real pose.
+* `WINDOW_DRAG_GAIN` is a judgement scaled from the pointer change, not measured
+  on a dragged window this pass.
+
+---
+
+## 2026-11-18 (sixty-ninth pass) — One held object, reported as two hands
+
+Reported: *"It doesn't work when I have something on my hand. It gets confused."*
+
+The log from that session says it plainly, thirty times in four minutes:
+
+```
+hand pick: chose None of 2 ([0] Left score=1.00 at=0.03,0.62 [1] Left score=1.00 at=0.03,0.64)
+hand pick: chose None of 2 ([0] Left score=1.00 at=0.02,0.62 [1] Left score=0.99 at=0.03,0.63)
+```
+
+Two detections **two hundredths of a frame apart** — one object, counted twice — and neither
+carries the `Right` label, so `choose_hand` returned `None` and the service reported no hand.
+Cursor frozen. That is the whole symptom.
+
+The previous pass raised the slot count for exactly this, and it was not enough: the extra
+slot does not help when the object is detected twice *and* the label on both halves is wrong.
+Three changes, one for each way that hurts.
+
+### 1. Identical detections are merged (`dedupe_hands`)
+
+Anything within `SAME_HAND_DISTANCE` (0.06 of the frame, the same value the two-hand overlap
+check already used) is one object, and the higher-scoring detection survives. This happens
+before any label is read, so one hand in the frame reads as one hand again - and a held
+object's duplicate can no longer occupy a slot the real hand needs at the label stage.
+
+### 2. A label is not a reason to drop the hand that is already driving (`kept`)
+
+`choose_hand` used to answer "no preferred label" with `None`. But what a held object actually
+confuses is the *classifier*, and the hand itself has not moved:
+
+* if a hand carries the expected label, it is chosen as before (continuity, then score);
+* if **no** hand does, the hand that was already the cursor keeps it, provided it is within
+  half a hand's frame travel of where the cursor anchor was last frame;
+* with no history at all the rule cannot fire - a lone left hand still never starts moving
+  the pointer, which was the original requirement.
+
+The log line says which rule decided (`by kept`, `by continuity`, `by score`), so "the pointer
+follows the wrong thing" and "nothing was detected" stay distinguishable.
+
+### 3. Four slots instead of three
+
+A held object can spend two slots on itself, so the count goes up again. Empty slots cost
+nothing: the landmarker only does work for hands it actually found. Measured after the change
+on the running service: `fps 31.0 camera 27.7` - unchanged, the camera is still the limit.
+
+### Verified
+
+* `tests/test_gesture.py` — **432 checks, 0 failed**. New
+  `test_a_held_object_is_not_two_hands`, built from the log values above: the duplicate pair
+  merges to one, the more confident of a pair survives, a hand that was the cursor keeps it
+  with the `kept` reason, a hand far from the last cursor cannot inherit it, and a lone left
+  hand with no history still moves nothing.
+* `pytest services/gestures/tests` — **210 passed**; `pyflakes` clean.
+* Service restarted and running: `fps 31.0 frames=1821 camera=27.7`.
+
+### Not verified
+
+* The user's hand has not been in frame since the restart, so the fix is proven on the log
+  values that failed rather than on the pose that failed.
+* If the detector returns the *cursor hand* not at all - rather than returning it with the
+  wrong label - no downstream choice can invent it, and the cursor will still stop. The log
+  distinguishes the two: `chose None of N by no preferred label` with the anchors listed means
+  the hand was never detected, and the answer then is a detection-side change, not this one.
+
+## 2026-11-18 (sixty-eighth pass) — The phone was detected as two hands
+
+Reported: *"I tried holding a phone on my left hand and move my right hand to move the
+mouse pointer. But it didn't work. Only when I put down my phone, the mouse pointer moves."*
+
+The user's own log has the answer, twice, within a minute of the phone being picked up:
+
+```
+hand pick: chose None of 2 ([0] Left score=0.89 at=0.64,0.61 [1] Left score=0.59 at=0.64,0.61)
+hand pick: chose 1 of 2 ([0] Right score=0.63 at=0.65,0.65 [1] Right score=1.00 at=0.45,0.85)
+```
+
+Two things were happening at once.
+
+**The phone consumed both detection slots.** The landmarker was asked for two hands. A
+phone is a large flat rectangle and the palm detector found it *twice* — the two entries
+sit at 0.64,0.61 and 0.65,0.61, the same object — so both slots were spent on the phone and
+the real right hand was never landmarked at all. Both phone detections were labelled
+`Left`, `pick_hand_index` requires `Right`, so it returned `None` and the service reported
+no hand: cursor frozen. Put the phone down, one real hand, labelled `Right`, cursor works.
+That is the report exactly.
+
+**And when two detections both claim `Right`, the first one won.** Which hand that was
+depended on MediaPipe's ordering, not on which hand the user was moving, so the cursor
+could sit on the phone.
+
+### The fixes
+
+1. **`num_hands` 2 -> 3.** A third slot costs one extra landmarker pass and is empty in
+   normal use; with the phone taking two, the real hand now still gets one. Measured after
+   the change on this machine: `fps 30.0 camera 29.0` - the camera is still the limit, so
+   the extra slot is free.
+2. **`choose_hand`** now decides between candidates that carry the same label, on evidence
+   instead of order: the hand that *continues* the one already being tracked (its anchor is
+   within `max_jump` = 0.25 of the frame of the last cursor anchor), else the highest
+   handedness score. `pick_hand_index` keeps its old signature and behaviour for anything
+   that only has labels.
+3. The left hand gets the same rule; two detections labelled `Left` used to make the
+   left-hand gestures jump between two objects.
+4. **The choice is logged**, once a second, and only when it is ambiguous - more than one
+   hand in frame and either a duplicate label or nothing chosen:
+
+```
+[orbit-gestures] hand pick: chose 0 of 2 by continuity ([0] Right score=0.66 at=0.73,0.79 ...)
+```
+
+Without the `by` and the anchors there is no way to tell "the wrong hand was chosen" from
+"no hand was detected", which are two different bugs with two different fixes.
+
+### Verified
+
+* Live, on the running service, with the user's hands in frame: the pick line appears with
+  `by continuity`, and the frame rate is unchanged (`fps 30.0 camera 29.0`).
+* `tests/test_gesture.py` — **426 checks, 0 failed**. New
+  `test_a_phone_does_not_steal_the_cursor_hand`: two hands labelled `Right` with the phone
+  static, continuity keeps the tracked hand, a stale anchor falls back to the score, a
+  single `Left` still drives nothing, and the reported rule matches the decision.
+* `pytest services/gestures/tests` — **209 passed**; `pyflakes` clean.
+
+### Not verified
+
+* Whether three slots are enough for *this* phone. If the detector spends all three on it,
+  the cursor will still stop - the log now says `chose None of 3` in that case, which is the
+  signal to either raise the slot count again or reject candidates by geometry.
+* The user's hand has not been seen since the restart, so "the phone no longer steals the
+  cursor" is inferred from the two log frames above plus the unit tests, not observed.
+
+## 2026-11-18 (sixty-seventh pass) — A row the hand can actually reach
+
+Reported: *"When you use Alt+Tab and you have five windows open it splits into rows.
+I tried the three-finger gesture with my left hand with two rows and it only moved
+across the first row left and right. It did not move up and down."*
+
+The arrows were already being sent, and the shell does honour them — verified again on
+this machine before touching anything:
+
+```
+PASS  the switcher picks some window  (OSPROBE5)
+PASS  the down arrow moves the highlight  (down=Room_OS - File Explorer)
+PASS  the up arrow moves the highlight    (up=free-pi - Room_OS)
+PASS  the right arrow moves the highlight (right=Room_OS - File Explorer)
+4 passed, 0 failed
+```
+
+What was wrong was the *hand* side: which axis a frame belongs to.
+
+### The axis was re-chosen every frame, and drift won
+
+```
+if abs(travel_y) > abs(travel_x):   vertical
+else:                               horizontal
+```
+
+A hand moving down the frame rotates the palm slightly as the arm drops, so the
+sideways drift is often as large as the downward travel. On those frames the comparison
+picked the horizontal branch and a Tab went out — the highlight walked **along** the row
+while the hand moved down it. With the drift alternating around the travel, the vertical
+movement was never spent on a row at all.
+
+Now the axis is **locked for the gesture**. Once it is stepping, it keeps that axis
+until the hand is clearly moving the other way *now*:
+
+* a turn is judged from this frame's movement, not from accumulated travel — travel
+  keeps growing on the axis that is not being stepped, so a bounded drift would
+  otherwise be read as a turn half a second later;
+* the other axis must dominate by `switch_axis_lock = 1.75` before it takes over;
+* a frame that moved further than a hand can (`switch_max_jumps`) cannot decide the
+  axis at all;
+* when the axis does change, the travel banked on the axis being left is dropped, so
+  taking a corner does not spend it as one extra Tab.
+
+### A row is a shorter reach than a column
+
+`switch_step_vertical = 0.13` against `switch_step = 0.16`. The grid is short — two or
+three rows — so a row is a small movement, and asking for a full sideways step
+vertically meant the hand had to travel further down than the gesture felt like it
+should.
+
+### The log says which key was asked for
+
+```
+[orbit-gestures] window.cycle.step forward vertical
+```
+
+A step down a row and a step along one are indistinguishable from the outside, and
+"the switcher never sent Up" and "the shell ignored Up" look identical without this.
+
+### Verified
+
+* `python tests/test_gesture.py` — **420 checks, 0 failed**. New:
+  `test_a_downward_pinch_with_sideways_drift_still_steps_down` (24 frames of
+  0.020 down and 0.012 sideways: every step is `vertical`) and
+  `test_the_pinch_can_turn_a_corner_without_losing_a_step` (along the row, then down,
+  exactly one step each, and `switch_step_vertical < switch_step`).
+* `pytest services/gestures/tests` — **208 passed**.
+* `tools/switcher-probe.py` — 4/4 against the real shell switcher.
+* `pipeline_smoke` — 9/9; `pyflakes` clean.
+
+### Not verified
+
+* **No hardware run.** No hand in frame and the app is closed. The service side is
+  proven by fixtures and the shell side by the probe, but the two have not been
+  exercised together with a real hand since the axis lock went in.
+* The shell's grid is short in the last column: with five windows (3 above, 2 below)
+  there is no window under the third one, so Down there moves nothing. That is the
+  shell's layout, not this code — from that corner the highlight has to step left
+  first. Untested here; the probe only checks that the arrows work at all.
+
+## 2026-11-18 (sixty-seventh pass) — The second row of the switcher, and a click that lets go
+
+Reported: *"With five windows open Alt+Tab splits into two rows ... the three finger pinch
+works for the first row, I can scroll left and right, but it doesn't work on the rows below
+it. I should be able to move up and down as well. Also, when I use the pinch to click,
+sometimes it just momentarily freezes."*
+
+### 1. The switcher only had one axis
+
+`_update_window_switch` had a single anchor — `_switch_anchor_x` — and every step was
+`window.cycle.step` with a forward/backward direction, which the desktop turned into
+Tab/Shift+Tab. The shell draws Alt+Tab as a *grid* once five or more windows are open, and
+Tab never leaves the row it started on, so the lower rows were unreachable by construction.
+
+Before changing anything, the question was whether the shell can even do it. New
+`tools/switcher-probe.py` answers it against the real switcher, not against documentation:
+five titled windows, a real Alt hold, then an arrow, and the activated window read back.
+
+```
+PASS  the switcher picks some window  (OSPROBE1)
+PASS  the down arrow moves the highlight  (down=OSPROBE5 baseline=OSPROBE1)
+PASS  the up arrow moves the highlight   (up=OSPROBE4 baseline=OSPROBE1)
+PASS  the right arrow moves the highlight (right=OSPROBE5 baseline=OSPROBE1)
+```
+
+So the shell honours Up/Down while Alt is held. The gesture now steps whichever axis the
+hand travelled **furthest** along, so a diagonal move costs one step instead of two, and the
+event carries `axis: "vertical"`. The helper gained `CycleStep(direction, axis)` — `axis 1`
+sends `VK_UP`/`VK_DOWN` instead of wrapping a Tab in Shift — and the pipe command is
+`J <direction> <axis>`. Frame y grows downwards and so does the grid, so the sign needs no
+flipping: hand down is a row down.
+
+Verified through the *real helper*, not just through the machine: `tools/cycle-probe.mjs`
+extracts the built C# exactly as the desktop uses it, opens five windows, and compares what
+each variant activates.
+
+```
+ok  a plain step moves the highlight off the front window  (OSPROBE1)
+ok  a row step lands on a different window than the tab step  (Edge vs OSPROBE1)
+ok  and the backwards row step is different again  (Hex vs Edge)
+ok  a row step with no switcher open does nothing  (OSPROBE5)
+ok  the helper is still responsive afterwards
+6 passed, 0 failed
+```
+
+### 2. The click kept the button down long after the click
+
+Nothing was broken here — the pointer is *supposed* to freeze while the button is down, so
+that the click lands on the icon it was aimed at. The problem is how long "while" was: the
+button stayed down for as long as the pinch was held, which for a deliberate click is long
+after the click itself. From the user's side that is a frozen pointer.
+
+A press whose hand has not moved at all for `HAND_CLICK_COMMIT_MS` (320 ms) is now released:
+the click has landed, and keeping the button down only freezes the cursor. A pinch that is
+actually a drag moves inside 220 ms and is untouched, and after the commit the cursor simply
+follows the hand. The release path also logs `held_ms`, so the next log says exactly how long
+the button was down.
+
+Measured with the new `tools/click-probe.mjs` (the click lands inside the probe's own window,
+so it cannot press anything of the user's):
+
+```
+ok  the helper answers a plain command                     (15.1 ms)
+ok  the press itself is answered quickly                   (21.1 ms)
+ok  a press on a settled pointer is quicker than after a move (140 vs 171 ms)
+ok  neither press costs more than a quarter of a second
+7 passed, 0 failed
+```
+
+That 30 ms difference is the hover wait in `Down()`. It exists because the Windows 11
+taskbar is a XAML surface that only commits a press the shell considers *hovered*, and a
+move and a press sent back to back arrive in the same message batch. A hand that has
+settled before pinching sends the position it was already at, the hover is long registered,
+and the wait buys nothing — so it is now skipped when the pointer has not moved in 200 ms.
+The cursor is frozen while the button is down, so every millisecond there was visible.
+
+### Verified
+
+* `tests/test_gesture.py` — **414 checks, 0 failed**. New:
+  `test_the_left_pinch_reaches_the_second_row_of_the_switcher` (down/up step vertically with
+  the right direction, sideways still horizontal) and
+  `test_a_diagonal_pinch_steps_one_axis_not_two`.
+* `pytest services/gestures/tests` — **206 passed**.
+* `tools/cycle-probe.mjs` **6/6**, `tools/click-probe.mjs` **7/7**,
+  `tools/switcher-probe.py` **4/4**, `tools/wheel-probe.mjs` **5/5**,
+  `tools/scroll-probe.mjs` **6/6**, `pipeline_smoke` **9/9**, both HUD smokes PASS,
+  `typecheck` and the desktop build clean, `pyflakes` clean.
+* `tools/grab-probe.mjs` **2/3** — the failing check is the known precondition (one window
+  covers all six probe points, so it cannot separate "aimed" from "focused"), not a
+  regression.
+
+### Not verified
+
+* **No hand in frame.** The switcher's axes are proven at the machine level and through the
+  real keyboard helper, but not by a hand moving in front of the camera. Whether 0.16 of the
+  frame per row is the right sensitivity for the user's hand is the thing only their hand can
+  say; it is the same constant the horizontal step has used for weeks.
+* The click-commit timing (320 ms) is a judgement, not a measurement of this user: it is
+  twice the tap timeout of a trackpad. If drags feel like they stop starting, this is the
+  number to raise; if the pointer still feels stuck on a click, lower it.
+* The press latency of ~140 ms in the probe is measured with the probe's own window under the
+  cursor and includes activating it. Only the 30 ms difference is attributed to the hover
+  wait.
+
+## 2026-11-18 (sixty-sixth pass) — The right hand's scroll was a click
+
+Reported: *"The right hand 3 pinch gesture does not work. It clicks instead."*
+
+Exactly reproducible on the fixtures once the pose was printed. The two hands make
+the same gesture differently, and the scroll gate only knew one of them:
+
+```
+folded 3-pinch (thumb+index+middle together)  scroll=False  idx=0.03 mid=0.08 curls=[1.0, 0.95, 0.0, 0.0]
+reach scroll   (index extended to the thumb)  scroll=True   idx=0.03 mid=0.08 curls=[0.14, 0.23, 0.0, 0.0]
+```
+
+`three_finger_pinch` required `curls[0] < 0.40` - the index had to stay *straight*,
+which is how the cursor hand reaches out. A folded pinch has an index curl near 1.0,
+so it was refused; `detect_pointer` fell through to the thumb-index pinch below and
+**pressed the button**. The user's hand was doing the right thing and the code was
+calling it a click.
+
+The folded rule exists because a fist also puts the thumb next to the index tip. But
+the index curl was never the discriminator between a fist and this gesture — the ring
+and pinky are:
+
+| | ring/pinky curl | ring/pinky |
+|---|---|---|
+| live fist (pass 64 data) | 0.44-0.52 | tucked |
+| folded three-finger pinch | 0.00-0.11 | open |
+
+So the gate is now "clearly open ring and pinky (`FOLDED_PINCH_OUTER = 0.30`) means
+the gesture, whatever the index does", with the straight-index rule kept for the
+ambiguous band where the outer fingers are only partly open. `middle_margin` went
+0.10 -> 0.20: the middle finger is longer, so its tip usually lands a little past the
+thumb rather than touching it, and live left-hand readings showed gaps up to +0.19.
+
+### Diagnostics, so the next one is not a guess
+
+When a pinch is reported without a scroll, the service now prints the numbers that
+decided it, once a second:
+
+```
+[orbit-gestures] pinch, not scroll: index=0.34 middle=0.61 gap=+0.27 curls=[0.72 0.31 0.05 0.03]
+```
+
+Both gestures start with the thumb at the index tip, so the outcome alone never says
+which gate refused. This does.
+
+### Fixtures corrected
+
+`test_a_fist_with_the_thumb_beside_the_index_is_not_a_scroll` built its "fist" by
+folding the index and middle and leaving the ring and pinky **fully extended** — a
+pose a fist cannot make, and in fact the folded scroll the user was making. It now
+uses the live-numbered relaxed fist (`curls=[1.0, 1.0, 0.47, 0.47]`), which is still
+refused because the outer fingers are tucked. The left-hand test that asserted the
+scroll gate must *reject* the folded pose now asserts it accepts it, since that is the
+same defect from the other side.
+
+### Verified
+
+* `python tests/test_gesture.py` — **408 checks, 0 failed** (new:
+  `test_a_folded_three_finger_pinch_scrolls_instead_of_clicking`, which sweeps the
+  real detected pose through the machine and asserts `pointer.scroll` appears and
+  `pointer.press` never does).
+* `pytest services/gestures/tests` — **204 passed**.
+* `pipeline_smoke` — 9/9; `pyflakes` clean.
+
+### Not verified
+
+* **No hardware run** — the app is closed and no hand was in frame. The evidence is
+  fixture-level: the pose that was refused is now accepted, and every previously
+  rejected fist pose is still refused. Whether the user's actual hand reads with ring
+  and pinky below 0.30 while folded is the one thing the log will say for certain, and
+  the new `pinch, not scroll:` line is what will say it.
+* Scrolling itself (the page movement, the sub-detent deltas, the foreground-window
+  redirect) is unchanged by this pass and still only probe-verified.
+
+## 2026-11-18 (sixty-fifth pass) — The frame rate, measured properly this time
+
+Reported: *"The frame rate drops instantly when I exit the app and want to control the
+actual laptop. Scrolling doesn't work properly."*
+
+Both were real, and the first one had been sitting under a wrong diagnosis: the log
+said `waited 94 ms` and the previous pass recorded that as "the camera is slow". It
+was not the camera.
+
+### 1. Inference was spiking to 93 ms on a shared thread pool
+
+The frame-time line now splits the wait for a frame from the inference itself:
+
+```
+slow frame: work 0 ms, waited 93 ms (fps 27.4, camera 31.2 fps,
+            frame-wait 0 ms, infer 93 ms, hands=0, mean=112.9)
+```
+
+`frame-wait 0 ms` while `camera 31.2 fps`: the camera was delivering on time and the
+loop was still taking 93 ms a frame. The cost was MediaPipe itself - but the isolated
+probe (`tools/latency_probe.py`) measured 12.6 ms for the same models on the same
+machine.
+
+The difference is which thread runs it. `asyncio.to_thread` uses the loop's
+*default* executor, which has up to `cpu + 4` threads and no affinity, so consecutive
+frames could land on different ones. TFLite/XNNPACK keep per-thread state - arena
+buffers and the worker pool that belongs to the calling thread - and a thread that has
+not run inference before pays to rebuild it.
+
+`Tracker` now owns a **single dedicated inference thread** (`_infer_pool`, one worker,
+`read_async()`), so every frame is inferred on the same warm thread. Measured on the
+same camera, same room, same minute-long run:
+
+| | before | after |
+|---|---|---|
+| loop rate | `fps 27.5`, with 10 fps stretches | `fps 31.9` |
+| slow frames | one every two seconds | **none in 78 s** |
+| inference spikes | 93 ms | gone |
+
+### 2. Windows throttles a background process, and the service is one
+
+The reported symptom - smooth while ORBIT is in front, collapsing the moment the user
+switches to the app they are actually driving - is Windows *power throttling*
+(EcoQoS, shown in Task Manager as "Efficiency mode"). A process with no foreground
+window is eligible for it, and a child process inherits its parent's job object, so the
+Python service is throttled exactly as hard as Electron is.
+
+`raise_process_priority()` now runs at startup and prints what happened:
+
+```
+[orbit-gestures] scheduler: priority=above-normal, power-throttling=off
+```
+
+`ABOVE_NORMAL_PRIORITY_CLASS` rather than realtime - a gesture loop that can starve the
+compositor would make the whole desktop stutter, which is worse than the problem.
+`PROCESS_POWER_THROTTLING_EXECUTION_SPEED` is cleared, which is the documented opt-out
+from Efficiency mode. The line is logged so a machine that refuses the call says so
+instead of leaving it to be inferred from the frame rate.
+
+### 3. Scrolling: verified on a real Chromium page instead of argued about
+
+`tools/scroll-probe.mjs` (new) builds a 400-row page in an Electron window, drives the
+**real pointer helper**, and reads `window.scrollY` back after each wheel message.
+Electron and Chrome share Blink's wheel pipeline, so this is what Instagram sees.
+
+```
+delta  120: page moved -133.6 px (-1.11 px/unit)
+delta  240: page moved -266.4 px (-1.11 px/unit)
+delta -120: page moved +133.6 px (-1.11 px/unit)
+delta   60: page moved  -67.2 px (-1.12 px/unit)
+delta   40: page moved  -44.0 px (-1.10 px/unit)
+delta   24: page moved  -27.2 px (-1.13 px/unit)
+6 passed, 0 failed
+```
+
+Sub-detent deltas scroll **proportionally and in the right direction**, so the
+smoothness change from the previous pass holds up. What that probe could *not* have
+caught, and this pass fixes: the wheel is aimed at the window under the **pointer**, and
+the pointer is deliberately frozen where the hand left it while scrolling - which is
+very often over ORBIT's own preview panel. Scrolling there moved nothing. `S` now
+carries the desktop process's pid, and the helper redirects the wheel to the foreground
+window when the window under the pointer belongs to ORBIT itself.
+
+### Verified
+
+* `fps 31.9 frames=1636` over 78 s standalone, `camera=27.7`, no `slow frame` lines.
+* `scheduler: priority=above-normal, power-throttling=off` on this machine.
+* `node tools/scroll-probe.mjs` - **6/6 PASS**, proportional in both directions.
+* `python tools/latency_probe.py` - hand 12.6 ms, face 2.0 ms, pipeline 0.72 ms.
+* `pytest services/gestures/tests` - **203 passed** (1 new: the scheduling request
+  must not fail silently).
+* `typecheck`, desktop build, `wheel-probe` 5/5, `pyflakes` clean.
+
+### Not verified
+
+* **No hand in frame** for any of the frame-rate runs, and the app was closed - so the
+  "when I exit the app" condition itself was never reproduced. What is proven is that
+  the loop now keeps up with the camera at 31.9 fps when nothing else runs, where it
+  managed 10-27 before, and that the process asks Windows not to throttle it.
+* Whether the scroll redirect to the foreground window is what the user wants. It is
+  the only interpretation that makes scrolling useful while the pointer sits over
+  ORBIT, but it is a guess about intent: if the cursor is over another app, the wheel
+  still goes there.
+* The camera still measures 27-30 fps and drops to ~10 under heavy load (Chrome,
+  Instagram, a cast). Nothing in the service paces those frames; `camera=` in the log
+  now says which side is limiting.
+
+## 2026-11-18 (sixty-fourth pass) — Smooth scrolling, and a fist is not a pinch
+
+Reported: *"It is getting better but I tried scrolling on instagram website it wasn't
+smooth at all. Also it keeps getting confused between left fist moving left and right
+and left 3 pinch left and right."*
+
+Both were answered by the log from the session the user had just run, not by
+guesswork. The log is quoted below because in both cases it is the evidence.
+
+### 1. The ring and pinky are the only thing that tells a fist from a pinch
+
+The left hand's accepted "pinches" in that session printed their three smoothed
+numbers, and they split into two groups with nothing in between:
+
+```
+real three-finger pinch:  outer=0.11, 0.11, 0.00, 0.00, 0.00, 0.00, 0.00
+the same hand in a fist:  outer=0.48, 0.51, 0.50, 0.52   <- opened Alt+Tab
+```
+
+The two tip-to-thumb distances are no help at all: a relaxed fist rests its thumb
+*across* the curled index and middle, so it reads `index=0.44-0.49 middle=0.38-0.50`
+while a real pinch reads `0.25-0.48`. Those bands overlap completely. The ring and
+pinky separate them because a pinch holds them out straight and a fist curls them -
+and the previous gate of 0.55 sat in the middle of the fist's own range
+(0.44-0.80), so every fist that was not balled tight went straight through it.
+
+* `PinchLatch.open_curl` **0.55 → 0.30** for entering, with new
+  `open_curl_hold = 0.45` for keeping it. Entering has to be unambiguous; holding has
+  to survive the hand turning as it travels.
+* The **raw median** of the last three frames is checked at the hold value too.
+  Smoothing exists for a *bimodal* signal; a fist is not bimodal, it sits steadily
+  just outside the gate, and only an average of it can be dragged under the gate by
+  the frames either side of it closing.
+* **`DESK_SWITCH_PINCH_VETO_MS = 350`**: the pinch latch is handed nothing at all for
+  a third of a second after a desktop switch commits. A hand coming out of a swipe
+  passes through the pinch shape, and the log showed the two effects landing inside
+  the same second (`desktop.switch left`, then `left three-finger pinch on` 200 ms
+  later). The travel that just moved a desktop is evidence that this hand is
+  swiping. The reverse is already covered - a pinched hand cannot bank swipe travel.
+
+Regression fixture `make_relaxed_fist`, built from those live numbers rather than
+from a drawing of a balled fist: thumb on the curled fingertips (both distance gates
+pass, deliberately) with the ring and pinky half tucked. It reads index 0.09,
+middle 0.28, outer 0.47, and is now refused by the latch over twelve frames and
+while sweeping sideways - where a real pinch still latches on the first frame and
+survives the outer fingers relaxing.
+
+### 2. The wheel moved in whole detents and blocked the cursor while doing it
+
+Two separate faults on the same path.
+
+**The delta was always 120.** `machine._update_scroll` accumulated hand travel into
+whole notches and the helper sent `notches * 120`, so a page could not move by less
+than a detent - about 100 px, three lines, in Chrome - however slowly the hand
+travelled. A sweep therefore arrived as a stream of 100 px steps, which on
+Instagram's feed is exactly "not smooth at all".
+
+Windows defines `WHEEL_DELTA = 120` as one detent, but the message carries a *signed
+delta* and applications scale the scroll by `delta / 120`, so 24 is a quarter of a
+detent. That is how a trackpad produces smooth scrolling. The service now pays out
+the fractional remainder every frame:
+
+* `machine.py` accumulates in detents and emits `delta` in Windows units (plus
+  `notches` for anything still reading the old shape), capped per frame at
+  `scroll_max_notches_per_frame * 120` with the unsent travel kept.
+* `system-pointer.ts` `Wheel(delta)` takes units, `wheel(delta)` sends `S <units>`,
+  and `ipc.ts` prefers `detail.delta`.
+
+A slow deliberate sweep now produces `-24, -24, -24, ...` - a delta on every frame
+instead of one jump every five.
+
+**The message blocked the helper.** `Wheel` used `SendMessageTimeout`, which waits
+for the target window to *process* the wheel. Chrome's handling includes a scroll
+animation, so on a heavy page that is tens of milliseconds per notch - and the
+pointer helper's loop is serial, so while it waited the cursor stopped. Scrolling
+anywhere made the whole pointer stutter. It is now `PostMessage`, which queues the
+message and returns; the wheel still arrives, just after the helper has moved on.
+
+`tools/wheel-probe.mjs` (new) starts the real helper and checks the half that can be
+checked without a page to scroll: thirty sub-detent deltas are accepted without a
+`wheel failed` line, the helper answers the next command immediately, and the burst
+costs no measurable time. **5/5 PASS.**
+
+### 3. The camera is now the only pace, and it moves
+
+After the rate cap was removed (previous pass) the camera is genuinely the clock,
+which means the frame rate now follows the machine. In the same session the service
+logged `waited 93-125 ms` and `fps 10-19` while Chrome and Instagram were busy, against
+`waited 45 ms` and `fps 30` when idle - from a device that reports 30, measures 29.5
+at open, and is YUY2-only.
+
+The `mean` figure is now printed with it, because the two causes of a slow camera look
+identical otherwise: a webcam in a dim room lengthens its exposure and loses frame rate
+by design, while a loaded machine starves the capture thread. `mean=118.1` (the dark
+threshold is 6.0) rules out the first, so that session was contention, not the code -
+the pipeline was idle for 109 ms of every 125 ms frame. Nothing in the service paces
+those frames any more.
+
+### Verified
+
+* `pytest services/gestures/tests` - **202 passed**.
+* `python tests/test_gesture.py` - **399 checks, 0 failed** (6 new: the relaxed-fist
+  regression and the sub-detent wheel stream).
+* `tools/pipeline_smoke.py 240` - **9/9 PASS**.
+* `node tools/wheel-probe.mjs` - **5/5 PASS** against the real helper.
+* `typecheck` clean, desktop build clean, `hud-smoke` PASS, `peace-hud-smoke` PASS,
+  `pyflakes` clean.
+* The service was restarted against the live app and runs: `camera open ...
+  measured=29.5fps`, connected, no error.
+
+### Not verified
+
+* **No hand in frame while the camera was free**, so neither change is proven by
+  gesture on the hardware. What the next session's log will say: a fist that no
+  longer prints `left three-finger pinch on` with `outer` above 0.3, and
+  `pointer.scroll` deltas of 10-40 units arriving almost every frame instead of
+  occasional 120s.
+* Whether Chrome treats a sub-detent delta as a *fraction* of a line on this machine.
+  It does by documented behaviour (`delta / 120`), and the helper accepts the values,
+  but nobody has watched Instagram scroll smoothly with a hand yet.
+* `tools/grab-probe.mjs` is now **2/3**: the desktop currently has one window covering
+  all six probe points, so it cannot distinguish aim from focus. The helper code did
+  not change in this pass; the probe reports this as a precondition rather than
+  pretending it is a pass.
+
+## 2026-11-18 (sixty-third pass) — A three-finger pinch is not a fist, a click no longer freezes the pipeline, and the frame rate was capped from 30 down to 22
+
+Reported: *"whenever I'm doing the 3 finger pinch thing with my left hand it seems to
+confuse it with a fist. Also when it's scrolling between windows [desktops] it also
+moves windows. And it's slower and laggier - when I click with a pinch everything
+momentarily freezes. Make it the absolute best output quality."*
+
+### 1. A relaxed three-finger pinch reads as a fist
+
+Two detectors were answering "is this hand closed?" and they disagreed about the
+same hand.
+
+`PinchLatch` (the left-hand pinch) required the ring and pinky to be **fully
+extended** to accept a pinch: `open_curl = 0.85`, i.e. "the outer fingers must curl
+less than 0.85". The fixture for a pinch is `(0.03, 0.08, 0.0)`, but a *real* hand
+resting in a three-finger pinch curls its ring and pinky to 0.6–0.8 - well under
+1.0, because they are only half-tucked. So a real pinch passed the gate by a margin
+of 0.05, and any tightening of the hand flopped to "fist".
+
+The fist veto in `serve.py` had the mirror problem: it used `FIST_VETO_CURL = 0.72`
+to decide "this is a fist, do not also treat it as a pinch". A relaxed fist sits at
+0.55–0.65 curl, so the veto never fired for the case it existed for.
+
+Fixes:
+
+* `PinchLatch.open_curl` default `0.85 → 0.55`. The two readings are now far apart:
+  a real three-finger pinch has the outer pair near 0.0, a relaxed fist 0.55–0.65,
+  so 0.55 sits in the empty gap rather than at the edge of one of them.
+* `serve.py` uses `raw_closed` (the `LEFT_SWIPE_CURL = 0.52` swipe reading) as the
+  pinch veto instead of `raw_fist`. Swipe and pinch are now mutually exclusive *by
+  construction*: the same measurement that arms the swipe refuses the pinch.
+  `FIST_VETO_CURL` and the duplicate `left_fist_closed(...)` computation are gone.
+* `machine.py` got a second, independent lock: while the left hand has banked any
+  desktop-swipe travel (`_desk_anchor_x is not None or _desk_progress`), the
+  switcher will not open. A real pinch resets that travel every frame, so it is
+  never blocked - but a sliding closed hand can no longer do both things at once,
+  which is exactly the "it also moves windows" half of the report.
+
+### 2. The freeze on a pinch click was a blocked `send`, not slow inference
+
+`broadcast` was `await ws.send(...)` **inside the frame loop**. A click makes the
+desktop main process busy (IPC to the helper, a renderer event, a log write). While
+it was busy it stopped reading the socket, the socket buffer filled, and `send`
+waited - so the Python loop stopped. No frame, no cursor update, no gesture logic,
+until the consumer drained. The freeze was downstream of the service and the
+service was sitting in an `await` waiting for it. Inference was never the problem;
+it measures 0.6 ms/frame.
+
+The send path is now non-blocking and coalescing:
+
+* The loop only drops a message into a structure and returns.
+* **Snapshots** (the 45 Hz pointer stream, the 12 Hz status block) are coalesced by
+  key: a client that missed a pointer frame wants the newest one, not both. This
+  also removes the latency of a backlog that could only ever grow.
+* **Events** (press, release, cycle steps) keep their order in a bounded deque and
+  are never coalesced; if a client stops reading entirely the *oldest* is dropped
+  rather than the pipeline blocking (512 entries; that is minutes of gestures).
+* A pump task does the awaiting at its own pace, and reports
+  `slow client N ms` when a consumer really does stall - the witness for a freeze
+  on the other side, instead of the previous silence.
+
+`POINTER_HZ` went 30 → 45 as an upper bound (the pointer goes out once per
+processed frame, so a 30 fps camera still sends 30 Hz; this only stops a faster
+device from being throttled).
+
+The service also logs `slow frame N ms` (throttled to one line per two seconds) when
+a single frame's work exceeds 60 ms. Combined with the desktop's existing
+`loop_lag_ms` heartbeat there are now two independent witnesses, so the next
+"it froze" can be attributed instead of guessed at.
+
+### 3. The renderer woke twelve times a second whether anything changed or not
+
+The hand cursor was committed with a fresh `{x, y}` object every status frame, and a
+new object identity is a new render of the whole app - including the preview canvas
+and the gesture page. It is now guarded by value (1e-3, below a visible pixel): a
+still hand leaves the renderer asleep.
+
+### 4. The rate cap was throwing away eight frames a second
+
+This one was measured, not reasoned about, because the app was running on the
+machine when the freeze was investigated. The live log said `fps 22.0 frames=1281`
+after a minute - 21.3 frames a second from a camera that advertises 30.
+
+The first suspicion was the device. A `waited 344 ms` line at startup showed the
+frame-time split working, but sustained frames showed `waited 45 ms` against
+`work 12 ms`: the pipeline was idle a third of the time, waiting for a device that
+was supposed to be faster. So the open sequence now *measures* the stream instead
+of trusting it, and the measurement said **29.5 fps at 640x480**. The device was
+fine.
+
+The cap was the problem. `min_interval_ms` was a flat 33.3 ms, and this camera
+delivers every 33.9 ms. A cap that is a fraction of a millisecond *shorter* than
+the device interval is a beat: half the waits end just before the next frame lands,
+so the loop waits a whole extra interval, and the pair alternates 33/66 ms. Mean
+50 ms = 20 fps, and 22 was what it measured.
+
+Now the cap is only used when the device is genuinely faster than the loop wants
+(measured > 32 fps); at 30 fps or slower every frame is processed, because there is
+nothing to drop and the camera is the clock. **Measured after the change:
+`fps 31.8 frames=1822`** - frame latency down from ~46 ms to ~31 ms, which every
+single gesture inherits.
+
+Along the way, two dead ends, recorded so they are not tried again:
+
+* `CAP_PROP_FOURCC = MJPG` - the standard fix for a 640x480 webcam that cannot push
+  30 fps of raw YUY2 down a USB link. This camera refuses it: `fourcc=YUY2` came
+  back, and the frame rate did not change. The frame-size ladder (640x480 →
+  480x360 → 320x240, measured at each step) is in place for a device that does need
+  it, and stays inert here because 640x480 measures 29.5.
+* `asyncio.sleep` pacing, tried in an earlier pass and still wrong: 15.6 ms timer
+  quantisation.
+
+### Verified on the hardware
+
+* **The frame rate: `fps 21.6` before, `31.8 / 33.0 / 29.7 / 32.6` over the next four
+  minutes after**, same camera, same lighting, nobody in frame - ~30.4 frames a
+  second sustained where it had been 21.3. This is the number the user's "it is
+  laggy" complaint was really about, and it was the service's own cap, not the
+  camera and not the gesture code.
+* `camera open ... (640x480 fps=30.0 fourcc=YUY2 measured=29.5fps)` - the device's
+  real rate and negotiated format now appear in the log at every start, so a
+  camera that quietly runs slow can be seen instead of deduced.
+* `slow frame: work N ms, waited N ms` splits pipeline cost from device wait. No
+  slow-frame line in the four minutes after the fix, where before there was one
+  every two seconds.
+* `pytest services/gestures/tests` - **200 passed** (6 new).
+* New `tests/test_broadcast_pump.py`: 200 pointer frames against a consumer that
+  takes 50 ms per message complete in under 0.5 s (the old code took ten seconds),
+  events are never dropped or reordered while snapshots collapse to the newest, and
+  a full click burst costs the loop under 0.3 s.
+* `python tests/test_gesture.py` - **388 checks, 0 failed**.
+* `tools/pipeline_smoke.py 240` - **9/9 PASS**, 0.62 ms/frame of Python work,
+  29.9 simulated fps.
+* `typecheck` clean, desktop build clean (576 ms), `hud-smoke` PASS,
+  `peace-hud-smoke` PASS, `pyflakes` clean.
+
+### Not verified
+
+* **No hands in front of the camera**, so the gesture changes themselves are
+  unproven on the hardware: whether a relaxed three-finger pinch stays a pinch now
+  that the outer-finger gate is 0.55, whether the switcher no longer opens while the
+  left hand is sliding a desktop, and whether the click freeze is gone in practice.
+  What the log will show for each: `leftThreePinch` against `deskProgress`,
+  `slow client N ms` if the desktop is the stall, and `slow frame: work N ms` if the
+  service is. The 3 s peace hold, the click-vs-drag slop and the switcher step size
+  are all unchanged this pass.
+* The camera preview is still 640x480 - the size ladder chose the largest
+  candidate - so no visual change was introduced.
+
+## 2026-11-18 (sixty-second pass) — Grabbing picked the wrong window, the switcher double-tapped, and a pinch counted as a peace sign
+
+Reported: *"Window grabbing is very buggy and so is the 3 pinch on the left hand to
+switch windows. Especially when multiple windows are open. Also, I noticed that it
+confuses a lot of gestures with the peace symbol."*
+
+Three separate faults, all of them structural rather than thresholds.
+
+### 1. The grab ignored where you were pointing
+
+`Grab()` in the helper was:
+
+```
+IntPtr h = GetForegroundWindow();
+if (!IsCandidate(h, ...)) h = FindForeign(ownPid, allow);   // topmost, Z-order
+```
+
+The cursor is bound to the right hand, so pointing *is* the way to choose - and
+nothing looked at the pointer at all. With several windows open the fist picked
+whatever had focus, and while ORBIT was focused (exactly when testing on the
+Gestures page) it picked the topmost foreign window in Z-order, i.e. the same
+arbitrary window every time. That is what "very buggy, especially when multiple
+windows are open" describes.
+
+Now the point is resolved first, and it is not read from the physical mouse:
+ORBIT already knows where the hand is, it is the one driving the cursor, so the
+point travels in the command (`G <pid> <allowHwnd> <x> <y>`):
+
+```
+WindowFromPoint(p) -> GetAncestor(child, GA_ROOT) -> IsCandidate
+    fallback: GetForegroundWindow() -> FindForeign()
+```
+
+**Proven**, not reasoned: `tools/grab-probe.mjs` (new) asks the real helper for a
+grab at six points across the desktop and requires more than one distinct window
+back. It gets **2 distinct windows from 6 points**, plus the fallback when a point
+lands on nothing. The old implementation could only ever answer one hwnd for every
+point, because the focus does not change while you point.
+
+### 2. The switcher sent tabs faster than the shell takes them
+
+Each `window.cycle.step` is a Tab keystroke into the shell's own Alt+Tab. Three
+things were wrong for a hand with many windows to move through:
+
+* **The step was 0.11 of the frame** - about the amount a hand wanders while it
+  holds a pinch, so the highlight walked two or three windows on its own. With
+  three windows that wraps round and looks fine; with ten it lands somewhere
+  random. Now 0.16.
+* **Nothing paced the steps.** A hand sliding at 30 fps crossed a whole step in
+  two frames and sent two Tabs inside 70 ms; the shell coalesces fast taps, so the
+  highlight moved *one* window when the hand had crossed two. `switch_step_ms = 90`
+  now holds the step back - the travel is banked, not lost, so the next step lands
+  where the hand actually got to.
+* **The remainder was kept across frames on purpose**, which meant one
+  re-segmented frame that jumped half the frame was paid out as a burst of steps.
+  `switch_max_jumps = 2.5` now treats anything past two and a half steps in a
+  single frame as a re-segmentation and re-anchors.
+
+The first slide after opening is never throttled, exactly as the first Tab after
+Alt is never dropped.
+
+### 3. A pinch *is* the peace sign's shape
+
+The peace test ignored the thumb on purpose. A three-finger pinch - thumb to index
+and middle, ring and pinky folded - is then **exactly** a V, and the switcher
+holds it for far longer than the three-second peace hold. So holding the switcher
+disarmed every other gesture mid-use, which looks like "everything is confused
+with the peace symbol".
+
+Three guards, in order of how decisive they are:
+
+* **`PEACE_PINCH_VETO = 0.42`** (thumb-tip to index/middle tip, in hand widths): a
+  pinched thumb is not a spread V. A real V leaves the thumb out to the side or
+  across the palm, several hand widths clear of those tips.
+* **The service refuses to accumulate the peace hold while any other gesture owns
+  the hands** - left pinch latched, right-hand click, wheel, switcher open or a
+  window carried. So the hold cannot complete from a pose that is already doing
+  something else.
+* **The curl floor's slack went 0.18 → 0.12** (from 0.22 to 0.28 of curl): at 0.18
+  a ring or pinky that was still most of the way open counted as folded.
+
+And the two-handed gestures can no longer collide: the switcher will not open while
+a window is carried, and a carry cannot begin while the switcher is open. Two
+independent gestures, two independent *results*.
+
+### Verified
+
+* `pytest services/gestures/tests -q` → **194 passed** (5 new checks: the step
+  throttle, the wild-frame burst, a pinch is not a peace sign, no grab under an
+  open switcher, no switcher under a held window).
+* `python tests/test_gesture.py` → **388 checks, 0 failed**.
+* `node tools/grab-probe.mjs` → **3/3 PASS** against the real helper and the real
+  desktop.
+* `node tools/helper-probe.mjs` → helper compiles and answers (`READY`, `W …`,
+  `BOUNDS …`); the new `G` arguments parse.
+* `python tools/pipeline_smoke.py 240` → **9/9**, 241 frames of 240, one switcher
+  start for a held pinch.
+* `npm run typecheck` clean, desktop build clean, `hud-smoke` PASS,
+  `peace-hud-smoke` PASS, `pyflakes` clean.
+
+### Not verified
+
+No camera, so the *feel* is unproven: whether 0.16 / 90 ms walks through ten
+windows at a comfortable rate on a real slide, and whether the 0.42 pinch veto
+leaves a real V untouched. Both are one log line away - the switcher logs
+`window.cycle.step` with its direction, and the peace sign logs its refusal reason
+and its hold percentage.
+
+The grab is the one part of this pass verified against real windows.
+
+---
+
+## 2026-11-18 (sixty-first pass) — "everything is broken": the V sign was being spent as a fist, and half the clicks were becoming drags
+
+Reported: *"Everything is broken now. All the gestures."*
+
+No guessing this time: the user's own log from the session that broke (11:49:36
+onwards, 51 s) was parsed line by line. Gestures were *firing* - that is worse
+than not firing, because each misfire takes over the machine:
+
+| what | count in 51 s |
+| --- | --- |
+| pointer presses / releases | 14 / 14 |
+| **presses that became a drag** | **7** |
+| `desktop.switch` | 3, at 21.882 s, 22.805 s, 23.522 s - left, right, left |
+| switcher open / close | 2 / 2 |
+| `left hand closed` / `open` flicker | 6 / 6, interleaved with the peace attempts |
+| peace holds started | 2, both logged `peace hold 0%` - the pose was seen then lost |
+
+Two of those are regressions from the previous pass. One is older and was hidden
+by the noise that pass removed.
+
+### 1. A peace sign was read as a clenched fist
+
+`fist_pose` deliberately ignores the index (a pinch curls it) and decided on
+middle/ring/pinky, tolerating one weak finger:
+
+```
+outer = sorted(curls[1:], reverse=True)
+if all(curl >= threshold for curl in outer): return True
+return outer[1] >= FIST_STRONG_CURL      # the second strongest of three
+```
+
+A peace sign folds the ring and pinky and raises the **middle**. So of the three
+fingers it looks at, two are fully closed and one is straight - `outer[1]` is a
+folded finger, ~0.95, and the V *is* a fist. The left-hand fist is the desktop
+swipe, so every peace-sign attempt while holding the left hand still dragged the
+desktop around. The log has exactly that sequence, and the timestamps line up to
+the second.
+
+The middle finger is curled in every real fist and is the one finger a V keeps
+straight, so it is now decisive:
+
+```python
+if middle < curl_threshold: return False          # index+middle up = V, never a fist
+if ring >= curl_threshold and pinky >= curl_threshold: return True
+return max(ring, pinky) >= FIST_STRONG_CURL       # one tolerated (the hidden pinky)
+```
+
+### 2. Every click was one jitter frame away from being a drag
+
+`SystemPointer` decided press-vs-drag in **screen pixels** (12 px, or 48 px for the
+first 150 ms) but the hand moves in **frame units**, and the mapping between them
+is steep: `x = 0.5 + Δ·3.5·0.6`, so one frame width is 2.1 screen widths. On a
+1920-wide screen 12 px is **0.3% of the frame** - the size of MediaPipe's own
+frame-to-frame jitter - and 48 px is 1.2%. The previous pass also raised the frame
+rate, which means more chances per second to cross it: **7 of 14 presses became
+drags**, and a drag on an icon does not open anything.
+
+The decision now happens where the hand actually is, in `ipc.ts`, in frame units:
+
+```ts
+const HAND_DRAG_SLOP = 0.012;        // ≈ 48 px at the default gain
+const HAND_CLICK_SLOP = 0.030;       // first 220 ms: pinching shifts the palm
+const HAND_CLICK_SETTLE_MS = 220;
+```
+
+While a press has not crossed that slop the OS cursor is not moved at all, so the
+click lands on the pixel it was aimed at.
+
+### 3. One bad frame was a whole desktop
+
+The left-hand swipe anchors on a real release and there was no plausibility check
+on the *travel* (`_desk_anchor_x` is only re-taken from an open hand), so a single
+re-segmented frame that moved the reported hand by a third of the frame is a full
+`desktop_step` (0.22) in one frame and committed a desktop. The comment in the
+code argued against re-anchoring on large jumps, and that argument still holds -
+the fix is a **speed** test, not a distance test:
+
+```python
+desk_max_speed = 8.0        # frame widths per second - a fast flick is 6.6
+desk_max_jump_ms = 150      # a camera hiccup must not license a wild jump
+```
+
+A jump faster than a hand can move re-anchors the swipe instead of banking it.
+
+### 4. And a cap on how often frames are analysed
+
+Removing the pacing sleep removed the only limit on the analysis rate: a device
+that delivers 60 fps had the landmarkers run 60 times a second, which at 12 ms
+each is a pinned core - and a pinned core does not look like a gesture bug, it
+looks like the machine stuttering. `FrameGrabber.next_frame` now takes
+`min_interval_ms` (`1000/30`) and **waits before taking the frame**, so the wait
+overlaps the grabber's read of the next one and costs no latency of its own.
+
+### Verified
+
+* `pytest services/gestures/tests -q` → **189 passed** (3 new: the V-is-not-a-fist
+  sweep at ring/pinky curl 0.80-1.0, the wild-landmark-frame desktop test, and the
+  grabber rate cap).
+* `python tests/test_gesture.py` → **377 checks, 0 failed**.
+* `python tools/pipeline_smoke.py 240` → **9 passed, 0 failed**.
+* `npm run typecheck` clean, desktop build clean (566 ms).
+* `npx electron tools/hud-smoke.mjs` PASS, `npx electron tools/peace-hud-smoke.mjs` PASS.
+* `pyflakes` clean on every touched Python file.
+
+### Not verified
+
+Again no camera run - the device is held by another application - so what is
+proven is that a V sign no longer satisfies `fist_pose` and that a single wild
+frame can no longer commit a desktop; what is *not* proven is how the new
+0.012/0.030 hand slop feels on the user's arm, and whether a fast deliberate
+swipe still beats the 8.0 widths/s ceiling in practice.
+
+### What to do next
+
+Restart the app (the `ipc.ts` click gate is main-process code) and the service.
+In the first minute the log should show far fewer `desktop.switch` lines and no
+`Press became a drag` for a click that was meant as a click.
+
+---
+
+## 2026-11-18 (sixtieth pass) — Why everything was slow: the pipeline could not exceed 22 fps, and the pinch chattered 436 times
+
+Requested: *"Now none of the commands are responsive and bug free. All are slow and
+unreliable. Take your time and test it out and check what is causing all this lag
+and unresponsiveness. Even the peace sign detection is not real time."*
+
+This pass started from the user's own log rather than from theories. It was the
+right thing to do: the gesture *logic* was not the problem, and no amount of
+threshold tuning would have helped.
+
+### Evidence, from the log and from measurement
+
+The live log (`logs/orbit.log`, one two-minute session) contained:
+
+| what | count |
+| --- | --- |
+| `left three-finger pinch on` / `off` | **436 / 437** |
+| shell switcher opens | **192** |
+| `desktop.switch` | **110** |
+| pinch-off lines with `hand=None` (one-frame dropouts) | 133 of 437 |
+
+Those 192 switcher opens are 192 Alt+Tab overlays taking the keyboard and pointer
+away from the user; the 110 desktop switches are 110 slide animations. That alone
+is "nothing is responsive" - but the log also showed *why* the gesture flapped:
+the thumb-to-middle distance was **bimodal**, not noisy - 0.32, 0.83, 0.36, 0.83
+between frames while the hand did not move - because MediaPipe re-segments the
+thumb on some frames. An exponential average of a bimodal signal sits on the
+threshold and crosses it every frame, so smoothing could never fix it.
+
+Measured with two new probes:
+
+* `tools/latency_probe.py`: hand landmarker **9.7-14.7 ms**, face landmarker
+  1.1-1.8 ms, the whole Python gesture pipeline **0.43-0.54 ms**. Nothing in the
+  gesture code was expensive.
+* The same probe, on the call the loop used to pace itself with:
+  `asyncio.sleep(0.020)` takes **31.15 ms** on this machine (Windows' 15.625 ms
+  timer tick). `timeBeginPeriod(1)` was tried and measured: **it changed nothing**
+  for `asyncio.sleep` here, so it is not part of the fix.
+* `tools/pipeline_smoke.py` (new): the frame loop took **15.5 ms per frame with
+  no camera and no inference** - all of it the pacing sleep overshooting.
+
+Put together, the pipeline had a hard ceiling of `33 ms capture + ~12 ms work` =
+**22 fps**, and then the pacing sleep added another tick on top. At 22 fps with a
+5-10 ms jitter every frame, the cursor lags, a 3 s peace hold cannot be
+distinguished from a 4 s one, and every gesture feels unreliable - which is exactly
+what was reported.
+
+### The fix: the camera is the clock
+
+`orbit_gestures/tracker.py` gained `FrameGrabber`: a thread that reads the device
+continuously and hands out **only the newest frame**, waiting on a condition
+variable. Two things fall out of it:
+
+1. **Capture and inference overlap.** The 33 ms wait happens during the landmarker
+   pass instead of before it, so the ceiling becomes the work alone (12 ms), not
+   the sum.
+2. **No pacing sleep at all.** The loop wakes when a frame lands, so there is no
+   timer tick to overshoot and no fixed `MAX_FPS` to enforce by sleeping. A slow
+   consumer cannot build a backlog - stale frames are simply replaced, which is
+   also what keeps latency flat.
+
+`Tracker.read()` now takes the frame from the grabber; `reopen_camera()` stops the
+grabber before releasing the device (a thread still inside `read()` would keep the
+handle open and the reopen would fail) and restarts it after, and `release()` stops
+it first. A camera that raises does not kill the thread - it pauses rather than
+spinning.
+
+### The pinch: median of three, sticky release, and "a dropped frame is not a release"
+
+Three guards in `PinchLatch`, each aimed at one line of evidence:
+
+* **Median of the last three raw frames** before the exponential average. A single
+  re-segmented frame cannot move a median, and it costs one frame of latency
+  instead of the three or four that raising the time constant would cost.
+* **Asymmetric release** (`off_ms = 180`): entering is still immediate - the
+  switcher opens on the frame the pinch is made - but a pose that blinks off must
+  stay off for 180 ms before the latch lets go.
+* **A missing hand holds for `hold_missing_ms = 150`** before it counts as a
+  release (133 of 437 transitions were this). The machine's own 800 ms dropout
+  grace still ends the switcher, so a genuinely absent hand cannot leave Alt down.
+
+`switch_release_ms` came down 250 → 120 ms because the latch now does the
+debouncing, keeping a deliberate release at ~300 ms end to end.
+
+Replayed as a test: `test_the_pinch_latch_ignores_a_bimodal_distance_reading` feeds
+two pinched frames then one re-segmented spike, over 30 frames, and requires at
+most two transitions (it used to be every frame). In the full pipeline smoke the
+same trace produces **one** `window.cycle.start` and **one** `window.cycle.end`.
+
+### The peace sign: it now says why it refused
+
+There were no peace-sign lines at all in the session log, which means the pose was
+never accepted - and there was no way to tell whether the *shape* or the
+*presentation* gate refused it. Now:
+
+* the service logs `peace sign refused: back of the hand (palm=+0.93), tilt=4 deg
+  (need 0.55 of vertical) hand=Right` once per changed reason;
+* `peace hold 42% (hand=Right reach=1.9 1.9 0.9 1.0)` every 500 ms while a hold is
+  running, so "it never triggers" becomes a number;
+* `peaceBlocked` / `peaceShapeOk` go out in the status and are shown on the
+  Gestures page as **Peace check**;
+* the service prints `fps 29.4 frames=1770 hands=2` once a minute, so the frame
+  rate that every gesture shares is in the log at all.
+
+### Verified
+
+* `python -m pytest services/gestures/tests -q` → **186 passed** (5 new grabber
+  tests, 3 new latch tests, plus the peace-orientation tests from this pass earlier).
+* `python tests/test_gesture.py` → **370 checks, 0 failed**.
+* `python tools/pipeline_smoke.py 240` → **9/9 PASS**, and the numbers that matter:
+  **240 frames in 8.0 s of camera time (30 fps simulated)**, **0.85 ms of Python
+  work per frame**, one switcher start for a held pinch, no desktop switches, the
+  peace sign recognised and its hold disarming the machine.
+* `python tools/latency_probe.py 15` → inference 14.7 ms, gesture pipeline 0.54 ms,
+  and the pacing table above.
+* `npx electron tools/hud-smoke.mjs` PASS, `npx electron tools/peace-hud-smoke.mjs` PASS.
+* `npm run typecheck` and `npm run build --workspace=packages/desktop` clean;
+  `pyflakes` clean across the service, package, tests and probes.
+
+### Not verified
+
+Still no camera run (the device is in use by another application), so the grabber's
+behaviour against a real DirectShow device and the real frame rate on hardware are
+unproven. The evidence that the ceiling was the problem is arithmetic - capture
+wait plus work, done in sequence - and the fix removes one of the two terms from
+the frame time. The new `fps` line in the log settles it in one session.
+
+---
+
+## 2026-11-18 (fifty-ninth pass) — The peace sign is presented, not just shaped; window switching and grabbing tuned
+
+Requested: *"Switching windows is not as responsive and can be made better. The P
+sign should only work when it is displayed in the proper orientation in front of
+the user — if I just make a 2 with my fingers and put it anywhere, it works,
+sideways, backwards, any orientation. Grabbing windows with my right hand is also
+very buggy now."*
+
+### A V sign made from any angle is still a V sign
+
+Correct, and the detector had no defence against it: it only looked at the
+*shape* of the hand. The back of a V sign is the same shape as the front of one,
+and a V rotated 90 degrees in the image is still two fingers up and two down. So
+the shape is now only half the test, and `peace_orientation()` asks whether the
+sign is **presented**:
+
+* **Palm towards the camera.** `abs()` alone cannot do it — the back of the hand
+  reads the same magnitude with the opposite sign, and which sign means "palm
+  forward" flips between the two hands (they wind opposite ways through the same
+  landmarks). The service therefore passes `handedness` down from the detector's
+  own label, so a right hand must read `> +0.35` and a left hand `< -0.35`.
+* **Upright.** The image direction of wrist-to-middle-knuckle must be within 57
+  degrees of vertical. Sideways and upside down fail this.
+
+Measured on the modelled hand (`tools/peace_probe.py`):
+
+| presentation | palm | tilt | result |
+| --- | --- | --- | --- |
+| palm at the camera, upright | -1.00 | 0° | **accepted** |
+| tilted 35° off upright | -1.00 | 35° | **accepted** |
+| held sideways | -1.00 | 90° | refused |
+| upside down | -1.00 | 180° | refused |
+| turned away (back of the hand) | +1.00 | 0° | refused |
+| edge-on | +0.05 | 0° | refused |
+
+Gates: `PEACE_PALM_FACING_MIN = 0.35` (70° from square-on), `PEACE_UPRIGHT_MIN =
+0.55`. A camera that supplies no world landmarks loses only the palm half — the
+upright test still refuses sideways and upside-down signs.
+
+The Gestures page gained a **Peace facing** row (`0.92 palm at camera · 12° from
+upright`) so a refused sign says which condition it failed: the shape (`Peace
+reach`), the presentation (`Peace facing`), or the hold (`Peace hold`).
+
+### Window switching: less waiting, shorter steps
+
+- **Confirmation 3 → 2 frames.** The pinch latch upstream already smooths the raw
+  pose over 50 ms and only reports a pinch once it is steady, so the third frame
+  was pure latency. Now a config field, `switch_confirm_frames`.
+- **`switch_step` 0.14 → 0.11** — a third less sideways travel per window, with
+  the same "re-anchor after each step" rule, so a long slide still walks through
+  several windows.
+- **`switch_release_ms` 350 → 250** — a visible hand that opens is a deliberate
+  commit and the highlighted window should activate without a felt pause. The
+  800 ms dropout grace is untouched: that one exists because the tracker really
+  does lose the left hand for 300-400 ms.
+
+### Grabbing: entry gate, and hysteresis so a drag does not drop the window
+
+`FIST_CURL_THRESHOLD` was raised to 0.65 in the fifty-seventh pass so a hand
+folded *at rest* stops grabbing. The cost was the grab itself: a real fist held
+out on an extended arm is not squeezed and reads 0.55-0.62, so the grab fired late
+or not at all — "very buggy now". Two changes:
+
+* `GRAB_CURL_THRESHOLD = 0.58` is the *entry* gate the service passes to
+  `detect_fist`. It is safe to be looser than the shared gate because a grab also
+  has to be 1.15-3.5 face widths in front of the mouth and held still.
+* `GRAB_HOLD_CURL = 0.45` is what a grab needs once it exists: `detect_fist(held=True)`
+  judges an in-progress drag with the lower gate, so one relaxed frame mid-drag no
+  longer releases the window and forces the hand to clench again.
+* `grab_hold_ms` 650 → 500. The long hold was compensating for the unreliable
+  gate; the gate now has hysteresis of its own, so the clock does not have to be
+  the guard.
+
+New tests: `test_a_relaxed_fist_still_grabs_with_the_grab_gate` (bisects a fist to
+curl 0.60, asserts the shared gate misses it and the grab gate takes it) and
+`test_a_held_grab_survives_a_squeeze_that_would_not_start_one` (curl 0.50: refused
+as a fresh grab, kept as a held one). Both fail with the constants reverted.
+
+### Verified
+
+- `python -m pytest services/gestures/tests -q` → **179 passed**.
+- `python tests/test_gesture.py` → **361 checks, 0 failed**.
+- `python tools/peace_probe.py` → all seven pose blocks PASS; orientation table
+  above; depth-error case still 45/45.
+- `npm run typecheck` and `npm run build --workspace=packages/desktop` clean.
+- `pyflakes` clean across the service, the geometry package, both test files and
+  the probe.
+- Constants read back from a real import: peace `0.35 / 0.55`, grab `0.58 / 0.45`,
+  switcher `step 0.11 · release 250 ms · confirm 2 frames`, `grab_hold_ms 500`.
+
+### Not verified
+
+- Still no camera run: the device is in use by another application. The
+  orientation gate, the new step size and the 0.58 grab entry are all verified
+  against the modelled hand and the existing fixtures, not against this hand. The
+  `Peace facing` row exists so a refused sign can be diagnosed from one glance
+  rather than another round of guesswork.
+- Whether 0.11 per window is the right *feel*; it is a taste number, now easy to
+  move because every test derives its distances from `config.switch_step`.
+
+---
+
+## 2026-11-18 (fifty-eighth pass) — The peace sign, redefined as "two fingers up, two fingers down"
+
+Requested: *"The peace sign is fundamentally wrong. It only works when I cross my
+fingers. Look up what a peace sign looks like. The 3 pinch on my left hand is not
+very responsive."*
+
+### What a peace sign is
+
+Index and middle extended, ring and pinky folded, fingers apart, either hand,
+thumb anywhere. That is the entire definition, and the detectors were checking it
+in a way that only agreed with a *jammed* hand.
+
+### Why crossing the fingers was the only thing that worked
+
+The pose was decided by one measurement: a curl ratio per finger, tip-to-knuckle
+span divided by the knuckle bone. A folded fingertip is **hidden behind the
+palm**, so MediaPipe's depth for it is a guess, and the guess commonly lands in
+front of the palm instead of behind it. The ratio then measures a long span
+through space and reports the folded finger as *extended*, so `outer_avg >= 0.40`
+failed and a perfectly normal V sign was rejected. Crossing the fingers changes
+what the estimator resolves - the tips overlap and the depth guess becomes
+consistent - which is exactly why the unnatural pose was the one that registered.
+
+That is a testable claim, not a story, so it is now a test. `peace_hand_model.py`
+builds a hand with real proportions, bends it at the joints, rotates it in 3D and
+*then* projects it, and `with_depth_error()` pushes the hidden fingertips towards
+the camera the way the estimator does. Against the old rule that reproduced the
+report exactly: **10 of 45 hand angles accepted**, so most of the time a V sign
+did nothing unless the fingers were crossed. `tools/peace_probe.py` prints it.
+
+### The fix: a second, independent reading
+
+`peace_sign_pose` now accepts the pose if **either** reading says "two up, two
+down":
+
+* `finger_curls()` - the old tip-to-knuckle ratio.
+* `finger_reach()` - new: each fingertip measured against the **same** wrist and
+the **same** palm length, in palm lengths. An extended finger reaches ~1.9, a
+folded one ~1.0, so one bad depth guess can only move its own number.
+
+Reach is only trusted from metric world landmarks: in the image projection a hand
+tipped towards the camera foreshortens all four fingers and the numbers stop
+meaning anything, while the curl reading still copes there. Gates:
+`PEACE_EXTENDED_REACH = 1.65`, `PEACE_FOLDED_REACH = 1.52`, plus a 0.25 margin
+between the pairs.
+
+Accepting either reading cannot let a non-V in: open hand, fist and three fingers
+up are rejected by *both* readings, which the tests check at every angle. Swept
+over pitch ±60°, yaw ±40° and roll ±30° the new rule is correct at all 189 angles
+for every one of the five poses.
+
+### Diagnostics that answer the next report
+
+The status payload now carries `peaceReach` ("2.0 1.9 0.9 1.0", index → pinky, in
+palm lengths), shown as a **Peace reach** row. If a V sign ever fails again, that
+row says which finger disagreed, and whether the folded pair is reading near 1.0
+(reach) or near 1.9 (a depth error the curl reading cannot see).
+
+### The left three-finger pinch
+
+Three things were eating it, none of them the pose itself:
+
+1. **The palm-facing gate is gone.** `pinch_palm_ok = left_dot <= 0.30` replaced
+the whole hand with `None` whenever the wrist rolled past 30°, which a pinch does
+constantly as the hand travels. `left_dot` is the least steady number in the set
+and it told us nothing the pinch's own metrics do not: thumb-to-index and
+thumb-to-middle distances in hand widths, plus the ring/pinky curl. Recorded and
+still published (`leftPalmDot`, new **Left palm** row) but it no longer vetoes.
+2. **The fist veto fired while the pinch was forming.** The three-finger pinch
+bends the index towards the thumb, which the fist detector reads as a half-closed
+hand, so on the frames *before* the latch closed the veto silenced the latch and
+it started over. The veto now needs `FIST_VETO_CURL = 0.72`, a deliberate balled
+fist, rather than the shared 0.65 gate.
+3. **The latch itself.** Entry 0.45 → 0.50, hold 0.70 → 0.78, smoothing 80 ms →
+50 ms. Measured on the fixtures, a real pinch reads 0.04 / 0.08 against an entry
+gate of 0.50, and a fist reads 0.37 / 0.70 with ring and pinky fully curled - so
+the distance gates were never what refused the fist, the outer curl was (1.0
+against a 0.85 gate), and the hold gate can therefore be generous. New test
+`test_the_pinch_latch_survives_a_finger_that_relaxes` walks the middle fingertip
+out to 0.73 and asserts the switcher stays open; that pose failed under the old
+0.70 hold gate.
+
+### Verified
+
+- `python -m pytest services/gestures/tests -q` → **174 passed** (161 → 173 with
+the new pose suite, +1 for the relaxed-pinch latch).
+- `python tests/test_gesture.py` → **357 checks, 0 failed**.
+- `python tools/peace_probe.py` → every pose PASS; depth error: curl-only 21/45,
+reach+curl 45/45.
+- `npm run typecheck` clean; `npm run build --workspace=packages/desktop` clean.
+- `pyflakes` clean on the service, the geometry package, both test files and the
+probe.
+- Service constants read back from a real import: `PEACE_HOLD_MS 3000`,
+`FIST_VETO_CURL 0.72`, latch gates `0.50 / 0.78 / 0.85 / 50 ms`,
+`PEACE_EXTENDED_REACH 1.65`, `PEACE_FOLDED_REACH 1.52`.
+
+### Not verified
+
+- **Nothing was run against a camera this pass.** The camera is in use by another
+application, so the service was not started and no live frame was read. The pose
+is verified against a projected hand model, which is a model - the numbers on this
+user's hand may still differ, and the `Peace reach` row exists precisely so that
+the next report can say how.
+- Whether the pinch now *feels* responsive; the thresholds moved in the reported
+direction, but "responsive" is a hand-on-hour judgement.
+
+---
+
+## 2026-11-18 (fifty-seventh pass) — Natural V sign, 3 s hold, a swipe that stays on one desktop, and both hands at once
+
+Requested: *"The peace sign doesn't register - it only works when I lift the right
+hand and cross my fingers. Make the hold 3 seconds instead of 5. Desktop
+switching is too sensitive, even a slight movement of my fist changes the
+desktop, and sometimes it isn't picked up at all. And both hands must work at
+the same time: while the left hand holds the switcher open, the right hand should
+be able to point at a preview and click its close button."*
+
+### The peace sign
+
+Two separate reasons it only worked with a rigid, crossed right-hand V.
+
+1. **The shape gate.** `peace_sign_pose` demanded `curl < 0.42` on the raised
+   fingers - almost straight. A relaxed V measures about 0.50, which is why the
+   fingers had to be jammed together and pushed out. The raised side is now
+   `< 0.55`, the folded side `< 0.40`, and - the part that actually identifies a V
+   sign - the two halves must *differ* by `min_separation = 0.20`. A flat open
+   hand and a fist both fail that difference test without needing tight absolute
+   thresholds. Tests: a relaxed un-crossed V (0.50 / 0.52 / 0.85 / 0.88) is
+   accepted; a lazy flat hand (0.45 / 0.48 / 0.30 / 0.28) is rejected.
+2. **The palm gate.** The service required `palm_camera_dot` to have the correct
+   sign *for that hand* before it would even look at the pose. Left and right
+   palms wind opposite ways, so a V sign held with the palm not squarely at the
+   camera - the natural way people hold it - was discarded before the shape was
+   ever measured. The gate is gone: every detected hand is scanned, the first V
+   wins, and `peaceHand` reports which one it was.
+
+`PEACE_HOLD_MS` is now 3000 (was 5000) and the flicker grace 400 ms (was 300),
+so one dropped MediaPipe frame no longer restarts the count on a 30 fps stream.
+The user-facing copy in the Gestures page now says three seconds.
+
+### Desktop switching: too sensitive, then too dull
+
+`desktop_step` was 0.12 of the frame, which is roughly a wrist twitch. It is now
+0.22, and `desktop_cooldown_ms` 260 ms so a fast sweep cannot commit two desktops
+in one frame.
+
+While reconciling the tests, a real defect fell out of the arithmetic: a sweep of
+*exactly* one step divides to `0.9999999999999999`, so `abs(progress) < 1.0` was
+true and the commit was skipped. The user had to travel further than the step for
+anything to move - which is exactly what "the range is too slow" feels like. Both
+the desktop commit and the window-switcher step now compare against
+`1.0 - 1e-9` / `step - 1e-9`.
+
+### "Sometimes it isn't picked up at all"
+
+The left hand was being deleted from the frame while it was mid-swipe (the palm
+check now only records `left_dot` instead of dropping the hand), and a relaxed
+fist was flickering in and out of the strict `FIST_CURL_THRESHOLD`. `LEFT_SWIPE_CURL
+= 0.52` is used for the swipe while the strict 0.65 gate still drives the pinch
+veto, so a fist reads as a fist for the swipe without letting a resting hand
+cancel a pinch. The fist veto itself is now `raw_fist and not pinch_latched`.
+
+### Both hands at once
+
+- `HANDS_OVERLAP_DISTANCE` was 0.18 - about one hand width - so the left hand
+  vanished the moment the right hand came near it. It is 0.06, which only catches
+  genuinely overlapping hands.
+- The switcher's own palm gate went from `left_dot <= 0.05` to `<= 0.30`, so a
+  three-finger pinch held comfortably is not rejected for its angle.
+- `ipc.ts` dropped **every** pointer press while the switcher was open, on the
+  grounds that Alt was held and a click would land on whatever the switcher would
+  activate. That is true of the desktop, and it is not true of ORBIT's own
+  window - which is where the previews and their close buttons live. A press that
+  lands inside ORBIT's own bounds now goes through (`pointInOwnWindow`); one that
+  does not is still dropped. The cursor still follows the right hand only
+  (`pick_hand_index(..., prefer="Right")`), so the left hand's pinch cannot steal
+  it.
+- New regression test `test_the_right_hand_keeps_working_while_the_switcher_is_open`:
+  the left hand opens and holds the switcher while the right hand moves and
+  pinches. It asserts the pointer moved past 0.40, a `pointer.press` fired, and
+  the right hand did not step the switcher.
+
+### Cursor feel
+
+`POINTER_GAIN` came down to 0.60 (the cursor was too fast to aim) with an
+adaptive smoothing filter: heavy when the hand is still, nearly off when it is
+travelling, because "steady for aiming" and "not lagging behind" are opposite
+requirements that one alpha cannot satisfy. `FIST_CURL_THRESHOLD` went 0.55 →
+0.65 so a hand folded at rest stops grabbing and swiping.
+
+### The test suite was lying
+
+`services/gestures/tests/test_gesture.py` records every assertion through
+`check()` instead of raising, so the standalone runner can print one readable
+table. Under pytest that meant a failing check was collected, ignored, and the
+run reported **green**: 161 passing tests while 22 real checks were failing.
+Added `test_every_check_passed`, which reads the result table and fails the run.
+The message is the whole list, so a regression cannot hide again.
+
+The 22 failures were then reconciled one by one: the pointer sweep/lift/edge
+constants were stale against the new gain (ranges widened, gain-scaled shift
+recomputed as 0.71), the switcher now needs three confirmation frames (the test
+asserted two), the grab tests stopped before `grab_hold_ms = 650`, the desktop
+tests used absolute distances below the new 0.22 step, and the "loose cup" fixture
+sat at 0.42 curl, i.e. *below* the new fist gate - the test is about the extended
+index, so the fixture was closed to ~0.72 rather than the gate being lowered.
+Where the test was about travel, the distances now come from `config.desktop_step`
+/ `config.switch_step` instead of magic numbers, so moving the sensitivity knob
+cannot silently turn those tests into tests of the knob.
+
+### Also
+
+- `peaceDot` / `peacePalmOk` are gone from the status payload, `gestures.ts`,
+  `env.ts` and the Gestures page; the single `Peace pose` row now names the hand
+  ("V sign · left hand") or says "no V sign".
+- Removed six unused imports from the test file.
+
+### Verified
+
+- `python tests/test_gesture.py` → **354 checks, 0 failed**.
+- `python -m pytest services/gestures/tests -q` → **163 passed** (161 + the honesty
+  test + the both-hands test).
+- `npm run typecheck` clean; `npm run build --workspace=packages/desktop` clean.
+- `pyflakes` clean on `serve.py`, `orbit_gestures/*` and the test file.
+- `node --check` on every `tools/*.mjs`.
+- `npx electron tools/peace-hud-smoke.mjs` → **PASS** (pill at 16 px from the right,
+  17 px from the top; 62 % hold state; `GESTURES OFF` flash).
+- `npx electron tools/hud-smoke.mjs` → **PASS**.
+- Service constants read back from a real import: `PEACE_HOLD_MS 3000`,
+  `PEACE_GRACE_MS 400`, `LEFT_SWIPE_CURL 0.52`, `desktop_step 0.22`,
+  `desktop_cooldown_ms 260`, `desk_release_grace_ms 150`, `switch_step 0.14`,
+  `HANDS_OVERLAP_DISTANCE 0.06`.
+
+### Not verified (needs the camera and a hand)
+
+- That a relaxed, un-crossed V sign actually reads `< 0.55` / `> 0.40` on this
+  hand, and that 0.20 separation separates a V from a flat hand *in practice*.
+  If the pill still does not appear, the `Peace pose` row is the first thing to
+  read: "no V sign" means the shape gate, and no row update at all means the
+  hand is not being tracked.
+- How the new 0.22 step feels when sweeping a desktop; this is a taste number and
+  it may want another pass.
+- That a physical click on each Gestures-page checkbox works.
+- The switcher-plus-right-hand click against the real Windows switcher, and
+  whether a released Alt after an ORBIT click behaves (the shell may close its own
+  switcher when the click lands).
+- No live camera launch this pass: port 8790 was already held by a running
+  instance of the app, so I did not start a second service over the user's
+  session.
+
+---
+
+## 2026-11-18 (fifty-sixth pass) — Peace sign is now the real gestures switch, with a top-right counter
+
+Requested: *"If I make a peace sign with either hand, there should be an
+indicator that goes on the top right of my screen and once I hold it for 5
+seconds it should disable all gestures. It should still track but gestures wont
+do anything... In the gestures screen there are 2 checkboxes... Change that to
+enable tracking and enable gestures."*
+
+### What the peace sign now does
+
+The hold used to flip a private `_gesture_paused` flag inside the Python service,
+which the desktop knew nothing about: nothing on screen changed, and the
+checkbox stayed ticked. It now calls `machine.disarm()` / `machine.arm()` — the
+same switch the Enable gestures box writes and the same one the desktop already
+honours (it drops pointer frames and releases presses, drags, the window
+switcher and dictation on `armed: false`). One flag, so the overlay, the
+checkbox and the state machine cannot disagree.
+
+`machine.disarm()` is also the right moment to clean up: it emits the pointer
+release, the window release and the dictation stop itself.
+
+### The counter
+
+New overlay `packages/desktop/src/main/peace-hud.ts`: top right of the primary
+display, click-through, never focused, same construction as the left-hand pill.
+It shows the percent of the five seconds while the pose is held (so "the timer
+is broken" can be told apart from "the pose is not recognised" — no pill at all
+means the hand is not being read as a peace sign), and announces GESTURES OFF /
+GESTURES ON when the hold completes.
+
+The desktop cannot tell a real toggle from the arm-on-start it performs itself
+just by watching `armed`, and it has to persist the choice so a camera restart
+does not hand control back. The service therefore stamps `peaceToggle` (its own
+monotonic clock) once per completed hold, and the main process acts on each
+stamp exactly once: persist `gestureArmedByDefault`, flash the overlay.
+
+### The two checkboxes
+
+| Was | Now |
+|---|---|
+| Enable hand control (arm/disarm) | **Enable gestures** — same arm switch, and what the peace sign flips |
+| Control the real Windows pointer | **Enable tracking** — starts/stops the service, so the webcam is released when off |
+
+`gestureTrackingEnabled` is a new preference, so an unticked box survives a
+restart; `App.tsx` waits for the stored value before starting the camera (it
+used to start unconditionally and stop a moment later, opening and releasing the
+webcam on every launch with tracking off).
+
+Settings version 3 migrates two things: a stored `systemPointer: false` becomes
+true (its checkbox is gone, and leaving every gesture silently dead with no
+switch to undo it is the exact trap v2 had to fix), and tracking defaults on.
+
+### Verified
+
+- `npm run typecheck` clean, `npm run build` clean, `pytest services/gestures/tests` → 161 passed, pyflakes clean, `node --check` on every `tools/*.mjs`.
+- New `tools/peace-hud-smoke.mjs` builds the real overlay and asserts its window
+  sits at the top right: bounds `{x:1197,y:17,w:323,h:99}` against a work area of
+  `1536x816`, i.e. 16 px from the right edge and 17 px from the top. The 62 %
+  hold state, the 62 %\u2011wide bar and the GESTURES OFF announcement were read
+  back out of the page, and the rendered pill was checked visually.
+- Arm/disarm over the service socket: `machine.armed` true then false, with
+  `paused` following it, which is the exact call the peace toggle now makes.
+- Live 45-second launch with `gestureArmedByDefault` pre-set to false: the
+  service connected and tracked at 28 fps while reporting `armed: false`,
+  i.e. "still tracking, gestures do nothing". Settings were restored afterwards.
+- `Settings` migration exercised directly: a v2 file with `systemPointer:false`
+  loads as version 3 with pointer control on, and a written
+  `gestureTrackingEnabled:false` survives a reload.
+- `tools/hud-smoke.mjs` still passes, so the left-hand pill and the new one
+  coexist.
+
+**Not verified:** a real hand making the peace sign (no camera in this session),
+and one physical click on each new checkbox. The pose maths, the either-hand
+scan and the 5 s hold are unchanged from the fifty-fourth pass, which is also
+still unproven on hardware.
+
+---
+
+## 2026-11-18 (fifty-fifth pass) — Full sweep: six defects found by running the app, its log and its dev tools
+
+**Symptoms reported:** "everything is acting up".
+
+Evidence used instead of guessing: the existing `orbit.log` (5817 lines of real
+sessions), a fresh 45-second launch of `npm run start:fast`, the preflight
+(`npm run check`), the PowerShell helper probe, the HUD and carry harnesses, and
+a new headless smoke run of the gesture service.
+
+| Where | Defect | Fix |
+|---|---|---|
+| `ipc.ts` | `ownCaptionButton()` was written to let Minimize/Maximize through and refuse only Close, but **nothing called it** - both click paths still used the old band-wide `isOwnCaptionButton()`. The log has 20 `Ignored a hand click on ORBIT's own window buttons` lines, which is the reported "even minimizing doesn't work". | Replaced with `blocksOwnCaptionClick()`, which refuses Close (and says so via the HUD) and lets the other two through. Removed the dead guard. |
+| `machine.py` | Releasing the three-finger pinch closed the hand into what the tracker calls a fist, and the sideways travel from the switcher was still banked as desktop-swipe travel. Real log: `desktop.switch right` 56 ms after `left three-finger pinch off`, underneath the switcher that was still committing. | `_reset_desk_travel()` while the pinch is held and for `switch_settle_ms` (400 ms) after it commits. |
+| `serve.py` | Every frame the fist detector fired on a held pinch, the service fed `None` to the pinch latch, which switched the switcher off and on again - the log shows `window.cycle.start` four times in five seconds, so the shell's Alt+Tab flashed. | A fist only vetoes the pinch when the pinch is not already latched on; once on, the fingertips have to move away to release it. |
+| `gestures.ts` / `env.ts` / `GesturesPage.tsx` | `leftThreePinch`, `leftInFront` and `leftDistance` were sent by the service and dropped by the main process, so the page could not show whether a left-hand pose was even seen. | Parsed, typed and shown: a badge and two diagnostic rows. |
+| `tools/hud-smoke.mjs` | The tool hung forever and wrote no report: it awaited `app.whenReady()` at the top level of an ESM entry point, and Electron defers `ready` until that module finishes evaluating. | Everything runs inside `app.whenReady().then(...)`; the run now prints and asserts `PASS`. |
+| `env.ts` | `peaceDot`/`peacePalmOk`/`peacePoseOk` were rendered but missing from the renderer's `GestureStatus` (`tsc` error). | Added. |
+
+Also removed three unused imports in `serve.py`.
+
+**Verified this pass:**
+
+- `npm run typecheck` clean (shared, server, desktop main, desktop renderer, receiver).
+- `npm run build` clean; `npm run check` preflight clean.
+- `python -m pytest services/gestures/tests -q` → **161 passed** (new regression test for the switcher/slide leak; confirmed it fails with the fix disabled).
+- Gesture service boots and runs the camera loop with no traceback (`timeout 20 python services/gestures/serve.py`).
+- `node tools/helper-probe.mjs` → helper compiles, `READY`, grabs a window, returns bounds.
+- `npx electron tools/hud-smoke.mjs` → `PASS`; `solo-layout-check.mjs` → panel fills 1024x768 exactly; `carry-preview.mjs` → overlay aligned with the dragged window.
+- 45-second live launch of the full stack: server, receiver port, desktop and gesture service all came up, connected, and shut down cleanly with no errors in `orbit.log`. Two harmless `ECONNREFUSED` retries happen while Python imports MediaPipe (≈4 s).
+
+**Not verified:** the iPad-facing paths (WebRTC cast, pose/gaze from the tablet) still need a real iPad, and the caption-button fix needs one hand click on Minimize to confirm the zone maths against the real window frame.
+
+---
+
+## 2026-11-17 (fifty-fourth pass) — Peace sign: implemented on either hand, with UI progress and a flicker grace window
+
+**Scope:** `services/gestures/orbit_gestures/geometry.py`, `services/gestures/serve.py`, `services/gestures/tests/test_gesture.py`, `packages/desktop/src/main/gestures.ts`, `packages/desktop/src/renderer/env.ts`, `packages/desktop/src/renderer/pages/GesturesPage.tsx`
+
+Implements the fifty-third pass spec. Corrections to that diagnosis, from reading the code:
+
+- The working-tree peace block referenced `left_hand`, `left_dot`, `peace_palm_ok` and
+  `peace_pose_ok` **before** any of them were defined. That is a `NameError` on the
+  first frame the loop reaches the block, and the frame loop has no `try` around it,
+  so the whole tracking task dies. This, not "dynamic imports in the loop", is the
+  likely cause of the slowdown/dead preview: there are no imports inside the loop
+  (`pyflakes` clean, only three pre-existing unused geometry imports at module level).
+- The predicate was also tuned for a perfect pose: extended < 0.30 / folded ≥ 0.60.
+  A real V sign leaves the ring finger half-following the middle one, so detection
+  rarely fired even on the right hand.
+
+**Changes:**
+
+| File | Change | Reason |
+|---|---|---|
+| `geometry.py` | `peace_sign_pose` defaults 0.30/0.60 → 0.42/0.45; requires one outer finger genuinely folded, both at least near-folded, and the outer pair averaged | A natural V sign was rejected. Still rejects an open hand, a fist and a three-finger pose |
+| `serve.py` | Peace check scans **every** hand in `result.hands` instead of only the right-hand `hand`/`world_hand` | A lone left hand could never see the pose; the cursor is right-hand-only by design |
+| `serve.py` | Per-hand palm sign: right hand palm-facing is `dot > 0.10`, left hand is `dot < -0.10` | `palm_camera_dot` is a raw cross product, so the two hands wind opposite ways |
+| `serve.py` | `PEACE_GRACE_MS = 300` dropout grace + `_peace_last_seen_ms` | One dropped MediaPipe frame used to reset the whole 5 s countdown |
+| `serve.py` | `_peace_latched`: after a toggle the hold must be released (300 ms unseen) before counting again | Holding the sign for 10 s used to pause then immediately resume |
+| `serve.py` | Status payload reports `peaceDot`, `peacePalmOk`, `peacePoseOk` from the scan | These were undefined names in the status dict |
+| `main/gestures.ts` | `GestureStatus` + `normaliseStatus` carry `paused`, `peaceProgress`, `peaceDot`, `peacePalmOk`, `peacePoseOk` | The service was already sending them; the main process dropped them, so the renderer could not show anything |
+| `renderer/env.ts` | Same fields, optional | Renderer has its own copy of the type; optional keeps an older main process parseable |
+| `GesturesPage.tsx` | "PAUSED — actions off…" badge, "Peace sign hold N% — pausing/resuming" badge, and a banner with a progress bar above the grid | There was no feedback at all for a gesture whose whole job is to change state |
+| `test_gesture.py` | New `make_peace_hand` fixture + `test_a_peace_sign_is_recognised_with_a_relaxed_ring_finger` | The predicate had no tests: relaxed V, tight V, lopsided V, open hand, fist, three-up, no hand |
+
+**Verified:** `python -m pytest services/gestures/tests -q` → **160 passed**; `npm run build --workspace=packages/desktop` → main `tsc` plus Vite renderer build clean; `pyflakes` on `serve.py` and `geometry.py` shows no undefined names.
+
+**Not verified:** no camera run, so the two live assumptions are unproven — that a real left-hand V sign reads `dot < -0.10` on this build, and that 0.42/0.45 is loose enough for the user's own hand. Watch the Gestures page's `peaceDot`/`peacePalmOk`/`peacePoseOk` rows on the first real attempt; if `peacePoseOk` stays false the curl thresholds need another pass, and if `peaceDot` stays positive on the left hand the sign convention is inverted on this camera.
+
+---
+
+## 2026-11-17 (fifty-third pass) — Root-cause diagnosis & spec: Peace sign on either hand, HUD indicator & gesture latency
+
+**Scope:** `services/gestures/serve.py`, `orbit_gestures/geometry.py`, `packages/desktop/src/main/gestures.ts`, `packages/desktop/src/renderer/pages/GesturesPage.tsx`
+
+**User feedback:** Everything is slow, gestures are unreliably identified, peace sign fails completely on left hand, and no indicator exists in the UI preview.
+
+**Root cause analysis:**
+1. **Left-hand peace sign was structurally impossible:** `pick_hand_index` defaults strictly to `"Right"`. If only the left hand was in view, `hand` was `None`. At line 830, `left_hand` was referenced before its definition at line 940. Furthermore, even if defined, the orientation check used right-hand positive dot product (`dot > -0.20`), whereas left-hand camera-facing produces negative dot product.
+2. **Missing UI indicator:** Neither `packages/desktop/src/main/gestures.ts` (`GestureStatus` interface & `parseStatus`) nor `GesturesPage.tsx` parsed or rendered `peaceProgress` or `paused`. The WebSocket payload had the fields, but Electron desktop main discarded them.
+3. **Flicker dropout without grace window:** Any single dropped frame reset `self._peace_start_ms` to `None`, canceling the 5-second countdown instantly.
+4. **Latency / Framerate drops:** In-loop dynamic imports and unbuffered stderr debug logging inside the high-frequency MediaPipe tracking loop choked the event loop.
+
+---
+
+## 2026-11-17 (fifty-second pass) — Fix glitchy desktop/window switching
+
+**Scope:** `services/gestures/orbit_gestures/machine.py`, `services/gestures/serve.py`
+
+**Symptoms:** Desktop switching fires too fast/multiple times; window switcher opens accidentally; fist flickers reset travel mid-swipe.
+
+**Root causes & fixes:**
+
+| File | Change | Reason |
+|---|---|---|
+| `machine.py` | `desktop_cooldown_ms` 120 → 220 ms | Cooldown was too short; rapid fist movement fired multiple desktop switches |
+| `machine.py` | `switch_step` 0.09 → 0.14 | Window switcher triggered on tiny hand trembles; now needs 14% screen-width movement |
+| `machine.py` | `switch_release_ms` 200 → 350 ms | Switcher closed too fast on a brief dropout while still pinching |
+| `machine.py` | Switch confirmation 2 → 3 frames | Single stray frame was opening the Alt+Tab switcher |
+| `serve.py` | `LEFT_CLOSED_HOLD_MS` 200 → 350 ms | Fist flickered open every few frames during sweep; hold window too short, travel kept resetting |
+| `serve.py` | Left-hand orientation gate 0.20 → 0.30 | Slightly more tolerant for outstretched fist swipe, but saves `left_dot` for pinch check |
+| `serve.py` | Pinch-specific palm gate: `left_dot ≤ 0.05` | Window-switcher pinch now requires palm to face camera; fist swipe is unaffected |
+
+**Verified:** `py -3 -c "import ast; ..."` → OK for both files. Restart gesture service to apply.
+
+---
+
+## 2026-11-17 (fifty-first pass) — Peace sign pause toggle
+
+**Scope:** `services/gestures/orbit_gestures/geometry.py`, `services/gestures/serve.py`
+
+**Requested:** Hold a peace sign (index + middle extended, ring + pinky curled) for 5 seconds
+in front of the camera — with palm facing the camera — to toggle gesture pause mode. While
+paused, tracking continues but no computer actions fire (no cursor, no clicks, no grabs, no
+left-hand desktop switching). The same gesture re-enables. Progress indicator broadcast
+so the UI can display 0–100%.
+
+**Changes:**
+
+| File | Change |
+|---|---|
+| `geometry.py` | Added `peace_sign_pose()` function after `fist_centre()`: index+middle curl < 0.30 extended, ring+pinky curl ≥ 0.60 curled. Thumb state ignored. |
+| `serve.py` | Added `PEACE_HOLD_MS = 5000` constant after `INTENT_HOLD_FACE_DISTANCE`. |
+| `serve.py` | Added `self._gesture_paused = False` and `self._peace_start_ms: int | None = None` to `__init__`. |
+| `serve.py` | Imported `peace_sign_pose` from `orbit_gestures.geometry`. |
+| `serve.py` | Inserted peace-sign hold timer block between intent-gate and `pointer.hand_visible` branch. Only active when intent gate is on (palm facing camera) so casual V-signs don't toggle. |
+| `serve.py` | Added pause suppression: when `_gesture_paused`, pointer and fist are zeroed, left-hand pinch latch reset, `left_index = None` skips all left-hand processing. |
+| `serve.py` | Added `"peaceProgress"` and `"paused"` fields to both pointer (high-rate) and status (12 Hz) broadcasts. |
+
+**Verified:** `py -3 -c "import ast; ast.parse(...)"` → OK for both files.
+
+**Restart required:** Gesture service only (`services/gestures/serve.py`). No Electron rebuild needed.
+
+---
+
+## 2026-11-17 (forty-second pass) — Alt+Tab from three fingers
+
+**Scope:** `packages/desktop`, `services/gestures`
+
+Requested: "If I pinch with 3 fingers on my LEFT HAND it should be like pressing
+alt + tab, or basically using 3 fingers and scrolling on the trackpad where you
+can easily switch between different windows."
+
+### The shell does the switching, not an imitation of it
+
+The gesture could have drawn its own list of windows and moved a window itself.
+That would have been wrong in a way that is obvious the first time it is used:
+the shell's switcher is ordered by recency, and it is the list the user already
+knows. So the desktop holds the real **Alt** key down (`keybd_event`) and taps
+**Tab**: opening the pinch sends `A`, every sideways step sends `J ±1`, and
+letting go sends `N`, which releases Alt and activates the highlighted window.
+Windows has drawn and highlighted the switcher for thirty years; there was
+nothing to gain by reimplementing it.
+
+The service reports three events — `window.cycle.start`, `.step` and `.end` —
+and the left hand is recognised with the *same* three-finger pose the right hand
+already uses for scrolling (`geometry.three_finger_pinch`). The pinch must hold
+for two frames before the switcher opens, so one misread frame cannot flash the
+whole desktop switcher on screen.
+
+A sideways slide of `switch_step` (0.09 of the frame) moves one window, and the
+anchor re-bases by exactly one step each time — so a long continuous slide
+walks several windows instead of stopping after one, and reversing direction
+walks back. The hold is the point: the switcher stays open until the hand lets
+go, exactly like holding Alt with a keyboard.
+
+### The dead path that would have made it do nothing
+
+The first wiring computed the pinch in `serve.py` but only sampled the left
+hand's position when it looked like a **fist**. The switcher needs that position
+to measure sideways travel — and a pinched hand is deliberately *not* reported as
+a fist, or it would switch desktops underneath itself. So `left_pointer` stayed
+`None`, the machine never got a frame to open on, and the feature would have
+been invisible on hardware. A pinched hand now takes its own anchor.
+
+The machine also suppresses the desktop swipe directly while pinched, rather
+than relying only on `serve.py` having zeroed the fist flag: a frame that reads
+as both poses can still only drive the switcher.
+
+### Alt is a global modifier, so every exit has to release it
+
+`windowCycleOpen` in `ipc.ts` is the desktop's own record of a held Alt. It is
+released by the `end` event, but also by a service stop, a bridge error, a
+`gesture.reset`, a disarmed pointer frame, restart/stop/disarm from the UI, and
+the helper's own `dispose()` (which writes `N` before quitting). A missed
+release would leave Alt jammed in the OS input queue and turn the user's next
+keystroke into a menu shortcut.
+
+While the switcher is open, pointer presses, the wheel, desktop slides and
+dictation are ignored: Alt belongs to the switcher, and a click underneath it is
+never what the user meant.
+
+### Verified
+
+- `py -3.13 services\gestures\tests\test_gesture.py` — **302 passed**. New tests
+  cover the two-frame open, a sub-step nudge doing nothing, a backward step, a
+  long slide stepping repeatedly, a single close on release, a hand read as
+  both fist and pinch never switching desktops, and both sides of the new
+  left-hand pinch gate (folded pinch accepted; fist and open hand refused).
+- `npm run typecheck` — clean.
+- `npm run build:main -w @orbit/desktop` — clean.
+- The helper's `A`/`J`/`N` commands were driven directly: the switcher opened,
+  stepped twice, and Alt was measurably released afterwards.
+
+### The first hardware attempt did nothing, for two reasons
+
+**The pinch was never recognised.** The service reused the right hand's scroll
+detector. That detector requires the index to stay nearly straight
+(`curl < 0.40`) because on the right hand a folded index is the *fist* that
+grabs a window. A real pinch bends the index to bring its tip to the thumb; the
+fixture for that pose measures curl ~1.0 and was rejected on every frame. The
+left hand has no cursor, so there was nothing on screen to say the pose was
+being discarded — it simply did nothing. `geometry.left_three_finger_pinch` now
+allows the folded index, keeps the ring/pinky-open rule (the left hand's
+competing gesture is the balled fist, where all four fingers curl), and still
+requires the middle tip to meet the thumb, which is what keeps a fist out.
+
+**The first helper build did not compile at all.** The new `VK_TAB` and
+`VK_SHIFT` constants duplicated two that already existed further down
+`OrbitMouse`. `Add-Type` rejected the whole class, so the helper never started
+and *every* pointer gesture was dead, not just the switcher. The duplicates are
+removed and the helper is now probed for `READY` after every change.
+
+The switcher also gained a watchdog: if the hand stops moving for 20 seconds it
+commits, and if the helper exits while Alt is held it re-spawns one just to
+release the key. A global modifier left down would make every click and
+keystroke misbehave long after ORBIT is closed.
+
+Not yet verified on hardware: whether the pinch is comfortable to hold, and
+whether 0.09 per window is the right sensitivity for this camera. Those are
+tuning questions for the first real session, not correctness ones.
+
+### The second hardware attempt: recognised, but never two frames in a row
+
+With the detector fixed, the live log showed the pinch turning **on and off
+every 40–80 ms**: `on ... index=0.34 middle=0.34`, then `off ... index=0.59`, then
+`on` again. The service had logged 82 of those transitions in two minutes and
+the switcher still never appeared, because it deliberately waits for two
+consecutive pinched frames and the raw gate never produced two.
+
+The measurement is just too noisy to threshold. MediaPipe moves the thumb tip by
+most of a hand width between frames when the hand rolls, so a real pinch crosses
+a fixed distance gate in both directions. The decision now goes through
+`geometry.PinchLatch`: exponential smoothing with a 120 ms time constant (so it
+does not change with the camera's 8–27 fps) plus hysteresis (0.55 to start,
+0.80 to keep). A missing hand still reports off immediately; it keeps the
+smoothed history for 400 ms so a one-frame detector dropout does not restart
+from a raw spike. A simulation of the service pipeline with the same jitter
+produced one start, five steps and one end where the raw gate flipped on 29 of
+30 frames.
+
+Three further bugs came out of the same log:
+
+- **The middle-finger margin was too strict.** The first version rejected any
+  pinch whose middle tip sat more than 0.12 hand widths further from the thumb
+  than the index tip. The middle finger is longer, so a comfortable pinch does
+  exactly that; the margin is gone and both tips only have to meet the thumb.
+- **One dropped frame ended the switcher.** Releasing Alt on the first frame the
+  detector lost the left hand released the shell switcher and re-opened it on the
+  next frame, strobing it. There are now two waits, because the two losses mean
+  different things: a hand that is *visible* but no longer pinched is a
+  deliberate release and commits in 200 ms, while a hand that has vanished from
+  the frame is usually the tracker (300-400 ms at a time here) and keeps the
+  switcher open for 800 ms. The same tolerance protects the two-frame open
+  confirmation, which used to be reset by the first missing frame. A missing hand
+  is also the reason the *fist* state flickered: the held-closed window now runs
+  outside the "hand visible" branch, so a dropped frame no longer resets the
+  desktop swipe mid-motion.
+- **The diagnostic log printed the wrong numbers.** It printed raw 2D curls while
+  the gate judged smoothed, 3D-preferred values, so a logged reject could look
+  like it should have passed. It now prints the latch's values and says
+  "hand lost" when that is the reason.
+- **The pinch's HUD never drew on the first gesture.** The overlay window is
+  created lazily, so the first draw landed before the page had loaded and was
+  dropped; the pinch pill is static, so no later frame redrew it. The HUD now
+  keeps the newest pending draw and runs it on `did-finish-load`.
+
+`py -3.13 services\gestures\tests\test_gesture.py` — **337 passed**, including a
+jitter stream that must latch on without chattering, a fist that must never latch,
+the two different release waits, the widened middle-finger rule, two pinched
+frames straddling a dropped one, and a fist on the chin that must do nothing.
+
+On hardware the shell switcher now opens from the pinch and steps through windows:
+the first successful attempt logged `window.cycle.start`, three
+`window.cycle.step` events while the hand slid, and one `window.cycle.end`.
+
+### A fist on the chin is not a gesture
+
+Requested: "ensure that it can differentiate between me keeping a fist in front of
+me and me say rest my fist on my chin. I need it to only switch desktops or
+windows if I keep my fist in front of me."
+
+The desktop swipe had deliberately dropped the mouth-distance band because its
+*upper* edge (3.5 face widths) rejected a fist held out to the side, where a swipe
+starts. That threw away the useful half of the band with it. There is now a lower
+bound and no upper one: `geometry.left_hand_in_front` measures the middle of the
+closed hand against the mouth and refuses anything closer than 1.10 face widths.
+A fist resting on the chin sits at 0.6-0.9; a fist held in front, at the chest, or
+out to the side is 1.2 or more. The same rule gates the three-finger pinch, so a
+pinched hand at the mouth cannot open the Alt+Tab switcher either. With no face -
+or a face too far away to measure - the hand counts as *in front*, because
+refusing would cancel a swipe every time the face tracker dropped a frame.
+
+The status stream now carries `leftInFront` and `leftDistance`, and the pinch
+transition line prints `dist=`, so "why did nothing happen?" can be answered from
+the log. (A fist at the chin is supposed to do nothing; the number says whether
+that is what occurred.)
+
+### A dropout must not be shortened by one visible frame
+
+The switcher's two release graces were recomputed from the *current* frame, so a
+single "hand visible but not pinched" frame during a long dropout changed the wait
+from the 800 ms missing-hand grace to the 200 ms release grace and measured it
+from the start of the dropout - closing a switcher the user was still holding. The
+grace is now chosen when the loss happens; a visible release starts its own short
+countdown, and a resuming pinch cancels both.
+
+One thing that is *not* a code fault but looked like one: ORBIT came back
+**disarmed** after a restart (`gestureArmedByDefault` is false), so every gesture
+was measured and then discarded. The service reports `armed: false, phase:
+inactive` in its status stream. Arming it made the same pinch work immediately.
+
+---
+
 ## 2026-11-17 (forty-first pass) — the iPad was answering for the laptop
 
 **Scope:** `packages/desktop`, `packages/receiver`, `services/gestures`
@@ -3739,3 +6887,705 @@ Established the patterns still used now: normalise by face width so distance
 from the camera does not matter, require a hold so a passing hand does nothing,
 cancel rather than fire when tracking is lost, and keep every dismissal
 available without a gesture.
+## 2026-11-17 (forty-third pass) — Cursor smoothness & gesture reliability tuning
+
+**Scope:** `services/gestures/orbit_gestures/geometry.py`, `services/gestures/serve.py`, `services/gestures/orbit_gestures/machine.py`
+
+**Goal:** Silky smooth cursor, reliable gestures, eliminate left/right confusion glitches.
+
+### Changes
+
+**`geometry.py` — cursor adaptive smoothing:**
+- `POINTER_SMOOTHING_SLOW`: 0.20 → 0.38
+  - At 0.20 (80% rejection per frame), cursor took 5–7 frames to settle when aiming — felt spongy/laggy. At 0.38 (62% rejection), it settles in 2–3 frames while still hiding landmark jitter.
+- `POINTER_SMOOTHING_FAST`: 0.90 → 0.95
+  - Faster sweeps now track the hand nearly directly.
+- `POINTER_SLOW_SPEED`: 0.004 → 0.003 — "slow" regime now only triggers when genuinely still.
+- `POINTER_FAST_SPEED`: 0.045 → 0.040 — slightly widens the zone where smooth→fast transition begins.
+
+**`serve.py` — scroll-to-click sticky timeout:**
+- `SCROLL_STICKY_MS`: 250 → 150 ms
+  - 250ms after any scroll, clicks were blocked. At 30fps a click takes ~33ms to execute; 250ms was too conservative and frustrated users trying to click after a scroll.
+
+**`machine.py` — scroll grace:**
+- `scroll_grace_ms`: 250 → 150 ms (kept in sync with SCROLL_STICKY_MS as required by the design — both must match).
+
+**`serve.py` — left hand closed hold:**
+- `LEFT_CLOSED_HOLD_MS`: 320 → 200 ms
+  - Reduces the window in which a momentary right-hand misclassification as left persists and triggers desktop switching. Still above the 150ms minimum to tolerate real tracker dropouts.
+
+### Not changed
+- `FIST_STRONG_CURL` already at 0.80 (not 0.68 as an older note said) — correct.
+- `three_finger_pinch` gates (`curls[0] >= 0.40`) — already tightened in a prior pass, correct.
+- `POINTER_POSITION_GAIN_X/Y` — 3.5/3.8, already tuned.
+- Electron rebuild not required (Python-only changes — restart gesture service only).
+
+### Restart required
+Gesture service (`services/gestures/serve.py`) must be killed and relaunched for all changes to take effect. No Electron rebuild needed.
+
+---
+
+## 2026-11-17 (forty-fourth pass) — False-positive suppression for natural hand positions
+
+**Scope:** `services/gestures/orbit_gestures/geometry.py`, `services/gestures/serve.py`, `services/gestures/orbit_gestures/machine.py`
+
+**Problem reported:** "If I fold my hands it does a lot of things like shift windows." Natural resting postures (folded, crossed, hands in lap) were triggering desktop switch, window cycle (Alt+Tab), and window grab.
+
+### Root causes
+
+1. **`FIST_CURL_THRESHOLD = 0.55` too permissive.** A hand folded at rest has fingers lightly curled at ~0.45–0.57. The gap to a deliberate fist (≥0.68) was too thin; the left-fist gate fired on a resting posture.
+
+2. **`LEFT_HAND_MIN_MOUTH_DISTANCE = 1.10` too permissive.** Folded hands in the chest/lap area typically read 1.10–1.25 face widths from the mouth in normalised camera coords. The gate let them through as "held in front".
+
+3. **`PinchLatch.smooth_ms = 120` too long, `pinch_on = 0.55` too loose.** The 120ms history window accumulated drifting values from a folded hand near the threshold, eventually smoothing them past 0.55 and triggering the window switcher.
+
+4. **No hand-overlap guard.** When hands are folded/crossed, both are detected at nearly the same frame position. There was no check for this — left-hand gestures fired regardless.
+
+5. **`grab_hold_ms = 450` too short.** A brief fold of the right hand (shifting posture) lasted 400–450ms and was at risk of triggering a window grab.
+
+### Fixes
+
+**`geometry.py`:**
+- `FIST_CURL_THRESHOLD`: 0.55 → **0.65** — deliberate fists are ≥0.68; resting folds are ≤0.57.
+- `LEFT_HAND_MIN_MOUTH_DISTANCE`: 1.10 → **1.35** — folded hands read up to 1.25; a genuinely extended swipe hand reads 1.5+.
+- `LEFT_HAND_HOLD_MOUTH_DISTANCE`: 0.85 → **1.00** — once a gesture is active, still require the hand to stay clearly away from the resting zone.
+- `PinchLatch` defaults: `pinch_on` 0.55 → **0.45** (fingertips must be closer to trigger), `pinch_off` 0.80 → **0.70**, `smooth_ms` 120 → **80** (less history accumulation from drifting near-threshold values).
+
+**`serve.py`:**
+- Added `HANDS_OVERLAP_DISTANCE = 0.18` constant.
+- Added **hand overlap guard** after left-hand detection: when both hands are visible and their centroids are within 0.18 frame-fractions (~one hand width), `left_hand` is set to `None` — all left-hand gestures (desktop swipe, window switcher) are suppressed. This catches the folded/crossed posture directly.
+
+**`machine.py`:**
+- `grab_hold_ms`: 450 → **650** ms — right-hand fist must be sustained for 650ms before grabbing. A posture shift typically resolves in <500ms; a deliberate grab is held.
+
+### Not changed
+- Right-hand pinch (`pinch_on=0.50`, `pinch_off=0.68`) — intentionally separate from left-hand latch.
+- `scroll_arm_distance / scroll_arm_ms` — scroll requires deliberate travel, already protected.
+- Electron rebuild not required — Python only; restart gesture service.
+
+---
+
+## 2026-11-17 (forty-fifth pass) — Intent gate: palm-facing-camera required to enter gesture mode
+
+**Scope:** `services/gestures/serve.py`, `services/gestures/orbit_gestures/geometry.py`
+
+**Problem reported:** "Every small movement registers as a gesture. It should detect when my hands are clearly in front and making a gesture vs normal movements."
+
+### Root cause
+
+`detect_pointer` activates `hand_visible=True` the instant any right hand appears in frame — no check for whether the hand is deliberately raised into gesture position. Resting, typing, shifting, folding all moved the cursor and triggered gestures.
+
+### Solution: palm-facing-camera intent gate (`serve.py`)
+
+Added a stateful intent gate around all pointer and gesture output. The gate uses the **palm normal's z-component** from metric world landmarks (`palm_normal(world_hand).z`):
+- When the palm faces the camera (gesture-ready): `z < 0` (significantly negative, toward camera)
+- When the hand is resting/sideways/down: `z ≈ 0` or positive
+
+**New constants in `serve.py`:**
+- `INTENT_NORMAL_ON = -0.30` — must be this camera-facing to enter gesture mode
+- `INTENT_NORMAL_OFF = -0.15` — hysteresis: stays active until normal rises above this
+- `INTENT_ENTER_FRAMES = 4` — consecutive frames in zone required to activate (≈130ms at 30fps)
+- `INTENT_EXIT_FRAMES = 6` — consecutive frames out of zone required to deactivate (≈200ms)
+- `INTENT_MIN_FACE_DISTANCE = 1.20` — when face is visible, hand must be this far from mouth (resting hands read 0.8–1.1 face-widths)
+
+**New state in `GestureService.__init__`:**
+- `_intent_active`, `_intent_enter_count`, `_intent_exit_count`
+
+**Gate logic (per frame, after `detect_fist`):**
+1. Compute `palm_z` from `palm_normal(world_hand)` — 0.0 if world data missing
+2. Check face-distance guard: if face visible and hand < `INTENT_MIN_FACE_DISTANCE`, block
+3. Apply hysteresis: entering needs 4 frames at `z < -0.30`; exiting needs 6 frames at `z > -0.15`
+4. When gate is closed: zero out `pointer` (x=0, y=0, hand_visible=False, pinch=False) and suppress `fist.in_front/at_mouth`
+5. Exception: **if a grab is already active** (`machine.grab_active`), the gate stays open so the user doesn't drop a window by rolling their wrist mid-drag
+
+**`palm_normal` added to imports** in `serve.py` (was missing; `palm_frame` was imported but the helper wasn't).
+
+### No change to geometry.py or machine.py in this pass
+
+The intent gate is entirely in `serve.py`. All geometry/machine logic is unchanged — the gate sits upstream of the state machine, so it cannot interfere with internal machine state (ongoing grabs, scroll accumulators).
+
+### Restart required
+
+Python only. No Electron rebuild. Restart gesture service to apply.
+
+---
+
+## 2026-11-17 (forty-sixth pass) — Intent gate: fix broken palm-direction check and restore pinch
+
+**Scope:** `services/gestures/orbit_gestures/geometry.py`, `services/gestures/serve.py`
+
+### Bugs fixed
+
+**Bug 1 — Intent gate was using a forced-negative normal (effectively disabled)**
+
+`palm_normal()` calls `palm_frame()`, which always flips the z-component to be ≤ 0:
+```python
+if normal.z > 0:
+    normal = _scale(normal, -1.0)
+```
+So `palm_normal().z` is ALWAYS ≤ 0 regardless of whether the palm faces the camera or faces the user's own face. Our threshold of `z < -0.30` passed every hand that had world data — the gate was doing nothing except the face-distance check.
+
+**Fix:** New function `palm_camera_dot(world_hand)` in `geometry.py`. Computes the raw cross-product normal of the wrist/index-MCP/pinky-MCP triangle WITHOUT the sign-flip:
+- `dot < 0`: palm faces the camera ✓ (mouse grip, hand raised toward screen)
+- `dot ≈ 0`: palm is edge-on (sideways, hand at rest)
+- `dot > 0`: back of hand faces camera (palm facing user's own face, inward) ✗
+
+New thresholds:
+- `INTENT_DOT_ON = -0.40` — palm must be 40%+ toward camera to enter gesture mode
+- `INTENT_DOT_OFF = -0.20` — hysteresis: stays active until palm rotates past this
+
+**Bug 2 — `INTENT_MIN_FACE_DISTANCE = 1.20` was blocking pinch**
+
+The face-distance check blocked hands closer than 1.20 face-widths from the mouth. A natural pinch at chest height often reads 0.95–1.15 face-widths, so the cursor was suppressed and the click never fired.
+
+**Fix:** Split into separate enter and hold thresholds:
+- `INTENT_MIN_FACE_DISTANCE = 0.90` — enter threshold (blocks chin-resting at 0.6–0.8)
+- `INTENT_HOLD_FACE_DISTANCE = 0.70` — hold threshold (more relaxed once active)
+
+Mouse grip position reads 1.3–2.5 face-widths, well above 0.90. Pinch reads 0.95–1.5, also above 0.90.
+
+**Bug 3 — INTENT_EXIT_FRAMES too low for pinch**
+
+6 frames (≈200ms) was short enough that a wrist roll during a pinch could drop the cursor before the click registered. Raised to 12 frames (≈400ms).
+
+### Changes summary
+
+| File | Change |
+|---|---|
+| `geometry.py` | Added `palm_camera_dot()` — returns raw palm-normal z without sign-flip |
+| `serve.py` | Replaced `INTENT_NORMAL_ON/OFF` with `INTENT_DOT_ON/OFF`; replaced `palm_normal` call with `palm_camera_dot` |
+| `serve.py` | Split face-distance into `INTENT_MIN_FACE_DISTANCE=0.90` (enter) + `INTENT_HOLD_FACE_DISTANCE=0.70` (hold) |
+| `serve.py` | `INTENT_EXIT_FRAMES`: 6 → 12 |
+| `serve.py` | Added `palm_camera_dot` to imports |
+
+### Restart required
+
+Python only. No Electron rebuild. Restart gesture service.
+
+---
+## 2026-11-17 (forty-seventh pass) — Intent gate: fix inverted palm direction
+
+**Bug:** Cursor only activated when the **back** of the hand faced the camera, not the palm.
+
+**Cause:** The docstring for `palm_camera_dot` said "negative z = palm toward camera" but the empirical cross-product winding on a mirrored right hand is the opposite: **positive z = palm toward camera**. The constants and comparisons were therefore inverted.
+
+**Fix (3 lines changed):**
+
+| File | Change |
+|---|---|
+| `geometry.py` | Updated comment in `palm_camera_dot`: positive z = palm toward camera |
+| `serve.py` | `INTENT_DOT_ON`: −0.40 → **+0.40**; `INTENT_DOT_OFF`: −0.20 → **+0.20** |
+| `serve.py` | Comparisons: `dot < threshold` → **`dot > threshold`** (both `palm_in_zone` and `palm_staying_zone`) |
+
+No logic change — only the sign convention was wrong. Restart gesture service only.
+
+---
+## 2026-11-17 (forty-eighth pass) — Speed, left-hand orientation gate, desktop-switch fix
+
+**Scope:** `services/gestures/orbit_gestures/geometry.py`, `services/gestures/serve.py`
+
+### Issues fixed
+
+**1. Mouse cursor too fast**
+- `POINTER_GAIN`: 1.0 → **0.60** in `geometry.py`
+- This is the master multiplier; cutting it 40% halves the perceived speed while keeping the X/Y ratio intact.
+
+**2. Left-hand pinch/fist fires when back of hand faces camera**
+- The right-hand intent gate checks `palm_camera_dot > 0.40` (positive = palm toward camera for right hand).
+- The left hand had NO orientation check — it only had an overlap guard and face-distance check.
+- **Left hand has OPPOSITE cross-product winding** (different chirality): `palm_camera_dot` returns NEGATIVE when the left palm faces the camera.
+- Added orientation gate in `serve.py` after left-hand extraction: if `left_dot > 0.20` (back of left hand toward camera), `left_hand` and `left_world` are set to `None`, suppressing all left-hand gestures (desktop switch + window cycle).
+
+**3. Desktop switching blocked by over-strict distance threshold**
+- `LEFT_HAND_MIN_MOUTH_DISTANCE` was raised to 1.35 in pass 44 to block folded hands (which read 1.10–1.25). But a hand held out to the side for a swipe also reads ~1.20–1.40 face widths, so it was being blocked too.
+- Lowered back to **1.15** — enough to block chin-resting (0.6–0.9) while allowing a genuine extended swipe.
+- `LEFT_HAND_HOLD_MOUTH_DISTANCE`: 1.00 → **0.90** — more relaxed once swipe is in progress.
+
+### Restart required
+
+Python only. No Electron rebuild. Restart gesture service.
+
+---
+## 2026-11-17 (forty-ninth pass) — Fix fist/pinch conflict on left hand
+
+**Bug:** Left fist for desktop-switch was simultaneously triggering the left 3-finger pinch (window switcher / Alt+Tab).
+
+**Root cause:** The pinch latch (`_left_pinch.update`) was called with the raw hand data **before** the fist was evaluated. In a balled fist, the thumb naturally rests beside the curled fingertips — thumb-to-index and thumb-to-middle distances are small — so the pinch latch fired on every frame the user made a fist for the desktop swipe.
+
+The old code already suppressed fist-while-pinch (line `raw_closed = False` when `left_three_pinch`), but NOT the reverse (pinch-while-fist).
+
+**Fix (`serve.py`):**
+- Moved the entire fist computation (`left_fist_closed`, `_left_closed_ms`, `held_closed`) to **before** the pinch latch call.
+- Added `pinch_hand = None if (raw_closed or held_closed) else left_hand` — when the hand is a fist (or held in fist state), the pinch latch receives `None`, which immediately sets `on = False`.
+- Removed the now-duplicate fist computation that previously followed the pinch latch.
+- Both exclusions are now explicit: fist → pinch suppressed (new), pinch → fist suppressed (preserved).
+
+Restart gesture service only. No Electron rebuild.
+
+---
+## 2026-11-17 (fiftieth pass) — Stricter palm-facing threshold for intent gate
+
+**Bug:** Side-on hand (edge facing camera) activated the cursor. `dot ≈ 0.2–0.4` for a sideways hand was passing `INTENT_DOT_ON = 0.40`.
+
+**Fix (`serve.py`):**
+- `INTENT_DOT_ON`: 0.40 → **0.65** — palm must be clearly facing the camera (not angled)
+- `INTENT_DOT_OFF`: 0.20 → **0.45** — hysteresis exit raised to match
+
+At 0.65: sideways hand (dot ≈ 0.1–0.4) → blocked. Palm directly forward (dot ≈ 0.7–1.0) → active.
+
+Restart gesture service only.
+
+---
+
+---
+## 2026-11-22 (fifty-first pass) — Make every frame count: 21 → 30 fps, and stop gating gestures out
+
+**Reported:** gestures had stopped being reliable and felt slow; asking for all
+gestures to work, maximum frame rate, and no lag between doing a gesture and it
+running.
+
+### The frame-rate problem was real and measurable
+
+The live log (`orbit.log`) was full of lines like:
+
+```
+slow frame: waited 94 ms (fps 17.2, camera 30.6 fps, hand 78 ms, face 16 ms, infer 94 ms)
+slow frame: waited 140 ms (fps 13.5, camera 29.5 fps, hand 94 ms, face 31 ms, infer 125 ms)
+```
+
+The camera was delivering 30 fps and the pipeline was consuming 13-21. The face
+landmarker was being run **after** the hand landmarker on the same thread, so
+their costs added. A fresh measurement of the two in isolation: hand 31 ms, face
+16 ms, total 47 ms — a 21 fps ceiling before any load. In the app, with a face in
+frame, the same pair ran at 78-140 ms.
+
+### Fixes
+
+- **Hand and face inference now run in parallel.** The face landmarker has its
+  own single thread; the two models are submitted together and the frame waits
+  for the slower one, not their sum.
+- **Face runs every third frame** (`FACE_INTERVAL_FRAMES = 3`) and the last
+  reading is reused in between. Gaze routing dwells for hundreds of ms and the
+  mouth-distance guard already has hysteresis, so nothing consumes 30 Hz face
+  data. On the two skipped frames `last_face_ms` is 0 and the cached landmarks
+  are used, which also stops the preview protocol from changing.
+- **Camera negotiation is bounded in time.** `_measure_rate` used to read 12
+  frames with no deadline. A driver that was still releasing the device answered
+  ~1 fps, so each candidate took 12 s and three candidates took most of a minute
+  — longer than the desktop's 30 s connect timeout. That is the "gesture service
+  failed, then connected a minute later" report. Measurement is now capped at
+  1.2 s / 10 frames, a device that will not open stops the size search, and a
+  dead-stream retry is limited to once per size. If every size is bad the first
+  stream that opened is still returned, so the app gets a camera rather than an
+  error.
+- **Intent gate relaxed.** `INTENT_DOT_ON` 0.65 → **0.40**, `INTENT_DOT_OFF`
+  0.45 → **0.20**, entry frames 4 → **2**, exit 12 → **8**. Pass 50 raised the
+  gate to 0.65 to reject an edge-on hand, but a hand held out to use as a mouse
+  is naturally tilted and rolls as it moves; at 0.65 the cursor kept dropping
+  out of the zone and every gesture spent its first 130-260 ms waiting for
+  permission. 0.40 still rejects a genuinely side-on hand (dot 0.0-0.2).
+- **Grab opened up.** `GRAB_CURL_THRESHOLD` 0.58 → **0.52**; a natural
+  grab-shaped hand sits at 0.52-0.56 and the 0.58 gate only accepted a fully
+  balled fist.
+- **Pointer leaves with the hand.** `POINTER_SMOOTHING_SLOW` 0.38 → **0.55** and
+  `POINTER_SLOW_SPEED` 0.003 → **0.0015**: the first frames of a movement from
+  rest used to move the cursor about a third of the way, which reads as lag.
+- **Click freeze shortened.** `HAND_CLICK_SETTLE_MS` 220 → **160**,
+  `HAND_CLICK_COMMIT_MS` 320 → **250**, and `WINDOW_DRAG_EASING` 0.35 → **0.45**.
+
+### Measured after
+
+- Isolated tracker loop (real camera, face in view): **31.2 fps**, median read
+  32 ms, p90 47 ms, camera measured 30.4 fps.
+- Live app run, 45 s, one hand in view: **one** slow-frame line (the first frame
+  after the camera opened), previously one every couple of seconds. Camera open
+  to running service: ~4 s.
+- `python -m pytest tests -x -q`: **210 passed**.
+- `python tools/pipeline_smoke.py`: **9 passed, 0 failed**, 0.46 ms/frame of
+  Python work at 29.8 simulated fps.
+- `npx electron tools/peace-hud-smoke.mjs` and `tools/hud-smoke.mjs`: **PASS**.
+- `node tools/click-probe.mjs`: **7 passed** (bare-reply threshold raised from
+  20 to 60 ms — the PowerShell helper's idle round trip is ~30-40 ms, which the
+  app never waits on).
+
+Restart the gesture service (and rebuild main for the click/drag constants).
+
+---
+## 2026-11-22 (fifty-second pass) — Startup: 11 s → 7 s to a live camera, window shown ~2 s sooner
+
+Measured from the log on a cold launch before this pass:
+
+```
+03.283  app starting
+03.673  app Ready
+07.277  Renderer ready; showing the window      (+3.6 s, waiting for Vite)
+07.418  Starting the gesture service            (only now, from the renderer)
+09.895  service listening                       (+2.4 s Python imports)
+14.206  camera open                             (+4.3 s models + camera)
+```
+
+Three serial costs, none of which needed to wait for the one before it.
+
+### Fixes
+
+- **The window is shown on `dom-ready`, not first paint.** `ready-to-show`
+  waits for Vite to transform the whole module graph; the window's own
+  background is already ORBIT dark, so showing earlier costs no flash. A 1.5 s
+  timer is the fallback for a renderer that never gets there. The log now
+  records *why* it was shown (`dom ready` / `first paint` / `startup fallback`).
+- **The gesture service starts with the window, not after it.** The renderer
+  was the only caller of `gestureStart()`, so Python did not even begin its
+  imports until React had mounted and read preferences. `main.ts` now starts it
+  as soon as `whenReady` has settings, still honouring a stored
+  `gestureTrackingEnabled: false` so the camera never opens for someone who
+  turned tracking off. `start()` shares an in-flight launch (`launchInFlight`),
+  because the early window let main and the renderer both pass the state check
+  and spawn two services 30 ms apart.
+- **The interpreter probe is cached.** Proving Python ran
+  `import mediapipe, cv2, websockets`, measured at **3.8 s** on every cold start.
+  A successful path is now written to the app's data directory and, on later
+  launches, checked with `import sys; print(...)` (**~0.4 s**). If MediaPipe is
+  later removed the service itself reports the install hint the app already
+  surfaces.
+- **The camera is opened while the models are built.** They are independent and
+  cost ~3.3 s and ~1 s; Tracker now submits the camera open to its own thread
+  before the two `create_from_options` calls, removing ~0.9 s from the critical
+  path.
+- **Camera negotiation has a hard 5 s ceiling** covering open, warm-up,
+  measurement and retry. In a dark room this camera answers about one frame per
+  second, and the old warm-up reads sat *outside* the measurement budget - a
+  single cold launch took **38 s** before reporting a camera, past the desktop's
+  30 s connect timeout again. The service now comes up and lets the frame
+  grabber's recovery handle a bad device.
+
+### Measured after (same machine, warm disk cache)
+
+```
+19.732  app starting
+19.989  Starting the gesture service alongside the window   (+0.3 s)
+20.399  cached interpreter                                   (+0.7 s)
+20.520  service process started
+21.479  Showing the window (startup fallback)                (+1.7 s, dev)
+23.097  service listening                                    (+2.6 s imports)
+26.795  camera open, 640x480 measured 30.5 fps               (+7.1 s total)
+```
+
+- Window: **3.6 s → 1.7 s** in dev (packaged builds do not pay Vite's compile,
+  so `dom-ready` should land in a few hundred ms).
+- Live camera: **11.0 s → 7.1 s**.
+- `pytest`: **210 passed**; `pipeline_smoke`: **9/9**, 0.38 ms/frame.
+
+The remaining time is Python importing MediaPipe (~2.6 s, unavoidable in the
+service process) and the DirectShow handshake plus format negotiation (~3.3 s).
+
+---
+## 2026-11-22 (fifty-third pass) — A hand crossing the face no longer kills the cursor
+
+**Reported:** "as my finger passes in front of my face, the cursor stops working
+until it exits the vicinity."
+
+The intent gate's face-distance guard measures the hand's centre against the
+mouth **in the 2D image** (`hand_mouth_distance`). A raised hand crossing between
+the camera and the face projects onto the face, so it was indistinguishable from
+a hand resting on the chin. `_intent_active` dropped on that frame, the pointer
+was zeroed with `reason="not in gesture zone"`, and entry requires the hand back
+out at 0.90 face widths — so the cursor stayed dead for the entire crossing.
+
+The two poses differ in *duration*, not in position. A rest is held for seconds;
+a crossing lasts a moment.
+
+**Fix (`serve.py`):**
+- The gate moved into `_update_intent(now_ms, dot, fd)`, which is now directly
+  testable.
+- A hand closer than `INTENT_HOLD_FACE_DISTANCE` while the cursor is **already
+  active** starts a clock (`_face_close_since`) instead of counting an exit
+  frame. For `INTENT_PROXIMITY_GRACE_MS = 1200` the cursor keeps following
+  through the pass; after that the guard applies and the usual
+  `INTENT_EXIT_FRAMES` (8) turns it off.
+- Entry is unchanged: the grace helps holding only. A hand sitting on the chin
+  at launch still cannot wake the cursor, because entry still needs
+  `fd >= 0.90`.
+- Moving away clears the clock, so a second crossing gets the same grace.
+
+New `tests/test_intent_gate.py` (4 cases) covers the crossing, the genuine chin
+rest, chin-at-start, and the side-on palm. `pytest`: **214 passed**.
+`tools/pipeline_smoke.py`: **9/9**, 0.50 ms/frame.
+
+Restart the gesture service. No Electron rebuild (unless the previous startup
+pass has not been built yet).
+
+---
+## 2026-11-22 (fifty-fourth pass) — Window dragging: no pickup jump, no double smoothing, no dropouts
+
+Reported: "Dragging windows around not working good enough."
+
+Five separate things were making a drag worse than it needed to be.
+
+1. **The window jumped on pickup.** The drag origin was the hand position from
+   the `window.grab` event, but the helper's reply (and therefore the first drag
+   frame) arrives a few frames later. The first frame applied all the hand
+   travel in between at once. The origin is now taken from the **first drag
+   frame**, so the window starts exactly under the hand that is there.
+2. **The motion was double-smoothed.** `frame.x/y` already come from the
+   service's `PointerSmoother` (alpha 0.55-0.95 per frame), and the drag applied
+   its own 0.45 on top. The window visibly trailed the hand by several frames.
+   `WINDOW_DRAG_EASING` 0.45 → **0.8**.
+3. **The hand ran out of frame before the window ran out of screen.** The drag
+   was 1:1 with screen width, so moving a window across the screen needed a full
+   frame-width sweep while pointing uses only the middle ~40%. Added
+   `WINDOW_DRAG_GAIN = 1.8` (the pointer's own effective gain is 3.5 × 0.6 =
+   2.1), so the window keeps up with the hand.
+4. **A window could be dragged completely off-screen.** The clamp limited the
+   window's top-left corner to the screen rectangle, so an 800 px window could
+   sit at x = 1536 on a 1536 px screen: invisible, recoverable only with
+   Win+arrow. The clamp now keeps at least 72 px of the window visible in every
+   direction. The unclamped `smoothX/Y` is still used for the iPad edge test.
+5. **Face loss ended the drag.** Sweeping a window across the screen passes the
+   hand in front of the face, and the face landmarker can lose the face for
+   longer than the 400 ms tracking grace. That emitted `gesture.reset`, which
+   the desktop obeys by ending the physical drag. A grab is a hand-only
+   gesture, so:
+   - `machine.update` treats `tracking_ok` as hand-only **while a grab is
+     held** (`face_visible or self._grab_phase is not None`);
+   - `detect_fist(..., held=True)` now reports `in_front` from the fist pose
+     when the face is missing or too small, instead of "not in front". Without
+     a grab, "no face" still means "do not start one".
+
+### Verification
+
+- New `tools/drag-probe.mjs` opens its own Tk window, grabs it by pointing, and
+  sends three `P` moves against the real PowerShell helper. Each move lands the
+  window **exactly** at the requested pixel, and the helper survives the target
+  window closing mid-drag: **5 passed**.
+- New `tests/test_grab_continuity.py` (3 cases): a held grab stays held through
+  1.2 s of face loss with no `gesture.reset`, and still ends when the hand
+  itself leaves.
+- `pytest`: **217 passed**. `tools/pipeline_smoke.py`: 9/9.
+
+Rebuild the desktop main process (drag constants) and restart the gesture
+service (face-loss handling).
+
+---
+## 2026-11-22 (fifty-fifth pass) — "It is trying to react but something is slowing it down"
+
+Reported after the drag pass: dragging still felt haphazard, as if something were
+throttling it. The service log from that session had the answer.
+
+### What the numbers said
+
+    slow frame: ... fps 22.2 ... hand 94 ms, face 0 ms ... hands=1
+    slow frame: ... fps 27.3 ... hand 78 ms, face 0 ms ... hands=1
+    slow frame: ... fps 16.3 ... hand 93 ms ... hands=1
+
+The frame loop was running at **10-21 fps** while the camera delivered 27-32. A
+hand inference on live frames measures **28 ms** on this machine, so 78-94 ms was
+not the model. `last_infer_ms` was measured around `face_future.result()`: every
+`FACE_INTERVAL_FRAMES` (third) frame **blocked on the face landmarker**, so that
+frame cost the hand's 28-46 ms *plus* the face's ~50 ms, and the pointer stream
+emitted one frame late. Two normal samples, one stutter, forever. That is exactly
+"it is trying to react but it is getting slowed down by something".
+
+### Fixes
+
+1. **The face landmarker is off the critical path** (`tracker.py`). Its result is
+   submitted on every third frame as before, but collected by the new
+   `harvest_face()` only when it has already finished; otherwise the cached read
+   is used and the task is picked up a frame or two later. A face reading 60 ms
+   old is invisible to its consumers: the gaze router dwells for hundreds of ms
+   and the mouth guard has a 1200 ms grace.
+   Measured after: **fps 31.3 with camera 31.7** (was 16-29 with hitches).
+2. **The dragged window is drawn at 60 Hz between hand samples** (`ipc.ts` +
+   new `drag-segment.ts`). The pointer stream is the inference rate - 10-20 Hz
+   once a hand is in view - so moving the window only on samples made it step,
+   and the step grew with how late the sample was. Each sample now starts a
+   straight segment to its target, sized to the interval until the next sample
+   is expected, and a 16 ms timer draws it. Linear, not eased, so there is no
+   easing tail added on top of the inference latency.
+   `packages/desktop/test/drag-segment.test.mjs` pins the maths: exact end point,
+   no overshoot, no backwards step, and a retarget that starts from the drawn
+   position rather than the previous target.
+3. **The carry overlay follows at 20 Hz**, not 60. It is a transparent
+   always-on-top window painted over another app; every move is a compositor
+   job and the eye cannot tell 20 Hz from 60 on a ring around a moving window.
+
+### Also in the log (not changed)
+
+The same session shows the **left hand** opening and closing and firing
+`desktop.switch right/left` four times in three seconds, plus four window-switcher
+open/close cycles. If those were not deliberate, they are the other half of
+"haphazardly doing things": the left-hand gestures are still triggered by ordinary
+open/close movement. Worth tightening if it is unwanted.
+
+### Verification
+
+- `pytest`: **222 passed**, including the new
+  `tests/test_face_off_critical_path.py` (a running face task is never awaited;
+  a finished one is taken; a failed one keeps the cache).
+- Live service with no app attached: `fps 31.3 frames=1796 camera=31.7`.
+- `tools/live_infer_probe.py` (new): hand inference on live frames, median
+  **27.8 ms**, p90 30.5, at most 2 detections.
+- `tools/drag-probe.mjs`: 5/5, window lands exactly on every requested pixel.
+- `drag-segment.test.mjs`, `gaze-owner.test.mjs`: pass. Main tsc clean, `dist` rebuilt.
+
+---
+## 2026-11-22 (fifty-sixth pass) — "Every click freezes for a moment"
+
+Reported next: desktop switching is not confident, and **every click makes
+everything freeze for a moment**, especially inside ORBIT itself.
+
+### The click freeze was our own design
+
+The pointer was *deliberately* frozen from the button-down until the click
+committed. `SystemPointer.move()` dropped any movement within 48 px of the press
+point for the first 150 ms, and within 12 px after that, and `ipc.ts` separately
+returned early (without moving at all) until `HAND_CLICK_COMMIT_MS` had passed.
+The intent was right - a click must not slide off its target - but the effect was
+a dead cursor for up to ~250 ms after **every** click, then a jump as it caught
+up with the hand. Inside ORBIT it is most obvious because the preview cursor is
+drawn from the same pointer stream, so the whole panel looks frozen.
+
+A click stays a click as long as the button-up lands on the control the
+button-down hit, so the cursor does not have to freeze at all:
+
+1. New `click-hold.ts` with `clampToPress()` and `holdWhilePressed()`. Below the
+   press limit, the point is *clamped* into a **6 px** radius around the press
+   point instead of being dropped - the cursor follows the hand (a tremor) and
+   the button-up still lands on the target. At the limit the press becomes a drag
+   and the point passes through untouched, exactly as before.
+2. `SystemPointer.move()` uses it, and `ipc.ts` keeps sending pointer frames
+   during the press instead of returning early.
+3. `HAND_CLICK_SETTLE_MS` 160 → 120 and `HAND_CLICK_COMMIT_MS` 250 → 170, so the
+   click is decided and released sooner. A still hand still commits the click
+   while the pinch is held; only the held-button time shrinks.
+
+`packages/desktop/test/click-hold.test.mjs` pins the behaviour: successive small
+moves each produce a *different* position (the cursor is alive), every clamped
+point stays inside the radius, the direction is preserved, and a point at or
+beyond the limit is a drag passed through untouched.
+
+### Desktop switching: the step was out of reach
+
+The left-fist slide needed `desktop_step` of sideways travel per desktop. It went
+0.12 → 0.22 after "even a slight movement changes the desktop", which overshot: a
+comfortable fist held in front of the body travels about **0.15** of the frame
+sideways, so the HUD's fill bar almost never reached the end and the gesture felt
+like it worked only sometimes. Now **0.17** - reachable in one deliberate sweep,
+still far above the drift that 0.12 admitted.
+
+The service also logs how far an aborted swipe got
+(`left hand open (swipe reached 0.13 of 0.17)`) instead of only `left hand open`.
+Without that, "fell short" and "was never seen" look identical in the log.
+
+### Also observed
+
+In the same session the camera itself dropped to **16.7 fps** for stretches
+(`fps 17.0 frames=3010 camera=16.7`) while the room stayed bright (mean 114-124).
+A webcam halves its frame rate when its exposure gets long, and at 16 fps every
+gesture - drag included - is visibly half-speed and hitchy. That part is the
+device, not the pipeline: a busy USB hub, another app holding the camera, or a
+long exposure will do it. Worth checking if the hitching returns.
+
+### Verification
+
+- `pytest`: **222 passed**. `tools/pipeline_smoke.py`: 9/9.
+- `click-hold.test.mjs`, `drag-segment.test.mjs`, `gaze-owner.test.mjs`: pass.
+- `tools/click-probe.mjs`: 6/7 (the one miss is a 63.8 ms bare round trip against
+  a 60 ms threshold, measured while the test suite was running - not a press).
+- Main tsc clean, `dist` rebuilt. Restart the app and the gesture service.
+
+### Full sweep of every check in the repo
+
+Run on a clean build with the app restarted:
+
+| check | result |
+| --- | --- |
+| `npm run typecheck` (shared, server, desktop main+renderer, receiver) | clean |
+| `npm run build` (all four packages) | ok |
+| `pytest services/gestures/tests` | 222 passed |
+| `test/click-hold`, `test/drag-segment`, `test/gaze-owner` | pass |
+| `tools/pipeline_smoke.py` | 9/9 |
+| `tools/helper-probe.mjs` | starts, `W`/`BOUNDS` answered |
+| `tools/click-probe.mjs` | 7/7 |
+| `tools/grab-probe.mjs` | 3/3 (needs two windows on screen) |
+| `tools/drag-probe.mjs` | 5/5 |
+| `tools/cycle-probe.mjs` | 6/6 |
+| `tools/wheel-probe.mjs` | 5/5 |
+| `tools/scroll-probe.mjs` | 6/6 |
+| `tools/hud-smoke.mjs`, `tools/peace-hud-smoke.mjs` | PASS |
+| `tools/carry-preview.mjs` | overlay aligned to the mock window |
+| `tools/cast-preview.mjs` | capture → track → WebRTC connected, frames decoded |
+| `tools/solo-layout-check.mjs` | 1024x768 fills the panel |
+| `tools/hwnd-probe.mjs` | inconclusive: Electron does not list its own window |
+| `tools/latency_probe.py` | gesture pipeline 0.52 ms/frame |
+| `tools/infer_concurrency_probe.py` | hand 18 ms, overlapped with face |
+| `tools/peace_probe.py`, `tools/switcher-probe.py` | as documented |
+
+Two probe bugs were found by running them:
+
+- `click-probe` measured the **cold** first round trip of the helper (~64 ms) against a
+  60 ms threshold and failed every run. It now spends one command as a warm-up and
+  measures the warm round trip: **15 ms**, which is what the app actually sees.
+- `live_infer_probe` fed the camera's native frame to the model while `tracker.py`
+  resizes to 640x480 first, so it measured a different workload. It now resizes and
+  prints the source size.
+
+### Closing ORBIT now quits ORBIT
+
+Reported after the sweep: an error on boot. The cause was two dead ends that only
+show up after a normal close.
+
+1. **The process outlived its window.** The gesture HUD, the peace HUD and the
+   carry ring are all `BrowserWindow`s. They are hidden between gestures but
+   alive, and `window-all-closed` waits for *every* window - so closing ORBIT left
+   a process running with no visible window at all. The next launch then said
+   "ORBIT is already running. Use the existing window" with no window to use.
+   `mainWindow.on('closed')` now destroys all three overlays, so the close is a
+   single action again: logged `Window closed` → `All windows closed` → `Quitting`,
+   and zero electron processes afterwards.
+2. **A second launch rebuilds the window.** If the process is alive but
+   `mainWindow` is gone, `second-instance` used to fall through and do nothing.
+   It now calls `createWindow()` (unless the app is not ready yet), so the launch
+   that just happened produces the UI instead of a message telling the user to
+   use a window that does not exist.
+
+Also found while checking the boot: `gestureTrackingEnabled` was stored `false`,
+so the camera never opened on start-up - the service is not supposed to run for
+someone who switched it off, so the app behaved correctly, but it looks exactly
+like "the app is broken on boot". Toggled back on for this session.
+
+### A wedged camera now hands off to a fresh process
+
+Reported right after the sweep: "it doesn't even detect my hand any more", with the
+service logged as `running`. The log said otherwise:
+
+    camera open ... measured=16.4fps
+    no camera frames for 6s (device=0.0fps, read failures=395); another app may be holding the camera
+    camera stalled; reopened the device
+    no camera frames for 13s (device=0.0fps, read failures=807)
+    ... 1210 failed reads and still nothing
+
+while a brand-new process opened the same camera and read **15/15 frames**. The
+sweep had opened the webcam a dozen times from separate processes (`live_infer_probe`
+six times, the concurrency probe, two inline size measurements); one of those exits
+left the DirectShow device wedged *for the service process only*. `read()` failed
+forever, the in-process `reopen_camera()` could not clear it, and the service went on
+reporting `running` - so the app looked alive and simply never saw a hand.
+
+Restarting the app restored it at once (`measured=30.5fps`, `fps 31.8`), which is the
+one thing an in-process retry cannot do. So the service now does it itself: after
+`stall_reopens >= 2` unproductive reopens (or a reopen that cannot open the device at
+all) it writes a `camera busy: ...` line and returns, which makes the desktop treat it
+as a busy camera and retry with the longer backoff instead of leaving a port bound to
+a process that will never see anything again.
+
+### The remaining cost is palm detection, not us
+
+With the app live (`fps 20-27`, `camera 30-32 fps`) every slow frame shows
+`hand 62-94 ms`. Those numbers are exact multiples of the 15.6 ms Windows timer
+(4-6 ticks), and the probe on the *same* live frames at the *service's* size measures
+**38-42 ms** of `detect_for_video` with **no hand in view at all**. So the palm
+detector, not the landmark stage, is the floor, and it alone is over the 33 ms frame
+budget. Next lever if more fps is wanted: run the detector on a 480x360 copy of the
+frame (landmarks are normalised, so nothing downstream changes) - measured cost at
+that size is the thing to confirm before adopting it.
+

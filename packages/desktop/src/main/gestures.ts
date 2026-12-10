@@ -1,8 +1,9 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { EventEmitter } from 'node:events';
 import net from 'node:net';
+import { app } from 'electron';
 import WebSocket from 'ws';
 import { log } from './log.js';
 
@@ -48,6 +49,22 @@ export interface GestureStatus {
   rightHand: boolean;
   /** The left hand is closed: it is mid-swipe between screens. */
   leftFist: boolean;
+  /**
+   * The left hand's three-finger pinch is held: the window switcher is open and
+   * following that hand. Sent by the service already, and needed here so the
+   * overlay and the Gestures page can say the pose was recognised.
+   */
+  leftThreePinch: boolean;
+  /** The left hand is clear of the face, so its gestures are actually live. */
+  leftInFront: boolean;
+  /** Distance from the left hand to the mouth, in face widths; null if unknown. */
+  leftDistance: number | null;
+  /**
+   * Palm-facing value of the left hand (-1..1). Kept only as a diagnostic: it
+   * used to suppress the window-switcher pinch whenever the wrist rolled, which
+   * is what made the pinch feel unresponsive.
+   */
+  leftPalmDot: number;
   /** How far that swipe has travelled, as a fraction of one step (-1..1). */
   deskProgress: number;
   /** Mean brightness of the camera frame the landmarkers just saw (0-255). */
@@ -59,6 +76,8 @@ export interface GestureStatus {
   handLabel: string;
   /** True once a neutral palm pose has been captured, so the aim is offset-free. */
   calibrated: boolean;
+  /** True while the service is learning the neutral palm position. */
+  calibrating: boolean;
   /** Where the head is turned: the screen that owns the next released window. */
   gaze: GazeReading | null;
   confidence: number;
@@ -76,6 +95,50 @@ export interface GestureStatus {
   frames: number;
   fps: number;
   error: string | null;
+  /**
+   * Gesture actions are suppressed until the peace sign is held again. The
+   * service has always sent this; dropping it here is why a paused service
+   * looked like a broken one in the UI.
+   */
+  paused: boolean;
+  /** 0..1 progress of the peace-sign hold that toggles `paused`. */
+  peaceProgress: number;
+  /**
+   * Monotonic timestamp (ms, from the service's own clock) of the last completed
+   * peace-sign hold, 0 when none since it started.
+   *
+   * The desktop cannot tell a real toggle from the arm-on-start it performs
+   * itself just by watching `armed` change, and it must persist the user's
+   * choice. This marker is written once per hold, so each one is acted on once.
+   */
+  peaceToggle: number;
+  /** True while any detected hand reads as a V sign (diagnostics). */
+  peacePoseOk: boolean;
+  /** Which hand made the V ("Left"/"Right"), empty when no hand did. */
+  peaceHand: string;
+  /**
+   * Tip-to-wrist reach of each finger in palm lengths ("2.0 1.9 0.9 1.0").
+   * The raised pair sits near 1.9 and the folded pair near 1.0, so this says
+   * which finger is stopping a V sign from registering.
+   */
+  peaceReach: string;
+  /**
+   * Signed palm-facing value of the first hand in frame: 1 is palm square at the
+   * camera on a right hand, -1 on a left one, 0 edge-on. A sign held sideways or
+   * backwards is refused on this, and the page says so.
+   */
+  peacePalm: number | null;
+  /** Tilt from upright of that hand, in degrees. */
+  peaceTilt: number | null;
+  /**
+   * Why a correctly shaped sign was refused, e.g. "back of the hand
+   * (palm=+0.93)". Empty while the pose is accepted or no V is in frame. The
+   * gesture has two very different gates - the shape and how it is presented -
+   * and from the outside a refusal by either looks identical.
+   */
+  peaceBlocked: string;
+  /** True when a hand in frame has the V shape, whatever its orientation. */
+  peaceShapeOk: boolean;
 }
 
 export type GazeTarget = 'laptop' | 'tablet';
@@ -182,7 +245,17 @@ const BUSY_RE =
  * app ends up spawning a broken service, which surfaces to the user as a
  * camera failure that has nothing to do with the camera.
  */
-const PYTHON_PROBE = 'import mediapipe, cv2, websockets';
+const PYTHON_PROBE = 'import mediapipe, cv2, websockets, sys; print(sys.executable)';
+/**
+ * Cheap check for a *cached* interpreter.
+ *
+ * The full probe above imports MediaPipe, which measured ~4 s on this machine -
+ * paid on every cold start before the service process could even be spawned.
+ * Once an interpreter has been proved, all a later start needs to know is that
+ * it still runs. A missing MediaPipe is reported by the service itself, with
+ * the install hint the app already surfaces, so failing there is recoverable.
+ */
+const PYTHON_FAST_PROBE = 'import sys; print(sys.version_info[0])';
 
 interface ProcessResult {
   code: number | null;
@@ -276,12 +349,21 @@ export class GestureBridge extends EventEmitter {
   private busyCycle = false;
   /** In-flight interpreter probe, shared so two callers cannot probe twice. */
   private pythonProbe: Promise<string | null> | null = null;
+  /** In-flight launch, so the window and the renderer cannot spawn two services. */
+  private launchInFlight: Promise<{ ok: boolean; message: string }> | null = null;
+  /** Where the proved interpreter path is remembered between launches. */
+  private pythonCacheFile: string | null = null;
 
   state: ServiceState = 'stopped';
   status: GestureStatus | null = null;
 
-  constructor(private repoRoot: string) {
+  constructor(
+    private repoRoot: string,
+    /** Data directory; the interpreter this app proved is remembered here. */
+    cacheDir?: string,
+  ) {
     super();
+    if (cacheDir) this.pythonCacheFile = join(cacheDir, 'gesture-python.json');
   }
 
   /** Locate the service script relative to the app, in dev and in a build. */
@@ -298,7 +380,16 @@ export class GestureBridge extends EventEmitter {
     if (this.state === 'running' || this.state === 'starting') {
       return { ok: true, message: 'Gesture service is already starting.' };
     }
-    return this.launch();
+    // The main process now starts this at launch while the renderer also asks
+    // for it once preferences load. `state` only becomes `starting` after the
+    // interpreter probe, so that early window let both callers spawn a service
+    // 30 ms apart, one of which lost the port. Share the launch instead.
+    if (!this.launchInFlight) {
+      this.launchInFlight = this.launch().finally(() => {
+        this.launchInFlight = null;
+      });
+    }
+    return this.launchInFlight;
   }
 
   /**
@@ -627,6 +718,10 @@ export class GestureBridge extends EventEmitter {
         PYTHONIOENCODING: 'utf-8',
         // Keep MediaPipe from spawning extra threads that fight the UI.
         OMP_NUM_THREADS: '2',
+        // Models are downloaded and calibration is saved on first run. Both used
+        // to land next to the source, which fails outright when the app is
+        // installed somewhere the user cannot write to.
+        ORBIT_STATE_DIR: join(app.getPath('userData'), 'orbit', 'gestures'),
       },
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
@@ -750,12 +845,18 @@ export class GestureBridge extends EventEmitter {
         this.connectTimeout = null;
       }
       log.info('gestures', 'Connected to the gesture service.');
-      this.setState('running');
-      this.attempt = 0;
-      this.busyAttempts = 0;
-      this.retryQueued = false;
-      this.busyWarned = false;
-      this.busyCycle = false;
+      if (this.connectTimeout) {
+        clearTimeout(this.connectTimeout);
+        this.connectTimeout = null;
+      }
+      this.lastError = null;
+      this.lastServiceError = null;
+      // A socket is not a camera. Python binds the port before MediaPipe and
+      // DirectShow have finished opening the device, so reporting `running`
+      // here is how "camera running" appeared while nothing was actually
+      // delivering frames. Stay in `starting` until the service publishes its
+      // first real status frame, which only happens after `Tracker` is live.
+      this.setState('starting');
     });
 
     ws.on('message', (raw) => {
@@ -774,6 +875,16 @@ export class GestureBridge extends EventEmitter {
           if (msg.initial) return;
           this.status = normaliseStatus(msg);
           this.emit('status', this.status);
+          if (this.state !== 'running') {
+            // The first status frame proves the camera is open and the tracker
+            // loop is producing data. Only now is `running` truthful.
+            this.attempt = 0;
+            this.busyAttempts = 0;
+            this.retryQueued = false;
+            this.busyWarned = false;
+            this.busyCycle = false;
+            this.setState('running');
+          }
         } else if (msg.type === 'event') {
           this.emit('event', {
             kind: String(msg.kind ?? ''),
@@ -803,7 +914,18 @@ export class GestureBridge extends EventEmitter {
             at: Number(msg.at ?? Date.now()),
           } satisfies PointerFrameMessage);
         } else if (msg.type === 'error') {
-          this.fail(String(msg.message ?? 'Gesture service reported an error.'));
+          const message = String(msg.message ?? 'Gesture service reported an error.');
+          // A camera that is still held by another app is not a terminal
+          // bridge failure: the service exits, the busy-retry path starts a
+          // fresh process, and the UI keeps its "starting" loader. Only errors
+          // that are not about the camera settle on `failed`.
+          if (/camera|webcam|video capture|device/i.test(message)) {
+            this.lastServiceError = message;
+            log.warn('gestures', `Camera still unavailable: ${message}`);
+            this.setState('starting');
+          } else {
+            this.fail(message);
+          }
         }
       } catch (error) {
         log.error('gestures', `Dropped a ${String(msg.type)} message that could not be handled.`, error);
@@ -886,6 +1008,16 @@ export class GestureBridge extends EventEmitter {
    */
   calibrateGaze(target: GazeTarget): boolean {
     return this.command({ t: 'gaze.calibrate', target });
+  }
+
+  /**
+   * Tell the service how many cells the shell's Alt+Tab grid has.
+   *
+   * The hand-travel step is scaled by this, so a swipe across a long row of
+   * windows reaches the last one without needing an arm wider than the desk.
+   */
+  windowCount(count: number): boolean {
+    return this.command({ t: 'gesture.windows', count });
   }
 
   private command(msg: Record<string, unknown>): boolean {
@@ -1019,6 +1151,72 @@ export class GestureBridge extends EventEmitter {
     return this.pythonProbe;
   }
 
+  /** Read the interpreter proved on an earlier launch, if it still runs. */
+  private async cachedPython(): Promise<string | null> {
+    if (!this.pythonCacheFile || !existsSync(this.pythonCacheFile)) return null;
+    let cached: string;
+    try {
+      cached = (JSON.parse(readFileSync(this.pythonCacheFile, 'utf8')) as { path?: string }).path ?? '';
+    } catch {
+      return null;
+    }
+    if (!cached) return null;
+    if (cached.includes('\\') || cached.includes('/')) {
+      if (!existsSync(cached)) return null;
+    }
+    const result = await runProcess(cached, ['-c', PYTHON_FAST_PROBE], 4_000);
+    if (result.code !== 0) return null;
+    log.info('gestures', 'Using the interpreter proved on an earlier launch.', { python: cached });
+    return cached;
+  }
+
+  /** Remember a working interpreter so the next start can skip the full probe. */
+  private rememberPython(python: string): void {
+    if (!this.pythonCacheFile) return;
+    try {
+      writeFileSync(this.pythonCacheFile, JSON.stringify({ path: python }), 'utf8');
+    } catch {
+      /* best effort: probing again is only slower, not broken */
+    }
+  }
+
+  /**
+   * Interpreters worth probing, most likely first.
+   *
+   * The list used to end with a literal `C:\Program Files\Python310\python.exe`,
+   * which only matches one all-users 3.10 install: the python.org default is a
+   * *per-user* install under `%LOCALAPPDATA%\Programs\Python`, and a machine
+   * whose Python lives in a venv or a conda env was never found at all.
+   */
+  private pythonCandidates(): { command: string; args: string[] }[] {
+    const candidates: { command: string; args: string[] }[] = [
+      { command: 'python', args: [] },
+      { command: 'python3', args: [] },
+      { command: 'py', args: ['-3'] },
+      { command: 'py', args: [] },
+    ];
+
+    const venv = process.env.VIRTUAL_ENV;
+    if (venv) candidates.push({ command: join(venv, 'Scripts', 'python.exe'), args: [] });
+    const conda = process.env.CONDA_PREFIX;
+    if (conda) candidates.push({ command: join(conda, 'python.exe'), args: [] });
+
+    const roots = [
+      process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Programs', 'Python') : null,
+      process.env.ProgramFiles ?? 'C:\\Program Files',
+    ];
+    for (const root of roots) {
+      if (!root) continue;
+      // Newest first: MediaPipe wheels lag the newest CPython, so an older
+      // install that does have them is a better answer than a newer one that
+      // does not - and the probe decides, not the ordering.
+      for (let minor = 15; minor >= 8; minor -= 1) {
+        candidates.push({ command: join(root, `Python3${minor}`, 'python.exe'), args: [] });
+      }
+    }
+    return candidates;
+  }
+
   private async probePython(): Promise<string | null> {
     const explicit = process.env.ORBIT_PYTHON;
     if (explicit) {
@@ -1032,19 +1230,33 @@ export class GestureBridge extends EventEmitter {
       }
     }
 
-    const candidates = ['python', 'python3', 'py', 'C:\\Program Files\\Python310\\python.exe'];
-    for (const candidate of candidates) {
-      if (candidate.includes('\\') && !existsSync(candidate)) continue;
+    // Reuse what already worked. This is the difference between ~4 s and ~0.3 s
+    // of cold-start time, because the full probe imports MediaPipe.
+    const cached = await this.cachedPython();
+    if (cached) {
+      this.pythonPath = cached;
+      return cached;
+    }
+
+    for (const candidate of this.pythonCandidates()) {
+      const { command, args } = candidate;
+      if (command.includes('\\') && !existsSync(command)) continue;
       // A short timeout: a Store-alias or broken install must not stall the
       // whole app while we are only deciding which interpreter to use.
-      const result = await runProcess(candidate, ['-c', PYTHON_PROBE], 10_000);
+      const result = await runProcess(command, [...args, '-c', PYTHON_PROBE], 10_000);
       if (result.code === 0) {
-        log.info('gestures', 'Interpreter probe succeeded.', { python: candidate });
-        this.pythonPath = candidate;
-        return candidate;
+        // Remember the *resolved* interpreter, not the name it was reached by.
+        // Caching the bare string `python` meant the next launch could silently
+        // pick up a different interpreter on the PATH.
+        const resolved = result.stdout.trim().split(/\r?\n/).pop()?.trim();
+        const python = resolved && existsSync(resolved) ? resolved : command;
+        log.info('gestures', 'Interpreter probe succeeded.', { python, via: command });
+        this.pythonPath = python;
+        this.rememberPython(python);
+        return python;
       }
       if (result.timedOut) {
-        log.warn('gestures', 'Interpreter probe timed out.', { python: candidate });
+        log.warn('gestures', 'Interpreter probe timed out.', { python: command });
       }
     }
     log.error('gestures', 'No Python interpreter with mediapipe, cv2 and websockets was found.');
@@ -1130,6 +1342,10 @@ function normaliseStatus(msg: Record<string, unknown>): GestureStatus {
     // has travelled. Both were being dropped here, which is why the left-hand
     // overlay never appeared and the gesture looked like it did nothing.
     leftFist: Boolean(msg.leftFist),
+    leftThreePinch: Boolean(msg.leftThreePinch),
+    leftInFront: Boolean(msg.leftInFront),
+    leftDistance: Number.isFinite(Number(msg.leftDistance)) ? Number(msg.leftDistance) : null,
+    leftPalmDot: Number.isFinite(Number(msg.leftPalmDot)) ? Number(msg.leftPalmDot) : 0,
     deskProgress: Number.isFinite(Number(msg.deskProgress)) ? Number(msg.deskProgress) : 0,
     // Older service builds omitted these; a frame is assumed healthy then, so a
     // stale build never shows a false "camera is black" warning.
@@ -1138,6 +1354,7 @@ function normaliseStatus(msg: Record<string, unknown>): GestureStatus {
     faceVisible: Boolean(msg.faceVisible),
     handLabel: String(msg.handLabel ?? ''),
     calibrated: Boolean(msg.calibrated),
+    calibrating: Boolean(msg.calibrating),
     gaze: normaliseGaze(msg.gaze),
     confidence: Number(msg.confidence ?? 0),
     landmarks: {
@@ -1156,5 +1373,18 @@ function normaliseStatus(msg: Record<string, unknown>): GestureStatus {
     frames: Number(msg.frames ?? 0),
     fps: Number(msg.fps ?? 0),
     error: msg.error ? String(msg.error) : null,
+    // Peace-sign pause toggle. Without these the UI could not show that
+    // gestures were paused, or how far through the hold the user was, so a
+    // successful pause read as "the hand tracking died".
+    paused: Boolean(msg.paused ?? false),
+    peaceProgress: Number.isFinite(Number(msg.peaceProgress)) ? Number(msg.peaceProgress) : 0,
+    peaceToggle: Number.isFinite(Number(msg.peaceToggle)) ? Number(msg.peaceToggle) : 0,
+    peacePoseOk: Boolean(msg.peacePoseOk),
+    peaceHand: typeof msg.peaceHand === 'string' ? msg.peaceHand : '',
+    peaceReach: typeof msg.peaceReach === 'string' ? msg.peaceReach : '',
+    peacePalm: Number.isFinite(Number(msg.peacePalm)) ? Number(msg.peacePalm) : null,
+    peaceTilt: Number.isFinite(Number(msg.peaceTilt)) ? Number(msg.peaceTilt) : null,
+    peaceBlocked: typeof msg.peaceBlocked === 'string' ? msg.peaceBlocked : '',
+    peaceShapeOk: Boolean(msg.peaceShapeOk),
   };
 }

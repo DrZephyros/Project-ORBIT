@@ -118,16 +118,16 @@ export class OrbitClient extends EventEmitter {
     this.send({ t: 'desktop.workspace', state });
   }
 
-  offer(offer: { kind: 'offer'; sdp: string }, panelId: string): boolean {
-    return this.send({ t: 'desktop.offer', offer, panelId });
+  offer(offer: { kind: 'offer'; sdp: string }, panelId: string, deviceId?: string): boolean {
+    return this.send({ t: 'desktop.offer', offer, panelId, deviceId });
   }
 
-  ice(candidate: { candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }, panelId: string): boolean {
-    return this.send({ t: 'desktop.ice', candidate, panelId });
+  ice(candidate: { candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }, panelId: string, deviceId?: string): boolean {
+    return this.send({ t: 'desktop.ice', candidate, panelId, deviceId });
   }
 
-  streamStop(panelId: string): void {
-    this.send({ t: 'desktop.stream.stop', panelId });
+  streamStop(panelId: string, deviceId?: string): void {
+    this.send({ t: 'desktop.stream.stop', panelId, deviceId });
   }
 
   send(msg: ClientMessage): boolean {

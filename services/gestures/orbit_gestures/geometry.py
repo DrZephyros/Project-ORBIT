@@ -19,8 +19,10 @@ same thing whether you sit close to the laptop or lean back.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from enum import Enum
+from math import acos, degrees, exp, isnan
 from typing import Iterable, Sequence
 
 # MediaPipe landmark indices (canonical model layout).
@@ -58,13 +60,52 @@ FINGER_CLOSED_RATIO = 0.65
 
 # Finger curl at which a hand counts as closed. Shared by the grab detector and
 # the pinch gate so "this is a fist" means the same thing in both places.
-FIST_CURL_THRESHOLD = 0.55
+# Raised 0.55 → 0.65: a hand folded at rest (fingers lightly curled against the
+# palm) sits at ~0.45–0.57 curl. A deliberate fist exceeds 0.68. The gap was
+# too narrow and folded hands triggered desktop switches and grabs.
+FIST_CURL_THRESHOLD = 0.65
 
-# How closed two fingers must be before a third may be ignored. A fully balled
-# fist often reports one finger (usually the pinky, hidden behind the palm) as
-# partly open; a pinch never gets two *other* fingers this closed, which is what
-# keeps a click from turning into a grab.
-FIST_STRONG_CURL = 0.8
+# How closed the strongest of ring/pinky must be before the other may be weak.
+# A real fist often reports one of them (usually the pinky, hidden behind the
+# palm) as only partly closed, while the other stays firmly folded; a pinch never
+# gets either finger near this value, so it still cannot become a grab.
+#
+# Lowered 0.80 → 0.70 → 0.30 from live data. A grab-shaped hand in the session log
+# measured middle=0.32-0.72 with ring/pinky as low as 0.08, so the old bars
+# refused every natural grab and `detect_pointer` fell through to the
+# thumb-index distance and pressed the button instead. A pinch or an open hand
+# reads 0.00-0.05 on both outer fingers, so 0.30 is still well clear of them.
+FIST_STRONG_CURL = 0.30
+
+# The same bar for the *shared* fist gate (`FIST_CURL_THRESHOLD`, 0.65), which is
+# what stops a resting hand and what decides that a natural pinch is not a grab.
+# It stays high: lowering it to 0.70 let a partly-closed left hand count as a
+# swipe and made the desktop switch chatter. The right-hand grab uses the lenient
+# path, so this can stay strict without hurting the grab.
+FIST_STRICT_CURL = 0.80
+
+# The curl a *held* grab needs once it exists.
+#
+# Reported: "grabbing windows with my right hand is also very buggy now." The
+# shared gate is 0.65, which was raised so a hand folded at rest stops grabbing -
+# but a real fist held out in front is often only 0.55-0.62 once the arm is
+# extended and the fingers are not being squeezed, so the grab fired late, dropped
+# mid-drag when one frame read 0.62, and had to be re-made. Entering still needs
+# the full gate; staying only needs this, the same hysteresis the pinch latch uses.
+# Lowered 0.45 → 0.22 after live grab attempts measured 0.32-0.72: dragging a
+# window sweeps the hand and relaxes the fingers, and a 0.45 hold dropped it.
+GRAB_HOLD_CURL = 0.22
+
+# The curl a *fresh* grab needs. Lower than the shared gate for the same reason:
+# a deliberate grab is already qualified by where the hand is (1.15-3.5 face
+# widths in front of the mouth) and by holding still for `grab_hold_ms`, so it does
+# not need to be as strict as "this is a fist, do not slide the desktop".
+# Lowered 0.58 → 0.52 → 0.30. The live session that reported "grabbing windows
+# does not work" measured middle curls of 0.32, 0.47, 0.52, 0.58, 0.60, 0.65 and
+# 0.72 on seven genuine grab attempts, so even 0.52 refused half of them. An open
+# hand, a pinch and a V sign all sit at or below 0.20 on the middle finger, which
+# is what this gate has to stay above.
+GRAB_CURL_THRESHOLD = 0.30
 
 # FaceMesh indices.
 FACE_NOSE_TIP = 1
@@ -105,17 +146,66 @@ POINTER_POSITION_GAIN_X = 3.5
 POINTER_POSITION_GAIN_Y = 3.8
 
 # Master multiplier over both gains, so sensitivity can be trimmed in one place.
-POINTER_GAIN = 1.0
+#
+# 1.0 was too fast to aim; 0.60 (the next tuning step) left the cursor needing a
+# large sweep to cross the screen, which reads as "slow". 0.75 sits between the
+# two: an ordinary hand movement still covers the screen, without the cursor
+# shooting past small targets. It is also the one value worth changing by feel,
+# so it can be overridden at launch without editing the source:
+#
+#     set ORBIT_POINTER_GAIN=0.9
+#     npm start
+#
+# The position gains below stay fixed; this is the master knob.
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0.0 else default
+
+
+POINTER_GAIN = _env_float("ORBIT_POINTER_GAIN", 0.75)
 
 # Exponential smoothing factor for the cursor, per frame at 30 fps. Landmark
 # position is far steadier than a derived normal, so this can be light.
 # Lower = more responsive, higher = steadier. Tuned down with the gain bump.
 POINTER_SMOOTHING = 0.30
+# Adaptive smoothing: the filter is heavier when the hand is nearly still and
+# lighter when it is moving fast.
+#
+# A single alpha has to choose between two opposite problems: low enough to hide
+# landmark jitter while aiming at something small, high enough not to feel like the
+# cursor is dragging behind the hand. Those are not the same requirement, and the
+# hand itself says which one is in play - it is still when it aims and fast when it
+# travels. Speed therefore picks the alpha.
+# Raised 0.38 → 0.55: at 0.38 the first frames of a movement only moved the
+# cursor about a third of the way to the hand, which reads as input lag on every
+# gesture that starts from rest. 0.55 keeps the jitter-damping while letting the
+# cursor leave with the hand.
+POINTER_SMOOTHING_SLOW = 0.55
+POINTER_SMOOTHING_FAST = 0.95
+# Speed is measured in screen-fractions per 33 ms frame. Below SLOW_SPEED the
+# filter is at its heaviest; above FAST_SPEED it is nearly off.
+# Lowered 0.003 → 0.0015 so an ordinary aiming movement is already treated as
+# fast instead of sitting in the heavily-smoothed band.
+POINTER_SLOW_SPEED = 0.0015
+POINTER_FAST_SPEED = 0.040
 
 # A cursor jump larger than this between frames (in screen fraction) is treated
 # as a landmark glitch rather than real movement. Raised so fast intentional
 # sweeps are not discarded.
 POINTER_MAX_JUMP = 0.55
+# The gap `POINTER_MAX_JUMP` was chosen for: one frame at 30 Hz.
+POINTER_JUMP_REFERENCE_MS = 33.3
+# How far the allowance may grow for a slow stream. The service runs the
+# landmarker at 10-27 Hz, so a 100 ms gap is routine, not a stall.
+POINTER_JUMP_GAP_SCALE = 3.0
+# A jump larger than this in one sample is a teleport whatever the gap was.
+POINTER_MAX_JUMP_ABSOLUTE = 1.2
 
 
 @dataclass(frozen=True)
@@ -179,33 +269,31 @@ def _as_point(value: object) -> Point:
 
 def face_width(face: Iterable[object]) -> float:
     """Distance between the two cheek landmarks, used as the scale reference."""
-    points = [_as_point(p) for p in face]
+    points = face if isinstance(face, Sequence) else list(face)
     if len(points) <= max(FACE_LEFT_CHEEK, FACE_RIGHT_CHEEK):
         return 0.0
-    left = points[FACE_LEFT_CHEEK]
-    right = points[FACE_RIGHT_CHEEK]
+    left = _as_point(points[FACE_LEFT_CHEEK])
+    right = _as_point(points[FACE_RIGHT_CHEEK])
     return ((left.x - right.x) ** 2 + (left.y - right.y) ** 2) ** 0.5
 
 
 def mouth_centre(face: Sequence[object] | None) -> Point | None:
-    if face is None:
+    if face is None or len(face) <= FACE_LOWER_LIP:
         return None
-    points = [_as_point(p) for p in face]
-    if len(points) <= FACE_LOWER_LIP:
-        return None
-    upper = points[FACE_UPPER_LIP]
-    lower = points[FACE_LOWER_LIP]
+    upper = _as_point(face[FACE_UPPER_LIP])
+    lower = _as_point(face[FACE_LOWER_LIP])
     return Point((upper.x + lower.x) / 2.0, (upper.y + lower.y) / 2.0, (upper.z + lower.z) / 2.0)
 
 
 def fingertip_points(hand: Sequence[object] | None) -> list[Point]:
     """The three fingertips that a cupped hand presents to the mouth."""
-    if hand is None:
+    if hand is None or len(hand) <= HAND_MIDDLE_TIP:
         return []
-    points = [_as_point(p) for p in hand]
-    if len(points) <= HAND_MIDDLE_TIP:
-        return []
-    return [points[HAND_INDEX_TIP], points[HAND_MIDDLE_TIP], points[HAND_THUMB_TIP]]
+    return [
+        _as_point(hand[HAND_INDEX_TIP]),
+        _as_point(hand[HAND_MIDDLE_TIP]),
+        _as_point(hand[HAND_THUMB_TIP]),
+    ]
 
 
 def detect_mouth_contact(
@@ -377,20 +465,386 @@ def fist_pose(
     # unambiguously closed. A pinch cannot reach that: it closes the middle but
     # leaves the ring and pinky open, so its second-strongest finger stays well
     # below `FIST_STRONG_CURL` and the click path keeps the hand.
-    outer = sorted(curls[1:], reverse=True)
-    if all(curl >= curl_threshold for curl in outer):
+    middle, ring, pinky = curls[1], curls[2], curls[3]
+
+    # The *middle* finger decides, and it must be closed.
+    #
+    # A peace/V sign folds the ring and pinky and leaves the index and middle
+    # up. The two folded fingers then outvote the one straight one, and the old
+    # "second strongest of middle/ring/pinky" test read the V as a fist - which
+    # started a desktop swipe every time the user held the peace sign with their
+    # left hand. The log has the sequence: `left hand closed` interleaved with
+    # peace-hold attempts and three `desktop.switch` calls inside two seconds.
+    #
+    # A balled hand always curls the middle finger (it is the most curled finger
+    # in every fist), so requiring it costs nothing and a V can never pass.
+    if middle < curl_threshold:
+        return False
+    if ring >= curl_threshold and pinky >= curl_threshold:
         return True
-    return outer[1] >= FIST_STRONG_CURL
+    # One of the two may be weak: a real fist is often reported with the pinky
+    # partly open because it hides behind the palm. The middle gate above is what
+    # keeps a V sign out, so this can stay tolerant - but not *so* tolerant that
+    # a two-finger click (ring bent, pinky extended, index still straight) turns
+    # into a fist. Live numbers:
+    #
+    #   relaxed fist   index 0.61, middle 0.81, ring 0.75, pinky 0.52
+    #   click pose     index 0.00, middle 0.67, ring 0.77, pinky 0.02
+    #
+    # Both have one strong outer finger, so that alone cannot decide. A fist has
+    # either the other outer finger partly closed as well, or the index curled;
+    # a click has neither.
+    strong = max(ring, pinky)
+    weak = min(ring, pinky)
+    if curl_threshold >= FIST_CURL_THRESHOLD:
+        # The shared gate: strict, so a pinch with a following middle finger stays
+        # a pinch and only a hand that is genuinely closed counts as a fist.
+        return strong >= FIST_STRICT_CURL and (weak >= 0.30 or curls[0] >= 0.65)
+    # The grab gate: live grab-shaped hands read as low as 0.32/0.08 here, so it
+    # has to be tolerant, but a pinch (both outer fingers at 0.00-0.05) and a
+    # two-finger click (index straight, pinky open) are still refused.
+    return strong >= FIST_STRONG_CURL and (weak >= 0.10 or curls[0] >= 0.20)
 
 
 def fist_centre(hand: Sequence[object]) -> Point | None:
     """Approximate middle of the closed hand, between the two knuckles."""
-    points = [_as_point(p) for p in hand]
-    if len(points) <= HAND_PINKY_MCP:
+    if len(hand) <= HAND_PINKY_MCP:
         return None
-    a = points[HAND_INDEX_MCP]
-    b = points[HAND_PINKY_MCP]
+    a = _as_point(hand[HAND_INDEX_MCP])
+    b = _as_point(hand[HAND_PINKY_MCP])
     return Point((a.x + b.x) / 2.0, (a.y + b.y) / 2.0, (a.z + b.z) / 2.0)
+
+
+# How far a fingertip reaches from the wrist, in palm lengths. An extended finger
+# reaches about 1.9 palm lengths: the knuckle sits at 1.0 and the three phalanges
+# add most of another. A folded one only reaches about 0.9-1.0, because its tip
+# curls back to the knuckle it started from. Measured on a projected hand model
+# (`tools/peace_probe.py`), and the gap between the two is wider than the noise.
+PEACE_EXTENDED_REACH = 1.65
+PEACE_FOLDED_REACH = 1.52
+# The raised pair must clear the folded pair by this much as well, so a hand with
+# every finger half-curled cannot land between the two thresholds and count.
+PEACE_REACH_MARGIN = 0.25
+
+# A peace sign only counts when it is *presented*: palm towards the camera and the
+# hand upright.
+#
+# Reported: "it should only work when the P sign is displayed in the proper
+# orientation in front of the user. If I just make a 2 with my fingers and put it
+# anywhere, it works, like sideways, backwards, any orientation works."
+#
+# Correct. The pose test only looked at the *shape* of the hand, and a V shape is
+# the same shape from the back, from the side and upside down. Using it as a
+# switch means it has to be deliberate, so the shape is now only half the test.
+#
+# `PEACE_PALM_FACING_MIN` is the absolute palm-facing value: 1.0 is palm square to
+# the camera, 0.0 is edge-on, and the sign flips between the two hands (opposite
+# chirality), so the magnitude is what is comparable. 0.35 is about 70 degrees
+# from square-on - enough that the back of the hand (which reads almost the
+# negative of the palm) cannot pass, while a sign held comfortably off-centre can.
+# How open the ring and pinky have to stay for a *folded* three-finger pinch -
+# one where the whole hand folds onto the thumb instead of reaching out - to be
+# told apart from a fist. Live fists measure 0.44-0.52 and a pinch keeps them at
+# 0.00-0.11, so 0.30 sits in the empty band between the two.
+FOLDED_PINCH_OUTER = 0.30
+
+PEACE_PALM_FACING_MIN = 0.35
+# How close to vertical the fingers must point, as a cosine. 0.55 is about 57
+# degrees off upright, i.e. the hand may be tilted a long way, but a V sign held
+# out sideways, downwards or upside down does not count.
+PEACE_UPRIGHT_MIN = 0.55
+
+# A thumb touching the raised fingers is a pinch, not a peace sign.
+#
+# Reported: "it confuses a lot of gestures with the peace symbol." The most
+# confused pair is the three-finger pinch that drives the window switcher: thumb
+# to index and middle, with the ring and pinky folded. That is the *same shape* as
+# a V once the thumb is ignored - which this test used to do on purpose ("thumb
+# state is ignored") - and the pinch is held for far longer than the three-second
+# peace hold, so holding the switcher disarmed every other gesture.
+#
+# Thumb-tip distance is normalised by hand width, so 0.42 is the same gesture at
+# any distance from the camera. It is measured to *either* raised fingertip
+# because a real pinch brings the thumb to both, while a V sign leaves the thumb
+# out to the side or across the palm, several hand widths away from those tips.
+PEACE_PINCH_VETO = 0.42
+
+
+def _span(a: object, b: object) -> float:
+    """3D distance between two landmarks."""
+    pa, pb = _as_point(a), _as_point(b)
+    return ((pa.x - pb.x) ** 2 + (pa.y - pb.y) ** 2 + (pa.z - pb.z) ** 2) ** 0.5
+
+
+def finger_reach(hand: Sequence[object] | None) -> list[float] | None:
+    """Tip-to-wrist distance per finger, in palm lengths: index, middle, ring, pinky.
+
+    This is a second, independent reading of "which fingers are up".
+
+    The curl ratio divides two landmarks *inside* one finger, so one badly
+    estimated fingertip moves it across half its range - and a folded finger's
+    tip is hidden behind the palm, which is exactly where MediaPipe's depth guess
+    is worst. A folded fingertip that reads as sitting in front of the palm looks
+    *extended* to the curl test, and the whole pose is then thrown out. That is
+    the reported failure: a natural V rejects, while a jammed, crossed one - which
+    the estimator resolves differently - passes.
+
+    Reach compares every fingertip with the same wrist and the same palm length,
+    so one bad tip can only move its own number. Perspective shrinks all four
+    fingers of a tipped hand by roughly the same factor, so the ordering survives
+    an angle that defeats a ratio taken from a 0.04 m bone.
+
+    Returns None when the landmarks are incomplete.
+    """
+    if hand is None:
+        return None
+    points = [_as_point(p) for p in hand]
+    if len(points) <= HAND_PINKY_TIP:
+        return None
+    wrist = points[0]
+    palm = _span(points[0], points[HAND_MIDDLE_MCP])
+    if palm <= 1e-9:
+        return None
+    return [
+        _span(points[tip], wrist) / palm
+        for tip in (HAND_INDEX_TIP, HAND_MIDDLE_TIP, HAND_RING_TIP, HAND_PINKY_TIP)
+    ]
+
+
+# A fully balled fist can hide every fingertip behind the palm, and then both
+# estimators may report the curled fingers as extended (curl 0). Reach is the
+# independent reading that survives it: a tip folded back to the palm is about
+# 0.8-1.0 palm lengths from the wrist, while an extended finger reaches 1.6-1.9.
+BALLED_FIST_REACH = 1.30
+# ...but a deliberate thumb-to-index pinch also brings the tips close to the
+# wrist. A pinch below this distance is the click gesture, not a fist. Live
+# grab-shaped hands measured 0.37-0.7; a click measures 0.06-0.24.
+BALLED_FIST_MAX_PINCH = 0.30
+# An open hand holds the thumb well away from the index (1.5+ hand widths); a
+# fist keeps it wrapped across the fingers (0.37-0.9). This upper bound is what
+# keeps an open hand - including the exaggerated test fixture - out of the
+# fallback.
+BALLED_FIST_MAX_THUMB = 1.0
+
+
+def balled_fist(
+    hand: Sequence[object] | None,
+    world_hand: Sequence[object] | None = None,
+) -> bool:
+    """A closed hand whose fingertips are all folded back to the palm.
+
+    Used as a *fallback* when the curl ratio cannot see a tight fist because the
+    fingertips are occluded. Reach is measured from the wrist to each tip and
+    normalised by palm length, so it survives the depth guess that makes a balled
+    finger look extended.
+
+    Refused on purpose:
+
+    * an open hand - its reach is 1.6-1.9 palm lengths;
+    * a V sign or a three-finger scroll - the raised fingers reach out;
+    * a deliberate pinch - its thumb-to-index distance is below
+      `BALLED_FIST_MAX_PINCH`, which is what keeps a click clicking.
+
+    The 2D landmarks are used: they are always present, and the reach ratio is
+    scale-invariant, so a hand further from the camera measures the same.
+    """
+    reach = finger_reach(hand)
+    if reach is None or len(reach) < len(FINGER_CHAINS):
+        return False
+    if max(reach) > BALLED_FIST_REACH:
+        return False
+    distance = pinch_distance(hand)
+    if not (BALLED_FIST_MAX_PINCH < distance <= BALLED_FIST_MAX_THUMB):
+        return False
+    return True
+
+
+def peace_reach_text(world_hand: Sequence[object] | None) -> str:
+    """The reach reading as one line for the diagnostics panel.
+
+    "2.0 1.9 0.9 1.0" is index, middle, ring, pinky in palm lengths. A hand that
+    will not toggle can be read back from the Gestures page: the raised pair
+    should sit near 1.9 and the folded pair near 1.0.
+    """
+    reach = finger_reach(world_hand)
+    if reach is None:
+        return ""
+    return " ".join(f"{value:.1f}" for value in reach)
+
+
+def peace_orientation(
+    hand: Sequence[object] | None,
+    world_hand: Sequence[object] | None = None,
+    handedness: str = "",
+    palm_facing_min: float = PEACE_PALM_FACING_MIN,
+    upright_min: float = PEACE_UPRIGHT_MIN,
+) -> tuple[bool, float, float]:
+    """Is this hand *presenting* a sign to the camera: palm forward, fingers up?
+
+    Returns `(ok, palm_dot, tilt_deg)`. `palm_dot` is the signed palm-facing value
+    (1.0 square at the camera for a right hand, -1.0 for a left one, 0.0 edge-on,
+    nan when there are no world landmarks to measure it from); `tilt_deg` is how
+    far the hand is rotated from upright in the image plane.
+
+    Two orientations are refused, and both matter:
+
+    * **Back of the hand towards the camera.** The palm-facing value flips sign,
+      and which sign means "palm forward" depends on the hand: the two hands wind
+      in opposite directions through the same landmarks. That is why the caller
+      passes `handedness` - a magnitude test cannot tell the palm from the back of
+      the hand, and the back of a V sign looks exactly like the front of one.
+    * **Not upright.** Rotating the sign on the wrist changes the image direction
+      of the wrist-to-knuckle axis, so a sign held sideways or upside down fails a
+      cosine test on it.
+
+    The shape test alone cannot tell a sign held up at the user from the same hand
+    dangling sideways, seen from behind. A V made from any angle is still a V,
+    which is why this exists: the switch has to be deliberate.
+    """
+    if hand is None:
+        return False, float("nan"), float("nan")
+
+    points = [_as_point(p) for p in hand]
+    if len(points) <= max(HAND_MIDDLE_MCP, HAND_WRIST):
+        return False, float("nan"), float("nan")
+    wrist = points[HAND_WRIST]
+    knuckle = points[HAND_MIDDLE_MCP]
+    dx = knuckle.x - wrist.x
+    dy = knuckle.y - wrist.y
+    length = (dx * dx + dy * dy) ** 0.5
+    if length <= 1e-9:
+        return False, float("nan"), float("nan")
+    # Image y grows downwards, so "up" is -dy.
+    up = -dy / length
+    tilt_deg = degrees(acos(max(-1.0, min(1.0, up))))
+
+    palm_dot = palm_camera_dot(world_hand) if world_hand is not None else float("nan")
+    # "Palm towards the camera" has opposite signs on the two hands, and the label
+    # is what tells us which hand this is. This was briefly changed to a magnitude
+    # test after a +0.99 reading was refused; the next live session settled it:
+    # a *palm-forward left hand* reads -0.89, while the back of that same hand
+    # reads positive. Keep the per-hand sign.
+    label = handedness.strip().lower()
+    if label.startswith("right"):
+        facing = palm_dot
+    elif label.startswith("left"):
+        facing = -palm_dot
+    else:
+        facing = abs(palm_dot)
+    palm_ok = isnan(palm_dot) or facing >= palm_facing_min
+    return bool(palm_ok and up >= upright_min), palm_dot, tilt_deg
+
+
+def peace_sign_pose(
+    hand: Sequence[object] | None,
+    world_hand: Sequence[object] | None = None,
+    max_raised_curl: float = 0.55,
+    min_folded_curl: float = 0.40,
+    min_separation: float = 0.20,
+    require_orientation: bool = True,
+    handedness: str = "",
+    pinch_veto: float = PEACE_PINCH_VETO,
+) -> bool:
+    """Index and middle fingers raised, ring and pinky curled: peace / V sign.
+
+    Used as the gesture-pause toggle. The thumb may be extended or tucked, but it
+    must not be *touching* the raised fingers: a thumb-to-fingertip pinch is the
+    same finger shape as a V and is vetoed here (see `PEACE_PINCH_VETO`). The pose
+    is hand-agnostic: the caller decides which hand to read.
+
+    Reported: *"the peace sign doesn't register... it only works when I lift my
+    right hand and cross my fingers."*  Two things were wrong, and this fixes
+    the shape half of it:
+
+    * The raised side demanded an almost straight index and middle (curl < 0.42).
+      A real V sign is two fingers held up *relaxed*, which sits nearer 0.5, so
+      the pose only registered when the fingers were jammed into a rigid, crossed
+      shape.  `max_raised_curl` is now 0.55.
+    * It is the **difference** between the two halves of the hand that says
+      "V sign", not the absolute numbers.  A flat open hand and a balled fist
+      both have all four fingers reading alike, so the new `min_separation` check
+      (outer fingers at least 0.20 more curled than the raised pair) rejects both
+      without needing tight absolute thresholds, which is what lets the absolute
+      ones stay loose enough for a natural hand.
+
+    Still rejected on purpose: a third finger up (index+middle+ring), which is a
+    common slip near a V, and any hand the detector can only see half of.
+
+    A peace sign is *two fingers up and two fingers down*; that is the whole
+    definition. Reported twice: *"it only works when I lift the right hand and
+    cross my fingers"*. The bare, spread V is easy for a person and hard for a
+    landmark estimator, and this function used to have exactly one way to decide
+    it, the curl ratio above. Crossing the fingers changes what the estimator
+    resolves, which is why the unnatural pose was the one that registered.
+
+    So the pose is now accepted if **either** reading says "two up, two down":
+
+    * `finger_curls()` - the tip-to-knuckle span against the knuckle bone.
+    * `finger_reach()` - every tip against the *same* wrist and palm length, which
+      no single fingertip can swing on its own.
+
+    Both reject the same non-V shapes (open hand, fist, three fingers up), so
+    accepting either widens the pose without loosening the guards. Reach is only
+    trusted from metric world landmarks: in the image projection a hand tipped
+    towards the camera foreshortens all four fingers and the numbers stop meaning
+    anything, while the curl reading still copes there.
+    """
+    if hand is None and world_hand is None:
+        return False
+
+    # A pinched thumb is not a spread V. Checked first because it is the cheapest
+    # and the most decisive: the pinch and the peace sign share their finger
+    # shape, and the pinch is the one that is held for a long time.
+    if hand is not None and pinch_veto > 0:
+        thumb_to_index = pinch_distance(hand)
+        thumb_to_middle = middle_pinch_distance(hand)
+        if min(thumb_to_index, thumb_to_middle) < pinch_veto:
+            return False
+
+    curls = (
+        _closure_curls(hand, world_hand)
+        if hand is not None
+        else finger_curls_3d(world_hand)
+    )
+    curl_ok = False
+    if len(curls) == len(FINGER_CHAINS):
+        index_up = curls[0] <= max_raised_curl
+        middle_up = curls[1] <= max_raised_curl
+        # Outer fingers folded; tolerate one reading low, since the ring finger
+        # often half-follows the middle finger and the pinky hides behind the
+        # palm. The floor keeps a genuine third finger up (index + middle + ring)
+        # from counting as a V.
+        #
+        # 0.18 → 0.12 of slack: at 0.18 the floor (0.22) let a ring or pinky that
+        # was still most of the way open count as folded, and an open hand read
+        # as a V. The pinch veto above is the main guard; this narrows the band a
+        # genuinely relaxed V still needs.
+        outer_floor = min_folded_curl - 0.12
+        both_relaxed = min(curls[2], curls[3]) >= outer_floor
+        outer_avg = (curls[2] + curls[3]) / 2.0
+        raised_avg = (curls[0] + curls[1]) / 2.0
+        curl_ok = bool(
+            index_up
+            and middle_up
+            and both_relaxed
+            and outer_avg >= min_folded_curl
+            and (outer_avg - raised_avg) >= min_separation
+        )
+
+    reach = finger_reach(world_hand) if world_hand is not None else None
+    reach_ok = bool(
+        reach is not None
+        and reach[0] >= PEACE_EXTENDED_REACH
+        and reach[1] >= PEACE_EXTENDED_REACH
+        and reach[2] <= PEACE_FOLDED_REACH
+        and reach[3] <= PEACE_FOLDED_REACH
+        and (min(reach[0], reach[1]) - max(reach[2], reach[3])) >= PEACE_REACH_MARGIN
+    )
+
+    shape_ok = bool(curl_ok or reach_ok)
+    if not shape_ok or not require_orientation:
+        return shape_ok
+    return peace_orientation(hand, world_hand, handedness=handedness)[0]
 
 
 def detect_fist(
@@ -423,27 +877,32 @@ def detect_fist(
     controlling the pointer, never grabbing.
     """
 
-    if pinching or scrolling:
-        # Still report the hand and face as visible so the machine keeps tracking,
-        # but neither grab nor dictation can trigger while the fingers are busy.
-        return FistReading(
-            False,
-            0.0,
-            False,
-            False,
-            float("inf"),
-            hand is not None,
-            face is not None,
-            "scrolling" if scrolling else "pinching",
-        )
-
     if hand is None:
         return FistReading(False, 0.0, False, False, float("inf"), False, face is not None, "no hand")
     if face is None:
+        # While a window is already held, a missing face must not end the drag.
+        #
+        # The face is only needed to measure how far the hand is from the mouth,
+        # and a hand that is dragging is by definition not returning to it. The
+        # hand sweeping across the screen in front of the camera is exactly when
+        # MediaPipe is most likely to lose the face - and the old answer of
+        # "no face means not in front" ended the grab after its grace window.
+        # That is the same occlusion that used to stop the cursor, seen through
+        # the grab path. Without a face there is also no chin to rest on.
+        if held and (
+            fist_pose(hand, min(curl_threshold, GRAB_HOLD_CURL), world_hand=world_hand)
+            or balled_fist(hand, world_hand)
+        ):
+            return FistReading(True, 0.0, False, True, float("inf"), True, False, "holding, no face")
         return FistReading(False, 0.0, False, False, float("inf"), True, False, "no face")
 
     width = face_width(face)
     if width < min_face_width:
+        if held and (
+            fist_pose(hand, min(curl_threshold, GRAB_HOLD_CURL), world_hand=world_hand)
+            or balled_fist(hand, world_hand)
+        ):
+            return FistReading(True, 0.0, False, True, float("inf"), True, False, "holding, face too small")
         return FistReading(False, 0.0, False, False, float("inf"), True, False, "face too small")
 
     centre = mouth_centre(face)
@@ -465,8 +924,50 @@ def detect_fist(
     # the threshold even though the hand was clearly closed. "Fist" must mean
     # one thing everywhere or a shape can be a grab in one path and a click in
     # the other.
-    curled = fist_pose(hand, curl_threshold, world_hand=world_hand)
+    # A grab that already exists is judged more loosely, so a fist that relaxes a
+    # little mid-drag keeps the window instead of dropping it and forcing the user
+    # to squeeze again. `held` is the caller's own `machine.grab_active`.
+    threshold = min(curl_threshold, GRAB_HOLD_CURL) if held else curl_threshold
+    curled = fist_pose(hand, threshold, world_hand=world_hand)
+    if (
+        not curled
+        and not pinching
+        and not scrolling
+        and curl_threshold < FIST_CURL_THRESHOLD
+        and balled_fist(hand, world_hand)
+    ):
+        # The curl reading missed a tight, occluded fist. Reach still sees it.
+        # Only the lenient grab path uses this fallback; the shared strict gate
+        # still refuses a resting hand.
+        curled = True
     at_mouth = curled and distance <= mouth_max_distance
+
+    # A hand at the mouth is dictation, even if the same closed fingers also
+    # look like a pinch or a scroll pose to the pointer detector.
+    #
+    # Reported: "dictation gets confused with all the other gestures." A fist
+    # resting against the mouth curls the thumb toward the index, so
+    # `detect_pointer` often calls it a pinch on the same frames. This function
+    # used to return "pinching" before it ever measured the mouth distance, and
+    # the machine then took the pointer path instead of dictation. The mouth is
+    # the stronger, unambiguous signal: once the hand is close enough to the
+    # mouth, it owns the frame.
+    if at_mouth:
+        return FistReading(True, curl, True, False, distance, True, True, "cupped at mouth")
+
+    if pinching or scrolling:
+        # Still report the hand and face as visible so the machine keeps tracking,
+        # but neither grab nor dictation can trigger while the fingers are busy.
+        return FistReading(
+            False,
+            0.0,
+            False,
+            False,
+            float("inf"),
+            hand is not None,
+            face is not None,
+            "scrolling" if scrolling else "pinching",
+        )
 
     # A grab that is already held stays held.
     #
@@ -495,36 +996,123 @@ def detect_fist(
     return FistReading(curled, curl, at_mouth, in_front, distance, True, True, reason)
 
 
+# How far the left hand must be from the mouth, in face widths, before it counts
+# as "held out in front" rather than resting against the face.
+#
+# Requested: "ensure that it can differentiate between me keeping a fist in front
+# of me and me say rest my fist on my chin. I need it to only switch desktops or
+# windows if I keep my fist in front of me."
+#
+# A fist resting on the chin sits about 0.6-0.9 face widths from the mouth; the
+# right hand's grab-to-dictation band already treats 1.15 as the start of "in
+# front", and a hand held out to the side - where a swipe starts - is two or more
+# face widths away. There is deliberately *no upper* bound: the earlier failure
+# was a 1.15..3.5 band that rejected a fist held out wide, so distance may only
+# ever exclude the hand resting against the face.
+#
+# Raised 1.10 → 1.35, then back to 1.15: 1.35 was too strict and blocked a
+# hand held out to the side for a swipe (which reads ~1.2–1.4 face widths).
+# 1.15 is enough to exclude a resting chin-fist (0.6–0.9) while letting a
+# genuine held-out swipe through.
+LEFT_HAND_MIN_MOUTH_DISTANCE = 1.15
+
+# The same bound once a gesture is already under way.
+#
+# Measured on hardware: a genuine pinch in front of the chest read 1.08 face
+# widths on one frame and 2.07 on the next - right at the entry gate - so a single
+# threshold kept closing the switcher the user was still holding. Entering needs
+# `LEFT_HAND_MIN_MOUTH_DISTANCE`; staying only needs this.
+# Raised from 0.85 → 1.00, then to 0.90: hold threshold just needs to exclude
+# the chin-resting position; a swipe in progress can drift slightly toward body.
+LEFT_HAND_HOLD_MOUTH_DISTANCE = 0.90
+
+
+def hand_mouth_distance(
+    hand: Sequence[object] | None,
+    face: Sequence[object] | None,
+    min_face_width: float = 0.04,
+) -> float:
+    """Hand centre to mouth centre, in face widths; `inf` when unmeasurable.
+
+    Uses the middle of the closed hand (`fist_centre`) rather than a fingertip:
+    the same measurement then works for a fist and for the three-finger pinch,
+    and it is not thrown off by the fingers moving into the pinch.
+    """
+    if hand is None or face is None:
+        return float("inf")
+    width = face_width(face)
+    if width < min_face_width:
+        return float("inf")
+    mouth = mouth_centre(face)
+    centre = fist_centre(hand)
+    if mouth is None or centre is None:
+        return float("inf")
+    dx = centre.x - mouth.x
+    dy = centre.y - mouth.y
+    # z is noisy on a single webcam; the same light weighting as the grab band.
+    dz = (centre.z - mouth.z) * 0.35
+    return ((dx * dx + dy * dy + dz * dz) ** 0.5) / width
+
+
+def left_hand_in_front(
+    hand: Sequence[object] | None,
+    face: Sequence[object] | None,
+    min_distance: float = LEFT_HAND_MIN_MOUTH_DISTANCE,
+    min_face_width: float = 0.04,
+) -> bool:
+    """Whether the left hand is held out in front, not resting against the face.
+
+    A fist on the chin is a normal way to sit and must not move desktops, and a
+    pinched hand at the mouth must not open the window switcher. Anything that
+    cannot be measured - no face, or a face too far away to be sure of the scale -
+    is treated as *in front*: refusing there would kill the gesture whenever the
+    face tracker dropped a frame, and without a face there is no chin to rest on.
+    """
+    distance = hand_mouth_distance(hand, face, min_face_width)
+    if distance == float("inf"):
+        return True
+    return distance >= min_distance
+
+
 def left_fist_closed(
     hand: Sequence[object] | None,
     curl_threshold: float = FIST_CURL_THRESHOLD,
     world_hand: Sequence[object] | None = None,
+    face: Sequence[object] | None = None,
+    min_mouth_distance: float = LEFT_HAND_MIN_MOUTH_DISTANCE,
 ) -> bool:
-    """Whether the *left* hand is closed, for the horizontal screen swipe.
+    """Whether the *left* hand is closed and held out for the swipe.
 
     The left hand does no pointing, no pinching and no grabbing, so the band
-    arithmetic that separates a grab from dictation is not just unnecessary here
-    but actively harmful: it requires the fist to sit between 1.15 and 3.5 face
-    widths from the mouth, and a hand held out to the side - which is where a
-    swipe starts - falls outside that band and was never recognised. Reported as
-    "changing between desktops when I am looking at the laptop does not work",
-    with no `Desktop switch` line in the log at all: the gesture never fired.
+    arithmetic that separates a grab from dictation is not applicable here: it
+    *required* the fist to sit between 1.15 and 3.5 face widths from the mouth,
+    and a hand held out to the side - which is where a swipe starts - falls
+    outside that band and was never recognised. Reported as "changing between
+    desktops when I am looking at the laptop does not work", with no `Desktop
+    switch` line in the log at all: the gesture never fired.
 
-    All this has to answer is "closed left hand": the swipe is measured from the
-    hand's own travel, so where it is held cannot matter.
+    What distance *is* good for is excluding a fist resting on the chin, which is
+    not a gesture at all. So there is a lower bound and no upper one: see
+    `left_hand_in_front`.
     """
     if hand is None:
         return False
     if fist_centre(hand) is None:
         return False
-    return fist_pose(hand, curl_threshold, world_hand=world_hand)
+    if not fist_pose(hand, curl_threshold, world_hand=world_hand):
+        return False
+    return left_hand_in_front(hand, face, min_mouth_distance)
 
 
 def landmark_payload(points: Sequence[object] | None) -> list[list[float]]:
     """Compact [x, y] pairs for the UI preview."""
     if not points:
         return []
-    return [[round(_as_point(p).x, 4), round(_as_point(p).y, 4)] for p in points]
+    payload: list[list[float]] = []
+    for value in points:
+        point = _as_point(value)
+        payload.append([round(point.x, 4), round(point.y, 4)])
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -555,24 +1143,24 @@ class PointerReading:
 
 def hand_width(hand: Sequence[object]) -> float:
     """Span between the index and pinky knuckles: a stable size reference."""
-    points = [_as_point(p) for p in hand]
-    if len(points) <= HAND_PINKY_MCP:
+    if len(hand) <= HAND_PINKY_MCP:
         return 0.0
-    a = points[HAND_INDEX_MCP]
-    b = points[HAND_PINKY_MCP]
+    a = _as_point(hand[HAND_INDEX_MCP])
+    b = _as_point(hand[HAND_PINKY_MCP])
     return ((a.x - b.x) ** 2 + (a.y - b.y) ** 2) ** 0.5
 
 
 def _tip_distance(hand: Sequence[object], a_index: int, b_index: int) -> float:
     """Distance between two landmarks, in hand-widths (size independent)."""
-    points = [_as_point(p) for p in hand]
-    if len(points) <= max(a_index, b_index):
+    if len(hand) <= max(a_index, b_index, HAND_PINKY_MCP):
         return float("inf")
-    width = hand_width(hand)
+    index = _as_point(hand[HAND_INDEX_MCP])
+    pinky = _as_point(hand[HAND_PINKY_MCP])
+    width = ((index.x - pinky.x) ** 2 + (index.y - pinky.y) ** 2) ** 0.5
     if width <= 1e-6:
         return float("inf")
-    a = points[a_index]
-    b = points[b_index]
+    a = _as_point(hand[a_index])
+    b = _as_point(hand[b_index])
     return (((a.x - b.x) ** 2 + (a.y - b.y) ** 2) ** 0.5) / width
 
 
@@ -595,12 +1183,34 @@ def middle_pinch_distance(hand: Sequence[object]) -> float:
     return _tip_distance(hand, HAND_THUMB_TIP, HAND_MIDDLE_TIP)
 
 
+def pinch_readout(
+    hand: Sequence[object] | None,
+    world_hand: Sequence[object] | None = None,
+) -> str:
+    """The numbers that decide scroll-versus-click, formatted for the log.
+
+    Both gestures start with the thumb at the index tip, so when a scroll is
+    reported as a click there is nothing in the outcome to say which gate refused
+    it. These are the gates: the two tip distances, and the four finger curls.
+    """
+    if hand is None:
+        return "no hand"
+    curls = _closure_curls(hand, world_hand)
+    shown = " ".join(f"{c:.2f}" for c in curls) if curls else "?"
+    index = pinch_distance(hand)
+    middle = middle_pinch_distance(hand)
+    return (
+        f"index={index:.2f} middle={middle:.2f} gap={middle - index:+.2f} "
+        f"curls=[{shown}]"
+    )
+
+
 def three_finger_pinch(
     hand: Sequence[object] | None,
     pinch_on: float = 0.50,
     world_hand: Sequence[object] | None = None,
     open_curl: float = 0.75,
-    middle_margin: float = 0.10,
+    middle_margin: float = 0.20,
     max_index_curl: float = 0.50,
 ) -> bool:
     """Thumb + index + middle pinched, with ring and pinky left open.
@@ -631,6 +1241,17 @@ def three_finger_pinch(
     with ispan 0.45-0.58, while their scroll pose reported 0.00-0.12 with ispan
     near 1.0. Without this gate the fist was a wheel on every frame, so the grab
     branch below never ran and the window could not be picked up at all.
+
+    There are two ways to make this pinch and both have to work. The hand that
+    drives the cursor *reaches* out with the index; the other hand has no cursor
+    to move, so it folds down and puts all three tips together. That folded pose
+    has an index curl near 1.0 and was rejected by the straight-index rule alone,
+    which is the report: "the right hand 3 pinch gesture does not work, it clicks
+    instead" — the pose fell through to the thumb-index pinch below and pressed
+    the button. The ring and pinky are what separate the two hands' versions of
+    the gesture from a fist: in a folded pinch they stay open (`FOLDED_PINCH_OUTER`)
+    where a fist, however relaxed, cannot keep them open. The index curl is only
+    required to be low when the outer fingers are ambiguous.
     """
     if hand is None:
         return False
@@ -654,8 +1275,6 @@ def three_finger_pinch(
     # fist in front as a pinch or scroll sometimes" report. Lowering it to 0.40
     # keeps every real scroll (they do not fold the index at all) while cutting
     # the fist band roughly in half.
-    if curls[0] >= 0.40:
-        return False
     # curls[2] is the ring, curls[3] the pinky.
     #
     # A cupped fist and a scroll reach nearly the same ring/pinky curl, so the
@@ -667,6 +1286,11 @@ def three_finger_pinch(
     # scrolls working while a moving cup stops being a wheel.
     outer = max(curls[2], curls[3])
     if outer >= open_curl:
+        return False
+    # Clearly open ring and pinky: the hand is making the gesture, whatever it
+    # does with the index. This is the folded variant above.
+    folded = outer <= FOLDED_PINCH_OUTER
+    if curls[0] >= 0.40 and not folded:
         return False
     if outer >= open_curl * 0.75 and curls[0] >= max_index_curl * 0.8:
         # Partly-open ring/pinky plus a folded index is the cup, not a reach.
@@ -682,9 +1306,351 @@ def three_finger_pinch(
     # scrolled. The scroll gesture reaches out with the index; a fist cannot.
     # Making the index test unconditional closes the gap without touching a
     # genuine three-finger pinch, which never folds it.
-    if curls[0] >= max_index_curl * 0.8:
+    if curls[0] >= max_index_curl * 0.8 and not folded:
         return False
     return True
+
+
+def left_pinch_metrics(
+    hand: Sequence[object] | None,
+    world_hand: Sequence[object] | None = None,
+) -> tuple[float, float, float] | None:
+    """The three numbers the left-hand window-switcher pinch is judged on.
+
+    Returned separately from the decision so the service can smooth them over
+    time. On hardware the raw values are not steady enough to threshold: the
+    thumb tip moves by most of a hand width between frames when the hand rolls,
+    so the gate crossed in and out every 40-80 ms and the switcher never saw the
+    two pinched frames it needs. This is the measurement; `PinchLatch` is the
+    decision.
+
+    `(index, middle, outer)` are the tip-to-thumb distances in hand widths and
+    the larger of the ring and pinky curls. `None` when the hand is missing or
+    lacks the landmarks to judge at all.
+    """
+    if hand is None or len(hand) <= HAND_PINKY_TIP:
+        return None
+    curls = _closure_curls(hand, world_hand)
+    if len(curls) < len(FINGER_CHAINS):
+        return None
+    return pinch_distance(hand), middle_pinch_distance(hand), max(curls[2], curls[3])
+
+
+def left_three_finger_pinch(
+    hand: Sequence[object] | None,
+    pinch_on: float = 0.55,
+    world_hand: Sequence[object] | None = None,
+    open_curl: float = 0.85,
+) -> bool:
+    """Thumb + index + middle pinched on the hand that has no cursor.
+
+    The same three fingertips as `three_finger_pinch`, with two deliberate
+    differences, because this is a *pinch* rather than the right hand's
+    *reach*:
+
+    * **A folded index is allowed.** The scroll gate requires the index to stay
+      nearly straight (`curl < 0.40`) because on the right hand a folded index is
+      the fist that grabs a window. A real pinch bends the index to bring its tip
+      to the thumb - measured on the fixtures, that pose has index curl ~1.0 and
+      was rejected by the scroll gate. That is why the left-hand gesture did
+      nothing at all on hardware while every test passed.
+    * **The ring and pinky only have to sit outside the pinch.** The scroll gate
+      is strict about them because it shares the hand with the grab; the left
+      hand's competing gesture is the balled fist, in which all four fingers curl
+      (measured ~1.0), so a wider gate still excludes it.
+
+    Both tip-to-thumb distances must be inside `pinch_on`, which is what keeps a
+    fist out: a balled hand leaves the middle tip at the palm - measured about
+    0.70 hand widths from the thumb - while a real pinch brings it in to ~0.08.
+
+    This is the stateless reading, used by tests. The service feeds the live
+    measurements through `PinchLatch` instead, because a raw threshold on hardware
+    chatters (see `left_pinch_metrics`).
+    """
+    metrics = left_pinch_metrics(hand, world_hand)
+    if metrics is None:
+        return False
+    index, middle, outer = metrics
+    return index <= pinch_on and middle <= pinch_on and outer < open_curl
+
+
+class PinchLatch:
+    """Turns noisy per-frame pinch measurements into one steady on/off state.
+
+    Hardware measurement: with the hand held in a comfortable pinch, the raw
+    thumb-to-fingertip distances alternated between ~0.15 and ~0.80 from one
+    frame to the next - the thumb tip jumps when MediaPipe re-segments the hand.
+    `left_three_finger_pinch` therefore logged 82 on/off transitions in two
+    minutes, the machine's two-frame confirmation never saw two pinched frames in
+    a row, and the switcher never opened.
+
+    Two things fix that:
+
+    * **Exponential smoothing with a time constant.** Recent frames dominate, but
+      one bad frame cannot flip the result. The constant is in milliseconds, so
+      the behaviour does not change with the camera's frame rate (the service was
+      measured at 8-27 fps).
+    * **Hysteresis.** It takes a closer pinch (`pinch_on`) to turn the gesture on
+      than to keep it on (`pinch_off`), so a hand that relaxes slightly does not
+      release the switcher.
+
+    A missing hand reports off immediately - nothing is measuring a pinch - but
+    the smoothed history is kept for `forget_ms`, so a detector that drops the
+    hand for a single frame comes back to a sensible value instead of restarting
+    from a raw spike.
+
+    **`open_curl` is the gate that separates a pinch from a fist, and it is the
+    only measurement that does.** Reported twice: "it keeps confusing between left
+    hand gestures 3 pinch and fist - whenever I try to scroll between desktops it
+    also moves windows (Alt + Tab)", and later "it keeps getting confused between
+    left fist moving left and right and left 3 pinch left and right".
+
+    The second report came with a log, which settled the question. Every accepted
+    pinch in that session printed its three smoothed numbers, and they fall into two
+    clean groups:
+
+    * real three-finger pinch - `outer=0.11, 0.11, 0.00, 0.00, 0.00, 0.00, 0.00`
+    * the same hand in a fist, firing the switcher anyway -
+      `outer=0.48, 0.51, 0.50, 0.52`
+
+    The two tip-to-thumb distances were *no help at all*: a relaxed fist rests its
+    thumb against the curled index and middle, so it reads `index=0.44-0.49
+    middle=0.38-0.50` while a real pinch reads `0.25-0.48`. Those bands overlap
+    completely. The ring and pinky tell them apart because a pinch holds them out
+    straight and a fist curls them - and the earlier 0.55 gate sat in the middle of
+    the fist's own range (0.44-0.80), so every fist that was not balled tight went
+    straight through it.
+
+    Entering now needs `outer < 0.30` - below every fist reading in the log and
+    above every pinch one, with 0.19 of margin on the pinch side - and holding
+    allows `outer < 0.45` so a hand that turns while it travels does not have to
+    close the switcher and reopen it. The raw median of the last three frames is
+    checked separately at the hold value, because a fist is not a bimodal signal:
+    it sits steadily just outside the gate and only an *average* can be dragged
+    under it by the frames on either side of it closing.
+
+    The three numbers were tuned for *responsiveness* after the user reported
+    "the 3 pinch on my left hand is not very responsive". Measured on the
+    fixtures, a real three-finger pinch reads 0.04 / 0.08 on the two distances and
+    a fist reads 0.37 / 0.70 with its ring and pinky fully curled. The
+    smoothing constant came down from 80 ms to 50 ms because the old value was
+    spending three or four frames easing into the threshold, which is exactly what
+    "not very responsive" feels like at 15-30 fps.
+
+    The distance from the face is latched here too (see `left_hand_in_front`).
+    It needs the same treatment for the same reason: measured on hardware, a
+    genuine pinch in front of the chest read 1.08 face widths on one frame and
+    2.07 on the next, so a single threshold closed the switcher the user was
+    still holding. Entering needs `front_on`; staying only needs `front_off`.
+
+    **Why smoothing alone was not enough.** A real session log (two minutes, one
+    user) recorded 436 pinch-on and 437 pinch-off transitions, which opened the
+    shell's Alt+Tab switcher **192 times** and switched virtual desktops **110
+    times**. The distance readings were not noisy around a mean, they were
+    *bimodal*: MediaPipe re-segments the thumb, and the thumb-to-middle distance
+    jumped 0.32 -> 0.83 -> 0.36 -> 0.83 between frames while the hand did not
+    move. An exponential average of a bimodal signal sits exactly on the
+    threshold, so it crosses it every frame no matter how long the time constant
+    is. Three guards, each aimed at one thing the log showed:
+
+    * **Median of the last three raw frames** before smoothing. A single
+      re-segmented frame cannot move a median of three at all, and the cost is
+      one frame of latency instead of the three or four that raising the time
+      constant would cost.
+    * **Asymmetric release.** Turning *on* is immediate - a real pinch opens the
+      switcher on the frame it is made - but turning *off* needs the pose to stay
+      off for `off_ms`. Instant to start, sticky to end: that inverts the chatter
+      without adding latency to the gesture the user is waiting for.
+    * **A missing hand is not a release.** 133 of those 437 "pinch off" lines
+      were one-frame dropouts with the pinch metrics still in the log. The latch
+      now holds its state for `hold_missing_ms` before believing the hand is
+      gone; the *machine* still ends the switcher on its own longer grace, so a
+      genuinely absent hand cannot leave Alt held down.
+    """
+
+    def __init__(
+        self,
+        pinch_on: float = 0.50,
+        # Holding is deliberately much looser than entering. A hand sliding
+        # sideways rolls its wrist and lets the thumb drift off the two fingertips;
+        # live readings during a held switcher sat at index 0.51-0.94 and middle
+        # 0.89-1.04, all of which the old 0.78 gate called a release after ~120 ms.
+        # That is why the switcher only survived two windows. A genuinely open
+        # hand measures 1.55 / 1.73 on the fixture, so 1.10 still releases.
+        pinch_off: float = 1.10,
+        open_curl: float = 0.30,
+        open_curl_hold: float = 0.45,
+        smooth_ms: float = 50.0,
+        forget_ms: float = 400.0,
+        # A held switcher must outlast a wobble in the pose. The old 180 ms closed
+        # the shell's Alt+Tab while the hand was still travelling; 280 ms still
+        # commits promptly once the hand really opens.
+        off_ms: float = 280.0,
+        hold_missing_ms: float = 450.0,
+        front_on: float = LEFT_HAND_MIN_MOUTH_DISTANCE,
+        # Distance from the face only decides whether a pinch may *start*. Once it
+        # is open, bringing the hand closer is part of sliding it across the
+        # screen; live sessions dropped to 0.25-0.66 face widths mid-gesture and
+        # the 0.90 hold gate ended the switcher each time. The pinch distances
+        # above are what release it now.
+        front_off: float = 0.0,
+    ) -> None:
+        self.pinch_on = pinch_on
+        self.pinch_off = pinch_off
+        # Ring/pinky curl gates, entering and holding. Entering needs them
+        # clearly extended; holding tolerates the drift a hand has while it
+        # travels. See the class docstring for the live numbers.
+        self.open_curl = open_curl
+        self.open_curl_hold = open_curl_hold
+        self.smooth_ms = smooth_ms
+        self.forget_ms = forget_ms
+        # How long the pose must stay *off* before the latch releases.
+        # Asymmetric on purpose: entering is immediate, leaving is not. See the
+        # class docstring for the log that made this necessary.
+        self.off_ms = off_ms
+        # How long a missing hand counts as "no news" rather than "released".
+        self.hold_missing_ms = hold_missing_ms
+        # The last three raw measurements, for the median filter.
+        self._raw: list[tuple[float, float, float]] = []
+        # When the pose was first seen outside the gates, while still latched.
+        self._off_since_ms: int | None = None
+        self.front_on = front_on
+        self.front_off = front_off
+        self.index: float | None = None
+        self.middle: float | None = None
+        self.outer: float | None = None
+        self.last_ms: int | None = None
+        # Smoothed distance from the mouth, in face widths; `None` when it has
+        # never been measurable.
+        self.distance: float | None = None
+        self.distance_ms: int | None = None
+        # The steadied answer the service should use.
+        self.on = False
+        # Whether the hand was clear of the face on the frame that produced
+        # `on`. Published so the UI/log can say why a pinch was ignored.
+        self.in_front = True
+
+    def reset(self) -> None:
+        self.index = None
+        self.middle = None
+        self.outer = None
+        self.last_ms = None
+        self.distance = None
+        self.distance_ms = None
+        self.on = False
+        self.in_front = True
+        self._raw = []
+        self._off_since_ms = None
+
+    def update(
+        self,
+        hand: Sequence[object] | None,
+        world_hand: Sequence[object] | None,
+        now_ms: int,
+        distance: float | None = None,
+    ) -> bool:
+        metrics = left_pinch_metrics(hand, world_hand)
+        if metrics is None:
+            # A dropped frame is not a release. Measured on hardware, 133 of 437
+            # "pinch off" transitions were exactly this: the metrics were back on
+            # the next frame and the hand had never moved. Hold the state for a
+            # short window, then believe it.
+            if self.last_ms is None:
+                self.on = False
+                return False
+            gone_ms = now_ms - self.last_ms
+            if gone_ms <= self.hold_missing_ms:
+                return self.on
+            self.on = False
+            self._off_since_ms = None
+            if gone_ms > self.forget_ms:
+                self.reset()
+            return False
+
+        # Median of the last three raw frames, column by column. A bimodal
+        # reading - the thumb-to-middle distance flipping between two values as
+        # MediaPipe re-segments the hand - defeats any amount of smoothing,
+        # because the average lands on the threshold; a median ignores a single
+        # spike outright.
+        self._raw.append(metrics)
+        if len(self._raw) > 3:
+            del self._raw[0]
+        window = self._raw
+        index = sorted(row[0] for row in window)[len(window) // 2]
+        middle = sorted(row[1] for row in window)[len(window) // 2]
+        outer = sorted(row[2] for row in window)[len(window) // 2]
+
+        if self.index is None or self.middle is None or self.outer is None or self.last_ms is None:
+            # First frame of a pinch: no history to blend with.
+            self.index, self.middle, self.outer = index, middle, outer
+        else:
+            dt = max(1, now_ms - self.last_ms)
+            alpha = 1.0 - exp(-dt / self.smooth_ms)
+            self.index += (index - self.index) * alpha
+            self.middle += (middle - self.middle) * alpha
+            self.outer += (outer - self.outer) * alpha
+        self.last_ms = now_ms
+
+        # `distance` is `hand_mouth_distance`; infinite means it could not be
+        # measured (no face, or a face too far away to scale against), which is
+        # treated as in front - see `left_hand_in_front`.
+        if distance is not None and distance != float("inf"):
+            if self.distance is None:
+                self.distance = distance
+            else:
+                dt = max(1, now_ms - (self.distance_ms or now_ms))
+                alpha = 1.0 - exp(-dt / self.smooth_ms)
+                self.distance += (distance - self.distance) * alpha
+            self.distance_ms = now_ms
+        elif (
+            self.distance_ms is not None
+            and now_ms - self.distance_ms > self.forget_ms
+        ):
+            # The face has been unmeasurable long enough that the old value says
+            # nothing about where the hand is now.
+            self.distance = None
+            self.distance_ms = None
+
+        gate = self.pinch_off if self.on else self.pinch_on
+        # Entering a pinch needs a clearly out-front hand; keeping it only needs
+        # the hand not to be against the face.
+        front_gate = self.front_off if self.on else self.front_on
+        self.in_front = self.distance is None or self.distance >= front_gate
+        # Same hysteresis on the ring/pinky gate, for the same reason: entering
+        # has to be unambiguous, holding has to survive the hand turning.
+        outer_gate = self.open_curl_hold if self.on else self.open_curl
+        # The *raw* median is checked as well as the smoothed value. Smoothing
+        # catches a bimodal signal, but a fist is not bimodal - it sits steadily
+        # just outside the gate, and an exponential average of it can be dragged
+        # under the gate by the frames before the fist closed. The median of the
+        # last three raw frames cannot be.
+        raw_outer = sorted(row[2] for row in self._raw)[len(self._raw) // 2] if self._raw else None
+        forced_off = raw_outer is not None and raw_outer >= self.open_curl_hold
+        pose_on = (
+            self.index <= gate
+            and self.middle <= gate
+            and self.outer < outer_gate
+            and not forced_off
+            and self.in_front
+        )
+
+        if pose_on:
+            # Entering is immediate: the user is waiting for this, and the median
+            # plus the hysteresis already refuse a single bad frame.
+            self.on = True
+            self._off_since_ms = None
+        elif self.on:
+            # Leaving is not. A pose that blinks off for a frame or two must not
+            # close the switcher the user is holding; only a sustained release
+            # commits.
+            if self._off_since_ms is None:
+                self._off_since_ms = now_ms
+            if now_ms - self._off_since_ms >= self.off_ms:
+                self.on = False
+                self._off_since_ms = None
+        else:
+            self._off_since_ms = None
+        return self.on
 
 
 def pose_metrics(
@@ -752,11 +1718,10 @@ def pointer_anchor(hand: Sequence[object]) -> Point | None:
     The raw value is returned; the gain and the calibrated centre are applied by
     `pointer_position`, so this stays a pure measurement.
     """
-    points = [_as_point(p) for p in hand]
-    if len(points) <= max(HAND_INDEX_MCP, HAND_PINKY_MCP):
+    if len(hand) <= max(HAND_INDEX_MCP, HAND_PINKY_MCP):
         return None
-    index = points[HAND_INDEX_MCP]
-    pinky = points[HAND_PINKY_MCP]
+    index = _as_point(hand[HAND_INDEX_MCP])
+    pinky = _as_point(hand[HAND_PINKY_MCP])
     return Point((index.x + pinky.x) / 2.0, (index.y + pinky.y) / 2.0)
 
 
@@ -823,6 +1788,40 @@ def palm_normal(world_hand: Sequence[object]) -> Point | None:
     """The outward palm normal, or None when the landmarks are unusable."""
     frame = palm_frame(world_hand)
     return None if frame is None else frame[2]
+
+
+def palm_camera_dot(world_hand: Sequence[object]) -> float:
+    """How directly the palm faces the camera, in [-1, +1].
+
+    +1  = palm directly faces the camera (e.g. 'stop' hand, or mouse grip
+          with the hand raised toward the screen).
+    0   = palm is edge-on (sideways).
+    -1  = back of hand faces the camera (palm faces the user's own face).
+
+    This is the raw z-component of the palm normal *before* the sign-flip
+    that `palm_frame` applies.  `palm_normal` always produces z ≤ 0 because
+    it forces the vector to point at the camera; that makes it useless for
+    telling «palm toward camera» from «back of hand toward camera».
+
+    The raw cross-product sign carries the information:
+      negative z  →  palm faces the camera  (what we want for gesture mode)
+      positive z  →  back of hand faces the camera (resting, or palm inward)
+
+    Returns 0.0 when world data is insufficient.
+    """
+    pts = [_as_point(p) for p in world_hand]
+    needed = max(HAND_WRIST, HAND_INDEX_MCP, HAND_PINKY_MCP)
+    if len(pts) <= needed:
+        return 0.0
+    wrist = pts[HAND_WRIST]
+    index = pts[HAND_INDEX_MCP]
+    pinky = pts[HAND_PINKY_MCP]
+    u = _sub(index, wrist)
+    v = _sub(pinky, wrist)
+    raw = _cross(u, v)
+    n = _normalise(raw)
+    # Return the raw z — positive means palm faces camera (empirically confirmed).
+    return 0.0 if n is None else n.z
 
 
 @dataclass(frozen=True)
@@ -986,7 +1985,134 @@ def swap_handedness(labels: Sequence[str]) -> list[str]:
     return swapped
 
 
-def pick_hand_index(labels: Sequence[str], prefer: str = "Right") -> int | None:
+# Two detections closer together than this are the same object seen twice.
+# The palm detector does this to big flat things - a phone, a tablet, a book - and
+# the duplicate lands within a hundredth of the original:
+#
+#   hand pick: chose None of 2 ([0] Left 1.00 at=0.03,0.62 [1] Left 1.00 at=0.03,0.64)
+#
+# Same value as `HANDS_OVERLAP_DISTANCE`, for the same reason.
+SAME_HAND_DISTANCE = 0.06
+
+
+def dedupe_hands(
+    anchors: Sequence[Sequence[float] | None],
+    scores: Sequence[float] | None = None,
+    distance: float = SAME_HAND_DISTANCE,
+) -> list[int]:
+    """Indices of the detections that are distinct objects.
+
+    "It doesn't work when I have something on my hand. It gets confused." A held
+    object makes the detector report the hand and the object - or the object twice -
+    as separate hands, which spends the detection budget and leaves two labels that
+    disagree with each other. Collapsing them to one detection first means the rest
+    of the pipeline sees one hand where there is one hand.
+
+    The survivor of a merged pair is the one with the higher score, so a real hand
+    and its reflection in a phone screen resolve to the hand.
+    """
+    keep: list[int] = []
+    for index, anchor in enumerate(anchors):
+        if anchor is None:
+            keep.append(index)
+            continue
+        duplicate_of: int | None = None
+        for position, kept in enumerate(keep):
+            other = anchors[kept]
+            if other is None:
+                continue
+            distance_apart = ((anchor[0] - other[0]) ** 2 + (anchor[1] - other[1]) ** 2) ** 0.5
+            if distance_apart <= distance:
+                duplicate_of = position
+                break
+        if duplicate_of is None:
+            keep.append(index)
+            continue
+        if scores is not None and len(scores) > index:
+            other_score = scores[keep[duplicate_of]] if keep[duplicate_of] < len(scores) else 0.0
+            if scores[index] > other_score:
+                keep[duplicate_of] = index
+    return keep
+
+
+def choose_hand(
+    labels: Sequence[str],
+    prefer: str = "Right",
+    anchors: Sequence[Sequence[float] | None] | None = None,
+    near: Sequence[float] | None = None,
+    scores: Sequence[float] | None = None,
+    max_jump: float = 0.25,
+) -> tuple[int | None, str]:
+    """`pick_hand_index`, plus which rule decided. See that function.
+
+    The "why" exists for the log: when a phone and a hand both claim the label,
+    the only way to tell a fix from a lucky guess is to see which rule fired.
+    """
+    if not labels:
+        return None, "no hands"
+    want = (prefer or "Right").strip().lower()
+    candidates = [
+        index for index, label in enumerate(labels) if str(label).strip().lower() == want
+    ]
+    if not candidates:
+        # No hand carries the label. That used to mean "no cursor", and a label
+        # is exactly what a held object confuses - a phone produces two detections
+        # whose labels disagree, and a hand that was driving the cursor one frame
+        # ago can come back labelled the other way. The hand that *was* the cursor
+        # is still the cursor: same place, next frame, nothing about it changed but
+        # a classifier's opinion.
+        #
+        # The radius is half a hand's frame travel, so an unrelated hand that
+        # happens to be near the last cursor position cannot take over, and with no
+        # history at all (`near` is None) the rule cannot fire - a lone left hand
+        # still never starts moving the pointer.
+        if anchors is not None and near is not None and len(anchors) == len(labels):
+            # Never keep the *other* hand. The fallback exists for a missing or
+            # confused label on the hand that was already the cursor (a phone in
+            # the hand makes MediaPipe omit it), not for turning the left hand
+            # into the right one. Reported: "Left hand grab should move between
+            # desktops but it grabs windows, which is the right hand fist's job."
+            other = "left" if want == "right" else "right" if want == "left" else ""
+            for index, anchor in enumerate(anchors):
+                if not anchor:
+                    continue
+                label = str(labels[index]).strip().lower()
+                if other and label == other:
+                    continue
+                distance = ((anchor[0] - near[0]) ** 2 + (anchor[1] - near[1]) ** 2) ** 0.5
+                if distance <= max_jump * 0.5:
+                    return index, "kept"
+        return None, "no preferred label"
+    if len(candidates) == 1:
+        return candidates[0], "only"
+    if anchors is not None and near is not None and len(anchors) == len(labels):
+        best: tuple[float, int] | None = None
+        for index in candidates:
+            anchor = anchors[index]
+            if not anchor:
+                continue
+            distance = ((anchor[0] - near[0]) ** 2 + (anchor[1] - near[1]) ** 2) ** 0.5
+            if distance > max_jump:
+                continue
+            if best is None or distance < best[0]:
+                best = (distance, index)
+        if best is not None:
+            return best[1], "continuity"
+    if scores is not None and len(scores) == len(labels):
+        scored = [(scores[index], index) for index in candidates]
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return scored[0][1], "score"
+    return candidates[0], "first"
+
+
+def pick_hand_index(
+    labels: Sequence[str],
+    prefer: str = "Right",
+    anchors: Sequence[Sequence[float] | None] | None = None,
+    near: Sequence[float] | None = None,
+    scores: Sequence[float] | None = None,
+    max_jump: float = 0.25,
+) -> int | None:
     """Which detected hand should drive the cursor.
 
     Only the requested hand may drive the pointer. The pointer is bound to the
@@ -999,14 +2125,33 @@ def pick_hand_index(labels: Sequence[str], prefer: str = "Right") -> int | None:
 
     `prefer` is the handedness label MediaPipe reported, compared
     case-insensitively.
+
+    *Two* hands can both claim the label, and picking the first was wrong:
+
+        "I tried holding a phone on my left hand and move my right hand to move
+         the mouse pointer. But it didn't work. Only when I put down my phone, the
+         mouse pointer moves."
+
+    A phone is a large, flat, roughly rectangular object and the palm detector
+    sometimes reports it as a hand - occasionally *twice*, once for each end. When
+    that happens the phone takes the slot the cursor hand would have used, the
+    label it is given is arbitrary, and the cursor sits on the phone while the real
+    hand moves.
+
+    So the choice among candidates is made on evidence rather than on order:
+    first the hand that continues the one already being tracked (its anchor is
+    within `max_jump` of `near`, the last anchor the cursor used), then the
+    highest handedness score. `anchors`, `near` and `scores` are all optional, so a
+    caller with only labels still gets the old behaviour.
     """
-    if not labels:
-        return None
-    want = (prefer or "Right").strip().lower()
-    for index, label in enumerate(labels):
-        if str(label).strip().lower() == want:
-            return index
-    return None
+    return choose_hand(
+        labels,
+        prefer=prefer,
+        anchors=anchors,
+        near=near,
+        scores=scores,
+        max_jump=max_jump,
+    )[0]
 
 
 class PointerSmoother:
@@ -1028,11 +2173,19 @@ class PointerSmoother:
 
     def __init__(
         self,
-        alpha: float = POINTER_SMOOTHING,
+        alpha: float | None = None,
         max_jump: float = POINTER_MAX_JUMP,
         max_gap_ms: int = 250,
+        alpha_slow: float = POINTER_SMOOTHING_SLOW,
+        alpha_fast: float = POINTER_SMOOTHING_FAST,
     ) -> None:
-        self.alpha = max(0.05, min(1.0, alpha))
+        # An explicit `alpha` means "smooth exactly this much", which is what the
+        # tests and any deliberate override want. With no alpha the filter adapts
+        # to the hand's own speed: heavy while aiming, light while travelling.
+        self.adaptive = alpha is None
+        self.alpha = POINTER_SMOOTHING if alpha is None else max(0.05, min(1.0, alpha))
+        self.alpha_slow = max(0.05, min(1.0, min(alpha_slow, alpha_fast)))
+        self.alpha_fast = max(self.alpha_slow, min(1.0, max(alpha_slow, alpha_fast)))
         self.max_jump = max_jump
         self.max_gap_ms = max_gap_ms
         self.value: tuple[float, float] | None = None
@@ -1070,15 +2223,39 @@ class PointerSmoother:
 
         # Reject a physically impossible jump. A hand cannot cross a third of the
         # screen between two frames; a landmark glitch can.
-        if ((bx - ax) ** 2 + (by - ay) ** 2) ** 0.5 > self.max_jump:
+        #
+        # The allowance scales with the real gap between samples, because the
+        # stream is the landmarker's rate and that is 10-27 Hz, not 30: at 10 Hz
+        # a deliberate sweep covers half a screen between samples and was being
+        # discarded, which froze the cursor mid-sweep. The absolute ceiling is
+        # what still catches a teleport, which is a jump of more than a screen in
+        # one sample whatever the gap was.
+        travel = ((bx - ax) ** 2 + (by - ay) ** 2) ** 0.5
+        allowance = self.max_jump
+        if gap is not None:
+            allowance = self.max_jump * min(max(gap, 1.0) / POINTER_JUMP_REFERENCE_MS, POINTER_JUMP_GAP_SCALE)
+        if travel > allowance or travel > POINTER_MAX_JUMP_ABSOLUTE:
             return self.value
+
+        # How fast the hand is going, in screen-fractions per 33 ms frame, so the
+        # choice does not depend on the frame rate.
+        per_frame = travel if gap is None else travel * (1000.0 / 30.0) / max(gap, 1.0)
+        alpha = self.alpha
+        if self.adaptive:
+            span = max(POINTER_FAST_SPEED - POINTER_SLOW_SPEED, 1e-6)
+            t = (per_frame - POINTER_SLOW_SPEED) / span
+            t = max(0.0, min(1.0, t))
+            # A slight curve rather than a straight line: the middle of the range
+            # should already feel responsive, leaving the heavy end for genuinely
+            # still hands.
+            alpha = self.alpha_slow + (self.alpha_fast - self.alpha_slow) * (t ** 0.7)
 
         # Time-based easing: the same feel regardless of frame rate.
         if gap is None:
-            factor = self.alpha
+            factor = alpha
         else:
             # alpha is defined for a 30 fps frame; scale it by elapsed time.
-            factor = 1.0 - (1.0 - self.alpha) ** (max(gap, 1) / (1000.0 / 30.0))
+            factor = 1.0 - (1.0 - alpha) ** (max(gap, 1) / (1000.0 / 30.0))
 
         self.value = (ax + (bx - ax) * factor, ay + (by - ay) * factor)
         self._last_ms = now_ms
@@ -1165,7 +2342,9 @@ def detect_pointer(
     # also releases any pinch that was already held instead of clicking on the way.
     # This must test the *non-index* fingers: pinching curls the index by
     # definition, and averaging it in made a natural pinch look like a fist.
-    if fist_pose(hand, fist_curl_threshold, world_hand=world_hand):
+    if fist_pose(hand, fist_curl_threshold, world_hand=world_hand) or (
+        fist_curl_threshold < FIST_CURL_THRESHOLD and balled_fist(hand, world_hand)
+    ):
         return PointerReading(position[0], position[1], False, distance, True, confidence, "fist")
 
     # Hysteresis: which threshold applies depends on the current state.

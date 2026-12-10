@@ -380,6 +380,62 @@ try {
     currentCode = fresh;
   });
 
+  let second;
+  await test('a second receiver can join the same session', async () => {
+    second = new Client(`ws://${BASE}/ws`);
+    await second.open;
+    second.send({
+      t: 'receiver.hello',
+      device: { id: 'r-second', role: 'receiver', name: 'Second laptop', kind: 'browser' },
+      code: currentCode,
+    });
+    const welcome = await second.next();
+    assert.equal(welcome.t, 'server.welcome');
+    assert.equal(welcome.session.receivers.length, 2);
+    await desktop.until((m) => m.t === 'server.receiver.joined' && m.receiver.id === 'r-second');
+    const rotated = await desktop.until((m) => m.t === 'server.pairing');
+    currentCode = rotated.pairing.code;
+  });
+
+  await test('a third device is refused with session-full', async () => {
+    const third = new Client(`ws://${BASE}/ws`);
+    await third.open;
+    third.send({
+      t: 'receiver.hello',
+      device: { id: 'r-third', role: 'receiver', name: 'Third screen', kind: 'browser' },
+      code: currentCode,
+    });
+    const res = await third.until((m) => m.t === 'server.error' || m.t === 'server.welcome');
+    assert.equal(res.t, 'server.error');
+    assert.equal(res.code, 'session-full');
+    third.close();
+  });
+
+  await test('signalling offers are routed to the chosen receiver only', async () => {
+    desktop.send({
+      t: 'desktop.offer',
+      panelId: 'p-second',
+      deviceId: 'r-second',
+      offer: { kind: 'offer', sdp: 'v=0 second-offer' },
+    });
+    const got = await second.until((m) => m.t === 'server.offer');
+    assert.equal(got.panelId, 'p-second');
+    assert.equal(got.offer.sdp, 'v=0 second-offer');
+
+    // The first receiver must not also be asked to decode the same stream.
+    await delay(120);
+    assert.ok(
+      !receiver.queue.some((m) => m.t === 'server.offer' && m.panelId === 'p-second'),
+      'a targeted offer must not be broadcast to the other device',
+    );
+  });
+
+  await test('closing the second receiver leaves the first connected', async () => {
+    second.close();
+    const left = await desktop.until((m) => m.t === 'server.receiver.left');
+    assert.equal(left.receiverId, 'r-second');
+  });
+
   await test('revoking a receiver closes its socket and notifies the desktop', async () => {
     desktop.send({ t: 'desktop.device.revoke', receiverId: 'r-good' });
     const err = await receiver.until((m) => m.t === 'server.error');

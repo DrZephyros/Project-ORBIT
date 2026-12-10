@@ -6,6 +6,11 @@ import { receiverScheme } from './config.js';
 export const PAIRING_TTL_MS = 5 * 60 * 1000;
 export const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 export const RECEIVER_IDLE_MS = 90 * 1000;
+/**
+ * Two receivers, not more. Each one is a separate capture/encode/network
+ * stream, and a third screen makes every pointer frame later for all of them.
+ */
+export const MAX_RECEIVERS = 2;
 
 export interface ReceiverSlot {
   record: ReceiverRecord;
@@ -123,7 +128,7 @@ export class ManagedSession {
     code: string,
     socketId: string,
     origin: string,
-  ): { ok: true; receiver: ReceiverRecord; nextPairing: PairingCode | null } | { ok: false; reason: 'expired' | 'mismatch' | 'locked' | 'no-code' } {
+  ): { ok: true; receiver: ReceiverRecord; nextPairing: PairingCode | null } | { ok: false; reason: 'expired' | 'mismatch' | 'locked' | 'no-code' | 'full' } {
     // Reconnect path. A paired receiver that loses Wi-Fi has no pairing code
     // to offer any more — the code is single-use and rotated on join. Its
     // device id is the bearer token instead (a random UUID kept in local
@@ -160,6 +165,11 @@ export class ManagedSession {
 
     // Reconnect case: same device id replaces its old socket instead of duplicating.
     const existing = this.receivers.findIndex((r) => r.record.id === record.id);
+    // A brand new device beyond the two live slots is refused. A reconnect of a
+    // device that is already known is not a third device.
+    if (existing < 0 && this.receivers.length >= MAX_RECEIVERS) {
+      return { ok: false, reason: 'full' };
+    }
     if (existing >= 0) this.receivers.splice(existing, 1);
     this.receivers.push({ record, socketId, joinCodeUsed: code });
 

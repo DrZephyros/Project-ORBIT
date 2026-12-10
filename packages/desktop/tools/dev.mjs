@@ -20,6 +20,9 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 
+// Electron runs as plain Node when this is set, and the app then fails to start.
+delete process.env.ELECTRON_RUN_AS_NODE;
+
 const here = resolve(fileURLToPath(new URL('.', import.meta.url)));
 const pkgDir = resolve(here, '..');
 const electronBin = join(pkgDir, '..', '..', 'node_modules', '.bin', 'electron');
@@ -42,12 +45,17 @@ function portBusy(port) {
       if (hosts.length === 0) return done(false);
       const [host, ...rest] = hosts;
       const server = net.createServer();
-      server.once('error', () => done(true));
+      server.once('error', (error) => {
+        // Only a port that is actually taken counts as busy. On a machine with
+        // IPv6 disabled every `::` bind fails with EAFNOSUPPORT, and resolving
+        // any error as busy made every port look taken.
+        done(error.code === 'EADDRINUSE');
+      });
       server.once('listening', () => server.close(() => probe(rest)));
       try {
         server.listen({ port, host, exclusive: true, ipv6Only: false });
       } catch {
-        done(true);
+        done(false);
       }
     };
     probe(['0.0.0.0', '::']);

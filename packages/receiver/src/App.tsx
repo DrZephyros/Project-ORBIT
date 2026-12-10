@@ -161,11 +161,10 @@ export function App() {
     onDown: localDown,
     onUp: localUp,
     onPointer: (position) => {
-      // Both: the position drives the real cursor on the laptop, and the dot is
-      // still drawn here. The dot is not a substitute for the real cursor any
-      // more - it is the low-latency copy of it. A captured window does not
-      // include the Windows pointer, and the video is a round trip behind the
-      // hand, so without the dot the user would be aiming blind for ~100 ms.
+      // The position drives the real cursor on the laptop. The dot is only the
+      // low-latency copy for ORBIT's own UI; `.is-remote-window` hides it once a
+      // transferred window is on screen, because that window already shows the
+      // real Windows pointer and two pointers read as a glitch.
       if (position) sendRemotePointer('move', position.x, position.y);
       setCursor(position ? position.x : null, position?.y);
     },
@@ -476,15 +475,7 @@ export function App() {
   return (
     <>
       {idle ? (
-        <>
-          <StandbyScreen state={link.state} session={link.session} />
-          {carried ? (
-            <div className="carried-preview" role="status">
-              <span className="carried-label">Release to send</span>
-              <span className="carried-title">{carried.title}</span>
-            </div>
-          ) : null}
-        </>
+        <StandbyScreen state={link.state} session={link.session} />
       ) : (
         <Workspace
           state={link.state}
@@ -505,8 +496,40 @@ export function App() {
         />
       )}
 
-      {/* Always mounted: its transform is written from the tracking loop. */}
-      <div ref={cursorEl} className="hand-cursor" aria-hidden="true" />
+      {/* The carry prompt belongs above either surface: the first window is
+          carried into the idle screen, later ones over an existing workspace. */}
+      {carried ? (
+        <div className="carried-preview" role="status" aria-live="assertive">
+          <div className="carried-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"
+              strokeLinecap="round" strokeLinejoin="round">
+              <path d="M9 11V5.6a1.5 1.5 0 0 1 3 0V11" />
+              <path d="M12 11V4.6a1.5 1.5 0 0 1 3 0V11" />
+              <path d="M15 11V6.6a1.5 1.5 0 0 1 3 0V13" />
+              <path d="M9 11V8.6a1.5 1.5 0 0 0-3 0V14a6 6 0 0 0 6 6h1a6 6 0 0 0 6-6v-1" />
+            </svg>
+          </div>
+          <div className="carried-copy">
+            <span className="carried-kicker">Ready to transfer</span>
+            <span className="carried-title" title={carried.title}>
+              {carried.title}
+            </span>
+            <span className="carried-hint">
+              Open your hand while looking here to send this window to the iPad
+            </span>
+          </div>
+          <span className="carried-scan" aria-hidden="true" />
+        </div>
+      ) : null}
+
+      {/* Always mounted: its transform is written from the tracking loop. Hidden
+          while a real transferred window is on screen - that window already has
+          the real Windows pointer over it, and the extra blue dot is noise. */}
+      <div
+        ref={cursorEl}
+        className={`hand-cursor${remoteWindow ? ' is-remote-window' : ''}`}
+        aria-hidden="true"
+      />
 
       <RemoteKeyboard panelId={remoteWindow} link={link} />
 

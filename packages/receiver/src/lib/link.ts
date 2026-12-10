@@ -144,7 +144,7 @@ export function renameDevice(name: string): void {
 function defaultName(kind: DeviceInfo['kind']): string {
   if (kind === 'ipad') return 'iPad';
   if (kind === 'tv') return 'TV';
-  return 'Browser';
+  return 'Laptop';
 }
 
 export function detectKind(): DeviceInfo['kind'] {

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { SharedProps } from '../App.js';
+import { BootOrbit, CameraBoot } from '../components/BootOrbit.js';
 import { api, on, type GazeTarget, type GestureStatus } from '../env.js';
 
 /**
@@ -52,6 +53,37 @@ interface Label {
  */
 function identify(status: GestureStatus): Label[] {
   const labels: Label[] = [];
+
+  // The pause toggle is a gesture in its own right, so it is reported before the
+  // hand/face checks: a paused service must still say why nothing is happening.
+  const peaceProgress = status.peaceProgress ?? 0;
+  if (status.paused) {
+    labels.push({
+      text: 'GESTURES OFF — still tracking; hold the peace sign again to re-enable',
+      tone: 'danger',
+    });
+  }
+  if (peaceProgress > 0) {
+    const pct = Math.round(peaceProgress * 100);
+    labels.push({
+      text: `Peace sign ${pct}% — turning gestures ${status.paused ? 'on' : 'off'}`,
+      tone: 'warn',
+    });
+  }
+
+  // The left hand's own gestures, reported before the right-hand checks: they
+  // work with no right hand in frame at all, and until now nothing on this page
+  // said whether the pose had been recognised.
+  if (status.leftThreePinch) {
+    labels.push({
+      // The shell draws the switcher as a grid once five or more windows are
+      // open, so the gesture has both axes now.
+      text: 'Window switcher — slide to move, up/down for rows, release to switch',
+      tone: 'accent',
+    });
+  } else if (status.leftFist) {
+    labels.push({ text: 'Left fist — slide sideways to change desktop', tone: 'accent' });
+  }
 
   if (!status.handVisible && !status.faceVisible) {
     labels.push({ text: 'No hand or face', tone: 'plain' });
@@ -106,19 +138,45 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
   const [lastEvent, setLastEvent] = useState<{ kind: string; message: string } | null>(null);
   const [restarting, setRestarting] = useState(false);
   const [restartNote, setRestartNote] = useState<string | null>(null);
-  const [calibrating, setCalibrating] = useState(false);
   const [gazeNote, setGazeNote] = useState<string | null>(null);
 
-  const systemPointer = state.systemPointer;
-  const setSystemPointer = async (next: boolean): Promise<void> => {
-    // Apply immediately so the overlay/cursor switches without waiting for the
-    // store round-trip; revert if the write fails.
-    setState((s) => ({ ...s, systemPointer: next }));
+  /**
+   * Start or stop the camera service itself.
+   *
+   * "Enable tracking" is the outer switch: with it off the Python service is not
+   * running at all, so the webcam is released and nothing is detected. Gestures
+   * are the inner switch (`armed`), which is what a held peace sign flips.
+   * Keeping them separate is what lets "it still tracks but the hand does
+   * nothing" be a real state rather than a description.
+   */
+  const tracking = state.gestureTrackingEnabled;
+  const [togglingTracking, setTogglingTracking] = useState(false);
+  const setTracking = async (next: boolean): Promise<void> => {
+    setTogglingTracking(true);
+    setGazeNote(null);
+    // Optimistic, so the box answers the click before the service has started.
+    setState((s) => ({ ...s, gestureTrackingEnabled: next }));
     try {
-      await api().setPrefs({ systemPointer: next });
+      await api().setPrefs({ gestureTrackingEnabled: next });
+      if (next) {
+        const result = await api().gestureStart();
+        if (!result.ok) {
+          // Keep the preference on. Turning it off here wrote a permanent
+          // `false` to disk on a transient failure (camera held by another app,
+          // port not released yet), so the next launch skipped the camera and
+          // the switch could not recover while the old process still held it.
+          // The service has its own busy retries; the error is shown and the
+          // user can press Retry camera.
+          setGazeNote(result.message);
+        }
+      } else {
+        await api().gestureStop();
+      }
     } catch {
-      setState((s) => ({ ...s, systemPointer: !next }));
-      setGazeNote('Could not save the pointer setting.');
+      setState((s) => ({ ...s, gestureTrackingEnabled: !next }));
+      setGazeNote('Could not change tracking.');
+    } finally {
+      setTogglingTracking(false);
     }
   };
 
@@ -137,15 +195,20 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
   const setArmed = async (next: boolean): Promise<void> => {
     setArming(true);
     setGazeNote(null);
+    // Optimistic: the Calibrate dialog closes straight after a disarm, and the
+    // next click must not still see the old `armed: true` status and refuse.
+    setStatus((s) => (s ? { ...s, armed: next } : s));
     try {
       const result = next ? await api().gestureArm() : await api().gestureDisarm();
       if (!result.ok) {
+        setStatus((s) => (s ? { ...s, armed: !next } : s));
         setGazeNote(result.message);
         return;
       }
       // The main process persists the preference alongside the arm/disarm, so
       // there is nothing else to write here.
     } catch {
+      setStatus((s) => (s ? { ...s, armed: !next } : s));
       setGazeNote('Could not change hand-control arming.');
     } finally {
       setArming(false);
@@ -156,6 +219,7 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
   // but we also mirror it into a ref so the draw loop always paints the newest
   // frame without re-subscribing the animation.
   const statusRef = useRef<GestureStatus | null>(null);
+  const lastScrollEventAt = useRef(0);
 
   useEffect(() => {
     const offs = [
@@ -164,6 +228,11 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
         setStatus(next);
       }),
       on('orbit:ev-gesture-event', (event) => {
+        if (event.kind === 'pointer.scroll') {
+          const now = performance.now();
+          if (now - lastScrollEventAt.current < 100) return;
+          lastScrollEventAt.current = now;
+        }
         setLastEvent({ kind: event.kind, message: event.message });
       }),
     ];
@@ -214,30 +283,6 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
     if (restarting && camera !== 'starting') setRestarting(false);
   }, [camera, restarting]);
 
-  // Calibration is applied to the *latest frame* the service saw, so pressing
-  // the button captures whatever pose the hand is in at that moment. The result
-  // comes back as an event, not as the return value, so the busy state clears on
-  // the event or after a short timeout.
-  const calibrateAim = async (): Promise<void> => {
-    setCalibrating(true);
-    try {
-      const result = await api().gestureCalibrate();
-      if (!result.ok) setRestartNote(result.message);
-    } catch {
-      setRestartNote('Could not send the calibration request.');
-    }
-  };
-
-  useEffect(() => {
-    if (!calibrating) return;
-    const timer = setTimeout(() => setCalibrating(false), 1200);
-    return () => clearTimeout(timer);
-  }, [calibrating]);
-
-  useEffect(() => {
-    if (calibrating && lastEvent?.kind.startsWith('pointer.calibrate')) setCalibrating(false);
-  }, [lastEvent, calibrating]);
-
   const calibrateGaze = async (target: GazeTarget): Promise<void> => {
     setGazeNote(null);
     try {
@@ -247,15 +292,6 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
       setGazeNote('Could not send the gaze calibration request.');
     }
   };
-
-  // Surface the service's own explanation for a failed capture: two anchors
-  // that are too close together cannot separate the screens, and silently
-  // ignoring that would leave gaze routing looking broken.
-  useEffect(() => {
-    if (lastEvent?.kind.startsWith('gaze.calibrate')) {
-      setGazeNote(lastEvent.message);
-    }
-  }, [lastEvent]);
 
   // ---------------------------------------------------------------------
   // Canvas: draw the landmark skeleton from the coordinate stream.
@@ -401,10 +437,6 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
       // The follow line: palm to cursor. It ends *exactly* at the pointer,
       // because both are drawn from the same value — the line is the
       // explanation of the dot, not a separate estimate.
-      //
-      // The cursor is the palm's position scaled up around the calibrated
-      // centre, so this line shows how far the hand has been amplified. It is
-      // not an aim ray; the palm's normal no longer drives anything.
       if (current.pointer) {
         const [x, y] = current.pointer;
         const cursorX = ox + x * rw * scale;
@@ -439,36 +471,35 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
   }, []);
 
   const labels = status ? identify(status) : [];
+
   const ready = status !== null;
   // The camera no longer waits for an iPad: it starts with the app. `camera` is
   // the real service state, so the empty preview explains itself honestly.
   const cameraLive = camera === 'live';
+  const cameraBooting = camera === 'starting';
 
   return (
     <>
       <div className="page-head">
         <div>
           <h1>Gestures</h1>
-          <p>
-            Live camera preview with joint mapping. The skeleton is drawn from landmark coordinates
-            computed on this laptop — no video and no frames are sent anywhere.
-          </p>
+          <p>Live skeleton preview · computed on this laptop · video never leaves this machine.</p>
         </div>
         <div className="actions">
-          <span className={`badge ${ready ? 'accent' : 'warn'}`}>{ready ? 'Tracking' : 'No data'}</span>
+          <span className={`badge ${ready ? 'accent' : 'warn'}`}>
+            {ready
+              ? status?.armed
+                ? 'Tracking · gestures on'
+                : 'Tracking · gestures off'
+              : camera === 'starting'
+                ? 'Camera starting…'
+                : 'No data'}
+          </span>
           {status?.gaze?.target ? (
             <span className="badge accent" title="Which screen the head is turned to.">
               {status.gaze.target === 'tablet' ? 'Eyes: iPad' : 'Eyes: laptop'}
             </span>
           ) : null}
-          <button
-            className="btn btn-ghost"
-            onClick={() => void calibrateAim()}
-            disabled={calibrating || !ready}
-            title="Hold your hand where you want the middle of the screen to be, then press this. That hand position becomes dead centre."
-          >
-            {calibrating ? 'Centring…' : 'Centre cursor'}
-          </button>
           <button
             className="btn btn-ghost"
             onClick={() => void calibrateGaze('laptop')}
@@ -488,10 +519,16 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
           <button
             className="btn btn-ghost"
             onClick={() => void restartCamera()}
-            disabled={restarting}
+            disabled={restarting || cameraBooting}
             title="Stop and start the camera service again — use this after a failed start or if another app was holding the webcam"
           >
-            {restarting ? 'Restarting…' : 'Restart camera'}
+            {restarting || cameraBooting ? (
+              <>
+                <BootOrbit label="Starting the camera" /> Starting…
+              </>
+            ) : (
+              'Restart camera'
+            )}
           </button>
           <button
             className="btn btn-ghost"
@@ -503,6 +540,27 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
         </div>
       </div>
 
+      {/*
+        Two switches, in the order they matter: does the camera run at all, and
+        does the hand act on what it sees. Holding a peace sign for three seconds
+        unticks the second one from the service side, which is what "disable all
+        gestures but keep tracking" actually is.
+      */}
+      <label className="toggle" style={{ marginBottom: 6 }}>
+        <input
+          type="checkbox"
+          checked={tracking}
+          disabled={togglingTracking}
+          onChange={(e) => void setTracking(e.target.checked)}
+        />
+        Enable tracking — run the camera and draw the skeleton.
+      </label>
+      <p style={{ color: 'var(--text-faint)', fontSize: 12, margin: '0 0 14px' }}>
+        {tracking
+          ? 'The camera service is running. Turning this off releases the webcam completely, so no hand is seen at all.'
+          : 'Tracking is off: no camera, no skeleton, no gestures. Turn it on to see your hand in the preview again.'}
+      </p>
+
       <label className="toggle" style={{ marginBottom: 6 }}>
         <input
           type="checkbox"
@@ -510,27 +568,13 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
           disabled={!cameraLive || arming}
           onChange={(e) => void setArmed(e.target.checked)}
         />
-        Enable hand control — pinch to left-click (hold to drag), raised fist to grab the active window.
+        Enable gestures — pinch to left-click (hold to drag), raised fist to grab, a peace sign
+        (palm at the camera) held three seconds to turn this off.
       </label>
       <p style={{ color: 'var(--text-faint)', fontSize: 12, margin: '0 0 14px' }}>
         {armed
-          ? 'Armed. Pinching presses and holds the left mouse button; a fist held in front grabs the active window. Works with or without an iPad connected.'
-          : 'Disarmed. The hand no longer moves the pointer and pinch-clicks, drags and fist-grabs are off. Tick this box to hand control back.'}
-      </p>
-
-      <label className="toggle" style={{ marginBottom: 6 }}>
-        <input
-          type="checkbox"
-          checked={systemPointer}
-          onChange={(e) => void setSystemPointer(e.target.checked)}
-        />
-        Control the real Windows pointer — the hand moves the system cursor, and a pinch clicks
-        wherever it is, in any app.
-      </label>
-      <p style={{ color: 'var(--text-faint)', fontSize: 12, margin: '0 0 14px' }}>
-        {systemPointer
-          ? 'The in-app overlay is hidden because the real pointer is being driven. The cursor follows the screen your head is turned to.'
-          : 'Overlay mode: the hand cursor is drawn inside ORBIT only. Pinch clicks still work on ORBIT controls, but cannot reach other apps.'}
+          ? 'Gestures are on. Pinching presses and holds the left mouse button; a fist in front grabs the active window; the left fist slides between desktops. Works with or without an iPad.'
+          : 'Gestures are off. Tracking still runs, so the preview and the diagnostics below keep updating, but no pinch, grab or swipe does anything. Hold a peace sign for three seconds to turn them back on.'}
       </p>
 
       {restartNote ? (
@@ -571,6 +615,48 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
         </div>
       ) : null}
 
+      {status && (status.peaceProgress ?? 0) > 0 ? (
+        <div className="banner" style={{ marginBottom: 14, display: 'block' }}>
+          <span>
+            Peace sign held — turning gestures {status.paused ? 'on' : 'off'},{' '}
+            {Math.round((status.peaceProgress ?? 0) * 100)}%
+          </span>
+          <div
+            style={{
+              height: 4,
+              width: '100%',
+              background: 'rgba(255,255,255,0.16)',
+              marginTop: 8,
+              borderRadius: 2,
+              overflow: 'hidden',
+            }}
+            role="progressbar"
+            aria-valuenow={Math.round((status.peaceProgress ?? 0) * 100)}
+            aria-valuemin={0}
+            aria-valuemax={100}
+          >
+            <div
+              style={{
+                height: '100%',
+                width: `${Math.min(100, Math.max(0, (status.peaceProgress ?? 0) * 100))}%`,
+                background: 'var(--accent)',
+                transition: 'width 80ms linear',
+              }}
+            />
+          </div>
+        </div>
+      ) : null}
+
+      {status?.paused && !status.peaceProgress ? (
+        <div className="banner bad" style={{ marginBottom: 14 }}>
+          <span>
+            Gestures are <strong>paused</strong>: the hand still tracks, but no clicks, drags or
+            wheel events are sent. Hold the peace sign for 3 seconds to resume: index and
+            middle up, ring and pinky down, palm towards the camera.
+          </span>
+        </div>
+      ) : null}
+
       <div className="grid-2 gesture-grid">
         <div className="card">
           <h2>
@@ -589,14 +675,18 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
           <div className="gesture-stage">
             <canvas ref={canvasRef} className="gesture-canvas" aria-label="Camera landmark preview" />
             {!ready ? (
-              <div className="gesture-stage-empty">
-                {camera === 'failed'
-                  ? state.error?.message ??
-                    'The camera could not start. Press Restart camera; the reason will be shown here.'
-                  : cameraLive
-                    ? 'Camera is running. Put a hand in view.'
-                    : 'Camera starting…'}
-              </div>
+              camera === 'starting' || camera === 'off' ? (
+                <div className="gesture-stage-empty is-booting">
+                  <CameraBoot />
+                </div>
+              ) : (
+                <div className="gesture-stage-empty">
+                  {camera === 'failed'
+                    ? state.error?.message ??
+                      'The camera could not start. Press Restart camera; the reason will be shown here.'
+                    : 'Camera is running. Put a hand in view.'}
+                </div>
+              )
             ) : null}
           </div>
 
@@ -676,6 +766,97 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
                 <td>Pinch distance</td>
                 <td className="mono">{status?.pinchDistance != null ? status.pinchDistance.toFixed(2) : '—'}</td>
               </tr>
+              {/* The two rows that explain a peace sign that will not fire:
+                  no hand showing a V shape, or the pose seen but not held. */}
+              <tr>
+                <td>Peace pose</td>
+                <td className="mono">
+                  {status
+                    ? status.peaceHand
+                      ? `V sign · ${status.peaceHand.toLowerCase()} hand`
+                      : status.peacePoseOk
+                        ? 'V sign · hand not identified'
+                        : 'no V sign'
+                    : '—'}
+                </td>
+              </tr>
+              {/* Reach is the one number that says *why* a V sign is not being
+                  read: index, middle, ring and pinky, tip-to-wrist in palm
+                  lengths. Two near 1.9 and two near 1.0 is a V sign; anything
+                  else names the finger that disagrees. */}
+              <tr>
+                <td>Peace reach</td>
+                <td className="mono" title="index · middle · ring · pinky, tip-to-wrist in palm lengths">
+                  {status?.peaceReach ? status.peaceReach : '—'}
+                </td>
+              </tr>
+              {/* Orientation is the other half of the pose: the shape alone is
+                  the same from behind and sideways, so a sign has to be presented
+                  with the palm at the camera and the fingers up. */}
+              <tr>
+                <td>Peace facing</td>
+                <td className="mono">
+                  {status && status.peacePalm != null
+                    ? `${Math.abs(status.peacePalm).toFixed(2)} ${Math.abs(status.peacePalm) >= 0.35 ? 'palm at camera' : 'edge-on'}${
+                        status.peaceTilt != null ? ` · ${Math.round(status.peaceTilt)}° from upright` : ''
+                      }`
+                    : '—'}
+                </td>
+              </tr>
+              <tr>
+                <td>Peace hold</td>
+                <td className="mono">
+                  {status
+                    ? `${Math.round((status.peaceProgress ?? 0) * 100)}% · ${status.paused ? 'gestures off' : 'gestures on'}`
+                    : '—'}
+                </td>
+              </tr>
+              {/* A refused sign has two very different causes: the shape (index
+                  and middle up, ring and pinky down) or the presentation (palm at
+                  the camera, upright). The rows above show the numbers; this row
+                  states which gate is refusing, in words. */}
+              <tr>
+                <td>Peace check</td>
+                <td className="mono">
+                  {status?.peaceShapeOk
+                    ? status.peaceBlocked
+                      ? `shape ok, refused: ${status.peaceBlocked}`
+                      : 'shape ok, presented'
+                    : status?.peaceReach
+                      ? 'no V shape in frame'
+                      : '—'}
+                </td>
+              </tr>
+              {/* The left hand drives the desktop swipe and the switcher, and
+                  has no cursor of its own: these rows are its only feedback. */}
+              <tr>
+                <td>Left hand</td>
+                <td className="mono">
+                  {status
+                    ? status.leftThreePinch
+                      ? 'three-finger pinch · switcher open'
+                      : status.leftFist
+                        ? 'fist · desktop swipe'
+                        : 'open'
+                    : '—'}
+                </td>
+              </tr>
+              <tr>
+                <td>Left palm</td>
+                <td className="mono">
+                  {status?.leftPalmDot != null
+                    ? `${status.leftPalmDot.toFixed(2)} · ${status.leftPalmDot < 0 ? 'facing the camera' : 'back towards the camera'}`
+                    : '—'}
+                </td>
+              </tr>
+              <tr>
+                <td>Left → mouth</td>
+                <td className="mono">
+                  {status?.leftDistance != null
+                    ? `${status.leftDistance.toFixed(2)} · ${status.leftInFront ? 'in front' : 'too close to the face'}`
+                    : '—'}
+                </td>
+              </tr>
               <tr>
                 <td>Pointer</td>
                 <td className="mono">
@@ -686,9 +867,9 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
                 </td>
               </tr>
               <tr>
-                <td>System pointer</td>
+                <td>Gestures</td>
                 <td className="mono">
-                  {systemPointer ? 'on · real Windows cursor' : 'off · in-app overlay only'}
+                  {status ? (status.armed ? 'on · acting on the hand' : 'off · tracking only') : '—'}
                 </td>
               </tr>
               <tr>
@@ -702,9 +883,15 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
                 </td>
               </tr>
               <tr>
-                <td>Pointer centre</td>
+                <td>Pointer calibration</td>
                 <td className="mono">
-                  {status ? (status.calibrated ? 'set' : 'not set — press Centre cursor') : '—'}
+                  {status
+                    ? status.calibrating
+                      ? 'calibrating…'
+                      : status.calibrated
+                        ? 'set'
+                        : 'not set — press Calibrate cursor'
+                    : '—'}
                 </td>
               </tr>
               <tr>
@@ -785,6 +972,7 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
           {status?.error ? <div className="banner bad" style={{ marginTop: 14 }}>{status.error}</div> : null}
         </div>
       </div>
+
     </>
   );
 }

@@ -23,6 +23,10 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 
+// Electron runs as plain Node when this is set. Some shells inherit it from the
+// app that started them, which made the desktop app exit with code 1 at once.
+delete process.env.ELECTRON_RUN_AS_NODE;
+
 const root = resolve(fileURLToPath(new URL('.', import.meta.url)), '..');
 const argv = process.argv.slice(2);
 const flags = {
@@ -94,7 +98,16 @@ async function portInUse(port) {
   for (const host of hosts) {
     const busy = await new Promise((resolvePort) => {
       const server = net.createServer();
-      server.once('error', () => resolvePort(true));
+      server.once('error', (error) => {
+        // Only a port that is actually taken counts as busy.
+        //
+        // The error is asynchronous, so the `catch` below never sees it: on a
+        // machine with IPv6 disabled every `::` bind fails with EAFNOSUPPORT,
+        // and resolving *any* error as busy made every port look taken. The
+        // launcher then waited ten seconds for a port to free itself and
+        // exited, so the app could not start at all.
+        resolvePort(error.code === 'EADDRINUSE');
+      });
       server.once('listening', () => server.close(() => resolvePort(false)));
       try {
         server.listen({ port, host, exclusive: true, ipv6Only: false });
@@ -204,6 +217,15 @@ async function pickRendererPort(from = RENDERER_PORT_PREFERRED) {
   }
   return null;
 }
+
+/**
+ * The renderer port this run actually chose.
+ *
+ * Shutdown used to reap `RENDERER_PORT_PREFERRED`, which on a machine where
+ * something else already held 5173 killed a stranger's dev server and left our
+ * own Vite on 5174 running.
+ */
+let chosenRendererPort = RENDERER_PORT_PREFERRED;
 /**
  * Newest modification time anywhere under a directory.
  *
@@ -303,23 +325,38 @@ function findPython() {
   // so a typo surfaces immediately instead of silently using another Python.
   const explicit = process.env.ORBIT_PYTHON;
   const candidates = [
-    explicit,
-    'python',
-    'python3',
-    'py',
-    'C:\\Program Files\\Python310\\python.exe',
+    explicit && { command: explicit, args: [] },
+    { command: 'python', args: [] },
+    { command: 'python3', args: [] },
+    { command: 'py', args: ['-3'] },
+    { command: 'py', args: [] },
+    process.env.VIRTUAL_ENV && { command: join(process.env.VIRTUAL_ENV, 'Scripts', 'python.exe'), args: [] },
+    process.env.CONDA_PREFIX && { command: join(process.env.CONDA_PREFIX, 'python.exe'), args: [] },
+    // The python.org default is a per-user install, which the old hardcoded
+    // `C:\Program Files\Python310` never matched, and a machine may have any
+    // 3.x - so sweep both roots, newest first.
+    ...[process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'Programs', 'Python'), process.env.ProgramFiles ?? 'C:\\Program Files']
+      .filter(Boolean)
+      .flatMap((root) =>
+        Array.from({ length: 8 }, (_, i) => 15 - i).map((minor) => ({
+          command: join(root, `Python3${minor}`, 'python.exe'),
+          args: [],
+        })),
+      ),
   ].filter(Boolean);
 
   const probe = 'import mediapipe, cv2, websockets';
   const tried = [];
 
   for (const candidate of candidates) {
-    if (explicit && candidate !== explicit) break;
-    const result = run(candidate, ['-c', probe], { stdio: 'ignore' });
-    tried.push(candidate);
+    const { command, args } = candidate;
+    if (explicit && command !== explicit) break;
+    if (command.includes('\\') && !existsSync(command)) continue;
+    const result = run(command, [...args, '-c', probe], { stdio: 'ignore' });
+    tried.push(command);
     if (result.status === 0) {
-      const version = run(candidate, ['-c', 'import sys;print(".".join(map(str,sys.version_info[:2])))']);
-      return { path: candidate, version: (version.stdout ?? '').trim() || '?', tried, explicit: Boolean(explicit) };
+      const version = run(command, [...args, '-c', 'import sys;print(".".join(map(str,sys.version_info[:2])))']);
+      return { path: command, version: (version.stdout ?? '').trim() || '?', tried, explicit: Boolean(explicit) };
     }
   }
   return { path: null, version: null, tried, explicit: Boolean(explicit) };
@@ -472,7 +509,7 @@ function shutdown(code = 0) {
   // Belt and braces: anything still holding our ports is an orphan from this
   // run (Electron, Vite, the gesture service), so stop it by PID.
   if (process.platform === 'win32') {
-    for (const port of [SERVER_PORT, HTTP_PORT, RENDERER_PORT_PREFERRED]) {
+    for (const port of [SERVER_PORT, HTTP_PORT, chosenRendererPort]) {
       for (const pid of listeningPids(port)) {
         spawnSync('taskkill', ['/F', '/T', '/PID', pid], {
           stdio: 'ignore',
@@ -576,6 +613,7 @@ async function main() {
     );
     process.exit(1);
   }
+  chosenRendererPort = rendererPort;
   if (rendererPort !== RENDERER_PORT_PREFERRED) {
     done(`${rendererPort}`);
     note(`  ${RENDERER_PORT_PREFERRED} is in use by something else; using ${rendererPort} instead.`);

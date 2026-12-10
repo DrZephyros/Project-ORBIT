@@ -174,9 +174,12 @@ export const log = {
  * A Node timer only runs when the event loop is free. Recording how late it
  * fires turns an invisible freeze into a timestamped line with its duration, so
  * a report of "it froze" can be matched against what was running at that moment.
- * The interval is intentionally short (500 ms) so short stalls are caught too.
+ * The interval is intentionally short (250 ms) so short stalls are caught too,
+ * and the threshold sits just above it: the freeze this was written for was a
+ * 380-525 ms block, which a 750 ms threshold never recorded - so "it froze" had
+ * no evidence in the log at all.
  */
-export function startFreezeWatchdog(intervalMs = 500, thresholdMs = 750): NodeJS.Timeout {
+export function startFreezeWatchdog(intervalMs = 250, thresholdMs = 300): NodeJS.Timeout {
   let expected = performance.now() + intervalMs;
   let lastBeat = Date.now();
   const timer = setInterval(() => {

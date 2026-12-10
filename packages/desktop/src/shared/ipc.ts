@@ -28,6 +28,13 @@ export interface OrbitPrefs {
   voiceProvider: 'groq' | 'local' | 'none';
   retainTranscripts: boolean;
   onboardingComplete: boolean;
+  /**
+   * Run the camera and the landmark tracker. Off means the Python service is not
+   * started at all: no camera, no skeleton. Gestures are a separate switch, so
+   * "track but do not act" is expressible.
+   */
+  gestureTrackingEnabled: boolean;
+  /** Arm gesture control when tracking starts (the Enable gestures box). */
   gestureArmedByDefault: boolean;
   /** Drive the real Windows pointer with the hand, not just an in-app cursor. */
   systemPointer: boolean;
@@ -35,7 +42,7 @@ export interface OrbitPrefs {
 
 export interface DesktopChannel {
   /** Desktop -> main. */
-  requestSources: (options: { thumbnails: boolean }) => Promise<WindowSource[]>;
+  requestSources: (options: { thumbnails?: boolean; fresh?: boolean }) => Promise<WindowSource[]>;
   /** Ask the main process to authorise capture of this source id for the next getDisplayMedia call. */
   grantCapture: (sourceId: string) => Promise<{ ok: boolean; reason?: string }>;
   /**
@@ -47,9 +54,9 @@ export interface DesktopChannel {
   stopSession: () => Promise<void>;
   setActiveSource: (sourceId: string | null) => Promise<void>;
   pushWorkspace: (state: WorkspaceState) => Promise<void>;
-  offer: (panelId: string, sdp: string) => Promise<void>;
-  ice: (panelId: string, candidate: { candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }) => Promise<void>;
-  streamStop: (panelId: string) => Promise<void>;
+  offer: (panelId: string, sdp: string, deviceId?: string) => Promise<void>;
+  ice: (panelId: string, candidate: { candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }, deviceId?: string) => Promise<void>;
+  streamStop: (panelId: string, deviceId?: string) => Promise<void>;
   /**
    * Relay the hand pointer to the receiver(s). `phase` distinguishes a move
    * from a pinch press/hold release; the receiver draws the local cursor and
@@ -103,6 +110,14 @@ export interface DesktopChannel {
 export interface DesktopEvents {
   status: (status: OrbitStatus) => void;
   sources: (catalog: SourceCatalog) => void;
+  /**
+   * The window list the main process re-read on its own.
+   *
+   * Enumerating windows blocks the thread the pointer runs on, so a refresh the
+   * user did not ask for is deferred until the hand is out of the camera and
+   * announced here instead of being awaited by the page that triggered it.
+   */
+  sourceList: (sources: WindowSource[]) => void;
   workspace: (state: WorkspaceState) => void;
   panelSelect: (panelId: string) => void;
   panelClose: (panelId: string) => void;
@@ -158,6 +173,7 @@ export const IPC = {
 export const EV = {
   status: 'orbit:ev-status',
   sources: 'orbit:ev-sources',
+  sourceList: 'orbit:ev-source-list',
   workspace: 'orbit:ev-workspace',
   panelSelect: 'orbit:ev-panel-select',
   panelClose: 'orbit:ev-panel-close',

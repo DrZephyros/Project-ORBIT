@@ -27,6 +27,7 @@ Environment:
 |---|---|---|
 | `ORBIT_GESTURE_PORT` | `8790` | WebSocket port |
 | `ORBIT_CAMERA_INDEX` | `0` | Which camera to open |
+| `ORBIT_POINTER_GAIN` | `0.75` | Cursor sensitivity; higher is faster (e.g. `0.9`) |
 | `ORBIT_GESTURE_DEBUG` | unset | `1` prints every event to stderr |
 
 Normally you do not run this by hand: the Electron app starts and stops it from
@@ -52,17 +53,19 @@ Two gestures, both requiring a **closed hand**. Proximity alone is never enough.
 How the decision is made:
 
 1. **Curl first.** Each finger's tip-to-MCP span is compared with its MCP-to-PIP
-   bone. An open finger reads ~1.9, a closed one under ~0.65; below the **0.55**
-   curl gate nothing happens at all, so reaching past your face does not trigger
-   anything. The measurement uses MediaPipe's **3D world landmarks** when they are
-   available: a projection can make a fully balled, edge-on fist look extended,
-   which is exactly why a real fist was missed. The 2D landmarks remain the
-   fallback. The grab rule requires **middle, ring and pinky** to be closed and
-   ignores the index, because a pinch necessarily curls it. One of those three
-   may read partly open — the pinky often hides behind a balled fist — as long
-   as the other two are strongly closed (curl ≥ 0.80). A pinch cannot reach that
-   bar, so it keeps the click path. A loose cup with a partly extended index is
-   therefore still a grab, not an open hand.
+   bone. An open finger reads ~1.9, a closed one under ~0.65; below the shared
+   **0.65** curl gate nothing happens at all, so reaching past your face does not
+   trigger anything. The measurement uses MediaPipe's **3D world landmarks** when
+   they are available: a projection can make a fully balled, edge-on fist look
+   extended, which is exactly why a real fist was missed. The 2D landmarks remain
+   the fallback. The grab rule requires the **middle** finger to be closed and
+   ignores the index, because a pinch necessarily curls it. The outer two may be
+   loose: a grab-shaped hand measures middle 0.32–0.72 and ring/pinky 0.08–0.56
+   in the live log, so the grab gate is **0.30** with a 0.10 tolerance on the
+   weaker outer finger (or a curled index). The strict gate that keeps a resting
+   hand from acting stays at **0.70**. A pinch cannot reach that bar, so it keeps
+   the click path. A loose cup with a partly extended index is therefore still a
+   grab, not an open hand.
 2. **Then position.** A closed hand is a cup or a fist depending only on how far it
    is from the mouth. The two bands **do not touch**: 0.75 to 1.15 face widths is a
    deliberate dead zone, so the actions cannot flicker into each other.

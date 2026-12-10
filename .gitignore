@@ -15,6 +15,7 @@ packages/desktop/app-dist/
 services/gestures/models/
 # Per-machine: the neutral palm pose depends on this camera and this person.
 services/gestures/calibration.json
+services/gestures/pointer_center.json
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -22,3 +23,7 @@ __pycache__/
 # Agent scratch notes and tool caches - not part of the project.
 .workbuddy-ai/
 .kombai/
+
+# Reports written by tools/*.mjs harnesses (Electron cannot print to stdout).
+*-smoke.json
+*-report.json

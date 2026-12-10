@@ -38,6 +38,7 @@ export function on<K extends keyof EventMap>(channel: K, listener: EventMap[K]):
 
 interface EventMap {
   'orbit:ev-status': (status: OrbitStatus) => void;
+  'orbit:ev-source-list': (sources: unknown) => void;
   'orbit:ev-pairing': (pairing: unknown) => void;
   'orbit:ev-workspace': (state: unknown) => void;
   'orbit:ev-panel-select': (panelId: string) => void;
@@ -93,6 +94,13 @@ export interface GestureStatus {
   rightHand: boolean;
   /** The left hand is closed: it is mid-swipe between screens. */
   leftFist: boolean;
+  /** The left hand's three-finger pinch is held: the window switcher is open. */
+  leftThreePinch?: boolean;
+  leftPalmDot?: number;
+  /** The left hand is clear of the face, so its gestures are live. */
+  leftInFront?: boolean;
+  /** Left hand to mouth distance in face widths; null when unmeasurable. */
+  leftDistance?: number | null;
   /** How far that swipe has travelled, as a fraction of one step (-1..1). */
   deskProgress: number;
   /** Mean brightness of the camera frame the landmarkers just saw (0-255). */
@@ -104,6 +112,8 @@ export interface GestureStatus {
   handLabel: string;
   /** True once a neutral palm pose has been captured, so the aim is offset-free. */
   calibrated: boolean;
+  /** True while the service is sampling a new neutral palm pose. */
+  calibrating?: boolean;
   /** Which screen the head is turned to, and where a release would send a window. */
   gaze: GazeReading | null;
   /**
@@ -131,6 +141,23 @@ export interface GestureStatus {
   frames: number;
   fps: number;
   error: string | null;
+  /**
+   * Actions are suppressed until the peace sign is held for 5 s again. Optional
+   * so a status frame from an older main process still type-checks.
+   */
+  paused?: boolean;
+  /** 0..1 progress of the peace-sign hold that toggles `paused`. */
+  peaceProgress?: number;
+  /** Timestamp (service clock, ms) of the last completed peace-sign hold. */
+  peaceToggle?: number;
+  /** Raw palm-facing value for the best peace-sign candidate (diagnostics). */
+  peacePoseOk?: boolean;
+  peaceHand?: string;
+  peaceReach?: string;
+  peacePalm?: number | null;
+  peaceTilt?: number | null;
+  peaceBlocked?: string;
+  peaceShapeOk?: boolean;
 }
 
 export type GazeTarget = 'laptop' | 'tablet';

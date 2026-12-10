@@ -10,7 +10,14 @@ import { CANVAS } from '../state/workspace.js';
  * is looking at it. The canvas mirrors the workspace, with a laptop-owned panel
  * marked as such, so "what is on the iPad" is always visible at a glance.
  */
-export function WorkspacePage({ state, refreshSources, setActiveSource, returnPanel, stopSession }: SharedProps) {
+export function WorkspacePage({
+  state,
+  refreshSources,
+  setActiveSource,
+  setActiveReceiver,
+  returnPanel,
+  stopSession,
+}: SharedProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const [scale, setScale] = useState(1);
   const connected = (state.session?.receivers.length ?? 0) > 0;
@@ -30,7 +37,10 @@ export function WorkspacePage({ state, refreshSources, setActiveSource, returnPa
   }, []);
 
   useEffect(() => {
-    void refreshSources();
+    // Not a fresh capture: enumerating windows blocks the main thread for up to
+    // half a second, and the main process answers from its cache and refreshes
+    // on its own once the hand is out of the camera.
+    void refreshSources(false);
   }, [refreshSources]);
 
   const active = state.sources.find((s) => s.id === state.activeSourceId);
@@ -41,12 +51,12 @@ export function WorkspacePage({ state, refreshSources, setActiveSource, returnPa
         <div>
           <h1>Workspace</h1>
           <p>
-            Pick the window a grab picks up. Grab with your hand, then open it while looking at the
-            iPad to send the window there. Closing a panel never closes the application.
+            Pick the window a grab picks up. Grab with your hand, then open it while looking at a
+            connected device to send the window there. Closing a panel never closes the application.
           </p>
         </div>
         <div className="actions">
-          <button className="btn btn-ghost" onClick={() => void refreshSources()}>
+          <button className="btn btn-ghost" onClick={() => void refreshSources(true)}>
             Refresh windows
           </button>
           {state.streaming ? (
@@ -57,12 +67,36 @@ export function WorkspacePage({ state, refreshSources, setActiveSource, returnPa
         </div>
       </div>
 
+      {state.session?.receivers.length ? (
+        <div className="card">
+          <h2>
+            Send windows to
+            <span className="sub">
+              {state.session.receivers.length === 1
+                ? 'One device connected'
+                : 'Two devices connected — pick a destination'}
+            </span>
+          </h2>
+          <div className="device-switch" role="group" aria-label="Destination device">
+            {state.session.receivers.map((receiver) => (
+              <button
+                key={receiver.id}
+                className={state.activeReceiverId === receiver.id ? 'is-active' : ''}
+                onClick={() => setActiveReceiver(receiver.id)}
+              >
+                {receiver.kind === 'ipad' ? 'iPad' : 'Laptop'}
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
       <div className="card">
         <h2>
           Grab target
           <span className="sub">
             {!connected
-              ? 'Connect your iPad on the Setup tab'
+              ? 'Connect a device on the Setup tab'
               : active
                 ? `Next grab picks up ${active.name}`
                 : 'No window chosen'}
@@ -99,7 +133,7 @@ export function WorkspacePage({ state, refreshSources, setActiveSource, returnPa
 
       <div className="card">
         <h2>
-          iPad canvas
+          Device canvas
           <span className="sub">
             {state.workspace.panels.length} panel{state.workspace.panels.length === 1 ? '' : 's'} ·{' '}
             {state.workspace.mode === 'arrange' ? 'Arrange mode' : 'Interact mode'}
@@ -153,7 +187,7 @@ export function WorkspacePage({ state, refreshSources, setActiveSource, returnPa
                   </button>
                 </div>
                 <div className="panel-body">
-                  <span>{panel.ownerDeviceId ? 'On the iPad' : 'Held on the laptop'}</span>
+                  <span>{panel.ownerDeviceId ? 'On the connected device' : 'Held on the laptop'}</span>
                   <span style={{ fontSize: 11, opacity: 0.7 }}>
                     {panel.ownerDeviceId
                       ? 'Review locally without duplicating the stream.'

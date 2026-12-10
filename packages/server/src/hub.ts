@@ -154,9 +154,17 @@ export class OrbitHub {
         const result = session.joinReceiver(msg.device, msg.code, client.socketId, client.origin);
         if (!result.ok) {
           const code: ErrorCode =
-            result.reason === 'expired' ? 'code-expired' : result.reason === 'no-code' ? 'no-session' : 'bad-code';
+            result.reason === 'expired'
+              ? 'code-expired'
+              : result.reason === 'no-code'
+                ? 'no-session'
+                : result.reason === 'full'
+                  ? 'session-full'
+                  : 'bad-code';
           const text =
-            result.reason === 'locked'
+            result.reason === 'full'
+              ? 'Two devices are already connected. Disconnect one on the laptop, then try again.'
+              : result.reason === 'locked'
               ? 'Too many attempts. Ask the laptop for a new pairing code.'
               : result.reason === 'expired'
                 ? 'That pairing code expired.'
@@ -243,9 +251,19 @@ export class OrbitHub {
 
         if (msg.t === 'desktop.sources') this.broadcastToReceivers(session, { t: 'server.sources', sources: msg.sources });
         else if (msg.t === 'desktop.workspace') this.broadcastToReceivers(session, { t: 'server.workspace', state: msg.state });
-        else if (msg.t === 'desktop.offer') this.broadcastToReceivers(session, { t: 'server.offer', offer: msg.offer, panelId: msg.panelId });
-        else if (msg.t === 'desktop.ice') this.broadcastToReceivers(session, { t: 'server.ice', candidate: msg.candidate, panelId: msg.panelId });
-        else if (msg.t === 'desktop.stream.stop') this.broadcastToReceivers(session, { t: 'server.stream.stop', panelId: msg.panelId });
+        else if (msg.t === 'desktop.offer') {
+          const out = { t: 'server.offer' as const, offer: msg.offer, panelId: msg.panelId };
+          if (msg.deviceId) this.sendToReceiver(session, msg.deviceId, out);
+          else this.broadcastToReceivers(session, out);
+        } else if (msg.t === 'desktop.ice') {
+          const out = { t: 'server.ice' as const, candidate: msg.candidate, panelId: msg.panelId };
+          if (msg.deviceId) this.sendToReceiver(session, msg.deviceId, out);
+          else this.broadcastToReceivers(session, out);
+        } else if (msg.t === 'desktop.stream.stop') {
+          const out = { t: 'server.stream.stop' as const, panelId: msg.panelId };
+          if (msg.deviceId) this.sendToReceiver(session, msg.deviceId, out);
+          else this.broadcastToReceivers(session, out);
+        }
         else if (msg.t === 'desktop.pointer') this.broadcastToReceivers(session, { t: 'server.pointer', pointer: msg.pointer });
         else if (msg.t === 'desktop.pointer.click') this.broadcastToReceivers(session, { t: 'server.pointer.click', pointer: msg.pointer });
         else if (msg.t === 'desktop.pointer.down') this.broadcastToReceivers(session, { t: 'server.pointer.down', pointer: msg.pointer });

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { SharedProps } from '../App.js';
+import { BootOrbit } from '../components/BootOrbit.js';
 import { api } from '../env.js';
 
 /**
@@ -10,18 +11,22 @@ import { api } from '../env.js';
  * reaches the iPad when a grab is released while looking at it, so connecting
  * lands the iPad on its standby clock rather than pushing content at it.
  */
-export function SetupPage({ state }: SharedProps) {
+export function SetupPage({ state, setActiveReceiver }: SharedProps) {
   const [countdown, setCountdown] = useState(0);
   const [qr, setQr] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
+  /** Which kind of device the user is pairing right now. */
+  const [deviceKind, setDeviceKind] = useState<'ipad' | 'laptop'>('ipad');
   /**
    * The `expiresAt` we have already auto-refreshed, so one dead code is fetched
    * once. Without this the countdown re-renders every second and fires a request
    * per tick.
    */
   const refreshedFor = useRef<number | null>(null);
+  /** One fallback pairing request if the welcome frame never arrives. */
+  const askedForCode = useRef(false);
 
   useEffect(() => {
     if (!state.pairing) {
@@ -57,7 +62,9 @@ export function SetupPage({ state }: SharedProps) {
     };
   }, [state.pairing]);
 
-  const connected = (state.session?.receivers.length ?? 0) > 0;
+  const receivers = state.session?.receivers ?? [];
+  const connected = receivers.length > 0;
+  const isLaptop = deviceKind === 'laptop';
   const certUrl = pairingCertUrl(state.pairing?.url);
   // Derived from the clock, not from `countdown`, which starts at 0 for one
   // render before the first tick and would look like an expired code on mount.
@@ -94,35 +101,97 @@ export function SetupPage({ state }: SharedProps) {
     void requestNewCode();
   }, [expired, state.pairing, requestNewCode]);
 
+  /**
+   * Recover from a missed welcome frame.
+   *
+   * The server pushes a pairing offer on `desktop.hello`, but a reconnect can
+   * land in the narrow window between the socket opening and the welcome being
+   * written. The page then sat on "Code unavailable" forever with a live
+   * server. Ask once when the link is genuinely online and no offer exists.
+   */
+  useEffect(() => {
+    if (state.link !== 'online' || state.pairing || askedForCode.current) return;
+    askedForCode.current = true;
+    const timer = window.setTimeout(() => {
+      void requestNewCode();
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [state.link, state.pairing, requestNewCode]);
+
+  useEffect(() => {
+    if (state.pairing) askedForCode.current = false;
+  }, [state.pairing]);
+
   return (
     <>
       <div className="page-head">
         <div>
-          <h1>Connect your iPad</h1>
+          <h1>{isLaptop ? 'Connect a laptop' : 'Connect your iPad'}</h1>
           <p>
-            Scan the QR code in Safari — it carries the code, so pairing starts on its own. You can
-            also open the address below and type the six digits. The iPad then shows a standby clock
-            until you grab a window and open your hand while looking at it.
+            {isLaptop
+              ? 'Open the address below in a browser on the other laptop, then enter the six-digit code. That tab becomes a second display — no QR scanner needed.'
+              : 'Scan the QR code in Safari — it carries the code, so pairing starts on its own. You can also open the address below and type the six digits. The iPad then shows a standby clock until you grab a window and open your hand while looking at it.'}
           </p>
         </div>
         <div className="actions">
-          <span className={`badge ${connected ? 'accent' : ''}`}>{connected ? 'Connected' : 'Waiting'}</span>
+          <span className={`badge ${connected ? 'accent' : ''}`}>
+            {connected ? `${receivers.length} of 2 connected` : 'Waiting'}
+          </span>
         </div>
       </div>
 
+      <div className="device-switch" role="tablist" aria-label="Device to connect">
+        <button
+          role="tab"
+          aria-selected={deviceKind === 'ipad'}
+          className={deviceKind === 'ipad' ? 'is-active' : ''}
+          onClick={() => setDeviceKind('ipad')}
+        >
+          iPad
+        </button>
+        <button
+          role="tab"
+          aria-selected={deviceKind === 'laptop'}
+          className={deviceKind === 'laptop' ? 'is-active' : ''}
+          onClick={() => setDeviceKind('laptop')}
+        >
+          Laptop
+        </button>
+      </div>
+
+      {state.link !== 'online' ? (
+        <div className="banner" style={{ marginBottom: 14 }}>
+          <BootOrbit label="Connecting to the ORBIT server" />
+          <span style={{ marginLeft: 12 }}>
+            Starting the local ORBIT server and opening the desktop signalling socket…
+          </span>
+        </div>
+      ) : null}
+
       <div className="card">
         <h2>
-          Pairing code
-          <span className="sub">{connected ? 'A receiver is connected' : 'Waiting for a receiver'}</span>
+          {isLaptop ? 'Laptop pairing' : 'Pairing code'}
+          <span className="sub">
+            {connected ? `${receivers.length} of 2 devices connected` : 'Waiting for a device'}
+          </span>
         </h2>
-        <div className="pair-grid">
+        <div className={`pair-grid${isLaptop ? ' laptop' : ''}`}>
+          {isLaptop ? null : (
           <div className="qr" aria-label="Pairing QR code">
             {qr ? (
               <img src={qr} alt="Scan to open the ORBIT receiver" />
+            ) : !state.pairing ? (
+              <div className="setup-boot">
+                <BootOrbit label="Getting the pairing code" />
+                <span>
+                  {state.link === 'online' ? 'Getting a pairing code…' : 'Starting the local server…'}
+                </span>
+              </div>
             ) : (
               <span style={{ color: '#666', fontSize: 12 }}>Code unavailable</span>
             )}
           </div>
+          )}
 
           <div>
             <div className="code" aria-live="polite">
@@ -137,18 +206,23 @@ export function SetupPage({ state }: SharedProps) {
             </div>
 
             <div className="url-row" style={{ marginTop: 14 }}>
-              <span className="val">{state.pairing?.url ?? 'http://—/r'}</span>
+              <span className="val">
+                {state.pairing?.url ??
+                  (state.link === 'online' ? 'Getting the local address…' : 'Starting the local server…')}
+              </span>
               <button
                 className="btn btn-sm btn-ghost"
                 onClick={async () => {
                   if (!state.pairing) return;
-                  await navigator.clipboard.writeText(state.pairing.url);
+                  await navigator.clipboard.writeText(
+                    isLaptop ? state.pairing.qrPayload : state.pairing.url,
+                  );
                   setCopied(true);
                   setTimeout(() => setCopied(false), 1600);
                 }}
                 disabled={!state.pairing}
               >
-                {copied ? 'Copied' : 'Copy'}
+                {copied ? 'Copied' : isLaptop ? 'Copy link' : 'Copy'}
               </button>
               <button
                 className="btn btn-sm btn-ghost"
@@ -160,7 +234,7 @@ export function SetupPage({ state }: SharedProps) {
               <button
                 className="btn btn-sm btn-ghost"
                 onClick={() => void requestNewCode()}
-                disabled={busy}
+                disabled={busy || state.link !== 'online'}
                 title="Replace this code with a fresh five minute one"
               >
                 {busy ? 'Issuing…' : 'New code'}
@@ -175,9 +249,25 @@ export function SetupPage({ state }: SharedProps) {
 
             <ol className="steps" style={{ marginTop: 18 }}>
               <li className="done">ORBIT is running on this laptop.</li>
-              <li>On your iPad, open the address above in Safari.</li>
-              <li>Scan the QR code — it carries the code, so pairing starts by itself.</li>
-              <li>That is it — the iPad shows a standby clock, and the camera starts for gestures.</li>
+              {isLaptop ? (
+                <>
+                  <li>On the other laptop, open the address above in Chrome, Edge or Safari.</li>
+                  <li>Type the six-digit code, or paste the copied link — it carries the code.</li>
+                  <li>
+                    That tab becomes your second display. Drag windows to it with a fist, and
+                    switch between its windows from the device strip.
+                  </li>
+                </>
+              ) : (
+                <>
+                  <li>On your iPad, open the address above in Safari.</li>
+                  <li>Scan the QR code — it carries the code, so pairing starts by itself.</li>
+                  <li>
+                    That is it — the iPad shows a standby clock, and the camera starts for
+                    gestures.
+                  </li>
+                </>
+              )}
             </ol>
 
             {certUrl && (
@@ -189,6 +279,44 @@ export function SetupPage({ state }: SharedProps) {
             )}
           </div>
         </div>
+      </div>
+
+      <div className="card">
+        <h2>
+          Connected devices
+          <span className="sub">Maximum two receivers</span>
+        </h2>
+        {receivers.length === 0 ? (
+          <p className="note">No devices connected yet.</p>
+        ) : (
+          <ul className="list-plain">
+            {receivers.map((receiver) => {
+              const active = state.activeReceiverId === receiver.id;
+              return (
+                <li key={receiver.id} className={active ? 'device-row is-active' : 'device-row'}>
+                  <span>
+                    <strong>{receiver.kind === 'ipad' ? 'iPad' : 'Laptop'}</strong>
+                    {' · '}
+                    {receiver.name}
+                    {' · '}
+                    <span className="val">{receiver.origin}</span>
+                  </span>
+                  <button
+                    className={`btn btn-sm ${active ? 'btn-primary' : 'btn-ghost'}`}
+                    onClick={() => setActiveReceiver(receiver.id)}
+                    title="Send the next window you grab to this device."
+                  >
+                    {active ? 'Receiving' : 'Send here'}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        <p className="note" style={{ marginTop: 10 }}>
+          Two devices is the limit: every extra screen adds another capture, encode and network
+          stream, and that shows up as cursor lag on all of them.
+        </p>
       </div>
 
       <div className="card">

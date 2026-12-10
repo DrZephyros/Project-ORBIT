@@ -22,10 +22,10 @@ export function useSenders(enabled: boolean) {
   const senders = useRef(new Map<string, Sender>());
   const pendingAnswers = useRef(new Map<string, { resolve: () => void }>());
 
-  const stop = useCallback(async (panelId: string): Promise<void> => {
+  const stop = useCallback(async (panelId: string, deviceId?: string): Promise<void> => {
     const entry = senders.current.get(panelId);
     if (!entry) {
-      void api().streamStop(panelId);
+      void api().streamStop(panelId, deviceId);
       return;
     }
     senders.current.delete(panelId);
@@ -39,15 +39,15 @@ export function useSenders(enabled: boolean) {
     // Stop the capture immediately: a returned panel must not keep the source
     // window bound to a hidden capture session.
     entry.stream.getTracks().forEach((t) => t.stop());
-    void api().streamStop(panelId);
+    void api().streamStop(panelId, deviceId);
   }, []);
 
   const stopRef = useRef(stop);
   stopRef.current = stop;
 
   const start = useCallback(
-    async (panelId: string, sourceId: string): Promise<void> => {
-      await stopRef.current(panelId);
+    async (panelId: string, sourceId: string, deviceId?: string): Promise<void> => {
+      await stopRef.current(panelId, deviceId);
 
       // 1. Authorise this exact window in the main process.
       const grant = await api().grantCapture(sourceId);
@@ -96,13 +96,13 @@ export function useSenders(enabled: boolean) {
           candidate: event.candidate.candidate,
           sdpMid: event.candidate.sdpMid,
           sdpMLineIndex: event.candidate.sdpMLineIndex,
-        });
+        }, deviceId);
       };
 
       pc.onconnectionstatechange = () => {
         // A failed sender is reported, not silently retried (section 8).
         if (pc.connectionState === 'failed') {
-          void stopRef.current(panelId);
+          void stopRef.current(panelId, deviceId);
         }
       };
 
@@ -114,7 +114,7 @@ export function useSenders(enabled: boolean) {
         pendingAnswers.current.set(panelId, { resolve });
       });
 
-      await api().offer(panelId, offer.sdp ?? '');
+      await api().offer(panelId, offer.sdp ?? '', deviceId);
 
       // Do not block the UI forever on a receiver that never answers.
       const timeout = new Promise<void>((resolve) => setTimeout(resolve, 12_000));

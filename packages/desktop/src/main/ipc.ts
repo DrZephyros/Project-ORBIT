@@ -8,14 +8,17 @@ import {
   type desktopCapturer as desktopCapturerModule,
 } from 'electron';
 import QRCode from 'qrcode';
-import type { HandPointer, SourceCatalog, WorkspaceState } from '@orbit/shared';
+import type { HandPointer, SourceCatalog, WindowSource, WorkspaceState } from '@orbit/shared';
 import type { OrbitClient } from './client.js';
 import type { Settings } from './settings.js';
 import type { GestureBridge, PointerFrameMessage } from './gestures.js';
 import type { SystemPointer } from './system-pointer.js';
-import { log, logDirectory, logFile } from './log.js';
+import { formatError, log, logDirectory, logFile } from './log.js';
 import { carryIndicator } from './carry-indicator.js';
 import { gestureHud } from './gesture-hud.js';
+import { peaceHud } from './peace-hud.js';
+import { arbitrateGaze } from './gaze-owner.js';
+import { segmentDuration, segmentPoint } from './drag-segment.js';
 import { EV, IPC, type OrbitPrefs, type OrbitStatus } from '../shared/ipc.js';
 
 interface Deps {
@@ -32,13 +35,65 @@ let captureGrant: { sourceId: string; issuedAt: number; used: boolean } | null =
 const GRANT_TTL_MS = 30_000;
 
 /**
- * How far a grabbed window steps toward its target each pointer frame (0..1).
+ * How often the dragged window's position is redrawn between hand samples.
  *
- * 0.35 keeps up with a deliberate hand sweep while still smearing out the
- * per-frame landmark jitter that made the window judder. 1.0 would be raw
- * following (abrupt); much lower and the window lags visibly behind the hand.
+ * The pointer stream arrives at the *inference* rate - the service log shows
+ * `infer 78-110 ms` once a hand is in view, i.e. 10-20 samples a second. Moving
+ * the window only when a sample arrives made it step from place to place, with
+ * the step size decided by how late the frame was. Drawing the segment between
+ * samples at 60 Hz makes the window glide at the hand's own speed. See
+ * `drag-segment.ts`. 16 ms is one frame at 60 Hz.
  */
-const WINDOW_DRAG_EASING = 0.35;
+const WINDOW_DRAG_TICK_MS = 16;
+
+/**
+ * How far the window travels per unit of hand travel, relative to the screen.
+ *
+ * 1.0 means the hand must cross the whole camera frame to move a window one
+ * screen width. The hand is normally used within about the middle 40% of the
+ * frame (that is the region the pointer gain is tuned for), so a 1:1 drag could
+ * only ever move a window about 40% of the screen before the hand ran out - and
+ * the window had to be released and picked up again to continue. Matching the
+ * pointer's own effective gain (3.5 x 0.75 = 2.6), but it must be calmer: the
+ * window is the thing the user is watching, so a gain that matches the cursor
+ * overshoots what the hand appears to do. Reported at 2.25: "moving window is
+ * way too sensitive." 1.25 means a comfortable 30% hand sweep moves the window
+ * about 38% of the screen - enough to place it anywhere without a second grab,
+ * while small corrections stay small.
+ */
+const WINDOW_DRAG_GAIN = 1.25;
+
+/**
+ * How far the hand must move before a press counts as a drag, in frame units.
+ *
+ * The pointer maps one frame width to about 2.6 screen widths, so these are
+ * roughly 48 px and 120 px on a 1920-wide screen at the default gain - about
+ * four times the per-frame landmark jitter, which is what used to cross the old
+ * pixel threshold on its own.
+ *
+ * The larger limit applies for the first `HAND_CLICK_SETTLE_MS`, because
+ * closing the fingers shifts the palm slightly and that must not turn a click
+ * into a drag.
+ */
+const HAND_DRAG_SLOP = 0.012;
+const HAND_CLICK_SLOP = 0.030;
+const HAND_CLICK_SETTLE_MS = 120;
+/**
+ * How long a still hand may keep the button down before the click is committed.
+ *
+ * The cursor is deliberately frozen while the button is down, so that the click
+ * lands on whatever it was aimed at. That freeze lasts as long as the button does
+ * - and the button stays down for as long as the pinch does, which for a
+ * deliberate click is long after the click has actually happened:
+ *
+ *   "when I use the pinch to click, sometimes it just momentarily freezes."
+ *
+ * So a press whose hand has not moved at all for this long is released here. The
+ * click has landed; keeping the button down only freezes the pointer. A pinch that
+ * *is* a drag moves within `HAND_CLICK_SETTLE_MS` and is unaffected, and after the
+ * commit the cursor simply follows the hand again.
+ */
+const HAND_CLICK_COMMIT_MS = HAND_CLICK_SETTLE_MS + 50;
 
 /**
  * How far from the screen edge the hand cursor is allowed to go, as a fraction.
@@ -50,7 +105,12 @@ const WINDOW_DRAG_EASING = 0.35;
  * cursor reach the taskbar (48 px tall at the bottom) and every control that is
  * not literally on the frame.
  */
-const SCREEN_EDGE_INSET = 0.015;
+// The hand may reach the true screen edges. The old 1.5% inset stopped it just
+// short of the top, which is exactly where Windows 11's snap-to-maximise target
+// lives: a drag towards the top of the screen stopped a few pixels below the
+// edge, so the shell never saw the pointer enter the snap zone. ORBIT's own
+// caption buttons are protected separately by `blocksOwnCaptionClick`.
+const SCREEN_EDGE_INSET = 0;
 
 /**
  * Height of the caption band of ORBIT's own window, in DIP.
@@ -61,6 +121,19 @@ const SCREEN_EDGE_INSET = 0.015;
 const CAPTION_BAND = 40;
 /** Width of the minimise/maximise/close cluster at the right of the caption. */
 const CAPTION_BUTTONS_WIDTH = 180;
+/** One caption button, in DIP. Used to tell Close from Minimize. */
+const CAPTION_BUTTON_WIDTH = 46;
+/**
+ * How long the window switcher may stay open without the hand moving before it
+ * is committed anyway.
+ *
+ * Alt is a *global* modifier: if the service dies, the socket drops, or the
+ * helper stops answering while it is held, the user is left with an Alt key that
+ * makes every click and keystroke misbehave - and that survives closing ORBIT.
+ * A watchdog bounds the damage to one hold. Steps re-arm it, so a deliberate
+ * long slide is never cut short.
+ */
+const WINDOW_CYCLE_MAX_MS = 20_000;
 
 export function registerIpc({ client, settings, getWindow, desktopCapturer, gestures, systemPointer }: Deps): void {
   const emit = (channel: string, ...args: unknown[]): void => {
@@ -73,6 +146,11 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
   const lastPointer = { x: 0.5, y: 0.5, gaze: null as 'laptop' | 'tablet' | null };
   /** When the laptop's own router last reported, so its silence is measurable. */
   let lastPointerAt = 0;
+  /**
+   * The last peace-sign toggle the service reported, so one hold is acted on
+   * once (the status stream repeats the marker at 12 Hz).
+   */
+  let lastPeaceToggle = 0;
 
   /**
    * True while the Windows left button is held down by a pinch.
@@ -84,6 +162,51 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
    */
   let osPressed = false;
   /**
+   * When the hand last drove the pointer, plus a quiet period after it.
+   *
+   * `desktopCapturer.getSources` cannot be moved off the main thread and blocks
+   * it for 380-525 ms on a three-window desktop, and the pointer stream is
+   * serviced on that same thread. Enumerating windows while a hand is in the
+   * camera is therefore a half-second freeze of the cursor and of every gesture,
+   * so a background refresh waits for this to expire first.
+   */
+  let handBusyUntil = 0;
+  /** How long after the hand stops the main thread is left alone. */
+  const HAND_IDLE_MS = 600;
+  const noteHandBusy = (): void => {
+    handBusyUntil = Date.now() + HAND_IDLE_MS;
+  };
+  /**
+   * Where the hand was when the current press started, in normalised frame
+   * coordinates, and when.
+   *
+   * Every click was becoming a drag. The pixel thresholds in `SystemPointer`
+   * are inches on screen but the hand moves in frame units, and the mapping
+   * between them is steep: at the default gain one frame width is 2.6 screen
+   * widths, so the 12 px drag threshold is 0.3% of the frame - the size of
+   * MediaPipe's own jitter between frames. Half the clicks in the log became
+   * drags, which is what makes every gesture feel broken.
+   *
+   * So the decision is made here, in the units the hand actually moves in.
+   */
+  let pressHand: { x: number; y: number } | null = null;
+  let pressHandAt = 0;
+  /**
+   * True while the left hand's three-finger pinch has the shell's window
+   * switcher open.
+   *
+   * Alt is held down in the OS keyboard queue for as long as this is true, so
+   * every path that can end the gesture has to release it - not only the
+   * `window.cycle.end` event. A missed release leaves Alt stuck down and turns
+   * the user's next keystroke into a menu shortcut.
+   */
+  let windowCycleOpen = false;
+  /**
+   * Bounds how long Alt can be held if the service disappears mid-gesture.
+   * Re-armed by every step, so it only fires on a hold that stopped moving.
+   */
+  let windowCycleTimer: NodeJS.Timeout | null = null;
+  /**
    * Which real window each panel on the iPad is showing, by panel id.
    *
    * The renderer reports this when it hands a window over, because only it knows
@@ -92,6 +215,20 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
    * mapping is the whole basis of the remote control.
    */
   const castWindows = new Map<string, string>();
+  /**
+   * The last measured screen rectangle of a cast window.
+   *
+   * Every remote pointer frame used to ask the PowerShell helper for the
+   * window's bounds. That is a process round trip on a 24 Hz stream, so the
+   * iPad's cursor arrived visibly late even though the tracker itself was fast.
+   * A rectangle is stable while a window is being poked at; it is re-read on a
+   * press/release and at most every `REMOTE_RECT_TTL_MS` for moves.
+   */
+  const remoteRectCache = new Map<
+    string,
+    { rect: { left: number; top: number; right: number; bottom: number }; at: number }
+  >();
+  const REMOTE_RECT_TTL_MS = 400;
   /** When the iPad last steered a window on the laptop. */
   let lastRemotePointerAt = 0;
 
@@ -158,20 +295,55 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
    * the hand instead of snapping to it.
    */
   let windowDrag: {
+    /** The real window being moved, so a top-edge drag can maximise it. */
+    hwnd: string | null;
     left: number;
     top: number;
+    width: number;
+    height: number;
     screenWidth: number;
     screenHeight: number;
-    grabX: number;
-    grabY: number;
-    /** Eased position actually sent to the helper; `null` until the first frame. */
+    /**
+     * The hand position the drag started from.
+     *
+     * `null` until the first pointer frame after the helper replies. The grab
+     * event and the reply are a few frames apart, and using the hand position
+     * from the event meant the first drag frame applied all the movement in
+     * between at once - the window jumped on pickup. Waiting for the first frame
+     * pins the origin to the hand that is actually there.
+     */
+    grabX: number | null;
+    grabY: number | null;
+    /** The position being drawn right now: the end of the last segment. */
     smoothX: number | null;
     smoothY: number | null;
+    /** Where the current segment started and where it is heading. */
+    fromX: number;
+    fromY: number;
+    toX: number | null;
+    toY: number | null;
+    segmentStart: number;
+    segmentMs: number;
+    /** When the last hand sample arrived, to size the next segment. */
+    lastFrameAt: number;
+    /** Last integer position actually sent, so a still hand sends nothing. */
+    sentX: number;
+    sentY: number;
+    /** Last position the carry overlay was placed at. */
+    overlayX: number;
+    overlayY: number;
     /** Screen bounds in DIP, so the window can be kept on the laptop. */
     screenLeft: number;
     screenTop: number;
     /** Set once the window has been pushed past the edge to hand to the iPad. */
     handedOff: boolean;
+    /**
+     * True once this drag has carried the window at least 40 px below the top.
+     * A window that starts life at the top (for example one just restored from
+     * maximised) must not be re-maximised on its first frame before the user
+     * has moved it down.
+     */
+    wasBelowTop: boolean;
     /**
      * The window is not being physically dragged (the system pointer is off), so
      * the ring stays where the window was picked up. Capture and sending still
@@ -214,56 +386,224 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
    */
   const receiverConnected = (): boolean => (client.session?.receivers?.length ?? 0) > 0;
 
+  const tabletReading = (): { looking: boolean | null; fresh: boolean } => ({
+    looking: tabletGaze.looking,
+    fresh: tabletGazeFresh(),
+  });
+
   const currentOwner = (): 'laptop' | 'tablet' => {
     if (!receiverConnected()) return 'laptop';
-    // Same ordering as `resolveGaze`: the laptop's live router decides, and the
-    // iPad is consulted only when the laptop has not said anything for a while.
-    if (lastPointerAt !== 0 && Date.now() - lastPointerAt <= 1000) {
-      return lastPointer.gaze === 'tablet' ? 'tablet' : 'laptop';
-    }
-    if (tabletGazeFresh()) return tabletGaze.looking ? 'tablet' : 'laptop';
-    return lastPointer.gaze === 'tablet' ? 'tablet' : 'laptop';
+    const local = lastPointerAt !== 0 && Date.now() - lastPointerAt <= 1000 ? lastPointer.gaze : null;
+    return arbitrateGaze(local, tabletReading(), lastPointer.gaze);
   };
 
-  /**
-   * Decide which screen a gesture belongs to.
-   *
-   * The iPad's own tracker wins while it has a live opinion, then the gaze the
-   * Python service attached to the event, then the last pointer frame. An
-   * explicit `null` is "no decision" and stays local; only a missing field
-   * falls back to the last frame.
-   */
+  /** Decide which screen a gesture belongs to. */
   const resolveGaze = (detailGaze: unknown): 'laptop' | 'tablet' => {
-    // The laptop's own router is the authority for anything that happens on the
-    // laptop. The iPad's opinion is a *witness*, used only when the laptop has
-    // none.
-    //
-    // This ordering has now been got wrong twice in opposite directions, so the
-    // reason is worth keeping: the iPad sits on a stand in front of the user, so
-    // its camera sees a face for most of the session. Trusting it first meant its
-    // opinion ("looking at the tablet") outranked the laptop's own, and every
-    // gesture made at the laptop was treated as aimed at the tablet: the cursor
-    // stopped following the hand for a third of a second at a time and a drag
-    // ended on its own. The tablet may only speak for the laptop when the laptop
-    // camera can see no face at all.
     const local: 'laptop' | 'tablet' | null =
       detailGaze === 'tablet' || detailGaze === 'laptop' ? detailGaze : null;
-    const decided: 'laptop' | 'tablet' =
-      local ??
-      (tabletGazeFresh()
-        ? tabletGaze.looking
-          ? 'tablet'
-          : 'laptop'
-        : lastPointer.gaze === 'tablet'
-          ? 'tablet'
-          : 'laptop');
+    const decided = arbitrateGaze(local, tabletReading(), lastPointer.gaze);
     return decided === 'tablet' && !receiverConnected() ? 'laptop' : decided;
   };
 
   const releaseOsPointer = (): void => {
     if (!osPressed) return;
     osPressed = false;
+    pressHand = null;
     systemPointer.release();
+  };
+
+  /**
+   * Release the Alt key the window switcher holds down.
+   *
+   * Idempotent, and callable from any safety path: a service that stops, an
+   * error, a disarm, or the app quitting must all commit-or-cancel the switcher
+   * rather than leave a modifier jammed in the OS input queue.
+   */
+  const endWindowCycle = (reason: string): void => {
+    if (windowCycleTimer) {
+      clearTimeout(windowCycleTimer);
+      windowCycleTimer = null;
+    }
+    if (!windowCycleOpen) return;
+    windowCycleOpen = false;
+    log.info('ipc', 'Window switcher closed.', { reason });
+    systemPointer.cycleEnd();
+  };
+
+  /** (Re)start the hold timer; see `WINDOW_CYCLE_MAX_MS`. */
+  const armWindowCycleWatchdog = (): void => {
+    if (windowCycleTimer) clearTimeout(windowCycleTimer);
+    windowCycleTimer = setTimeout(() => {
+      windowCycleTimer = null;
+      endWindowCycle('held too long without moving');
+    }, WINDOW_CYCLE_MAX_MS);
+    windowCycleTimer.unref?.();
+  };
+
+  /** The 60 Hz timer that draws the drag between hand samples. */
+  let dragTimer: NodeJS.Timeout | null = null;
+  const stopDragTimer = (): void => {
+    if (dragTimer === null) return;
+    clearInterval(dragTimer);
+    dragTimer = null;
+  };
+
+  /**
+   * The cursor, drawn at display rate between hand samples.
+   *
+   * The hand landmarker reaches the desktop at 10-27 Hz, so moving the OS cursor
+   * once per sample stepped it: each step was as large as the hand had travelled
+   * since the last sample, and the steps arrived unevenly. That is "the cursor
+   * doesn't move smoothly with my hand".
+   *
+   * The window drag already solved this with `segmentPoint`, and the cursor uses
+   * the same arithmetic: every sample starts a straight segment from wherever the
+   * cursor has been drawn to, sized to the interval until the next sample is
+   * expected, and a 60 Hz timer draws it. Linear, so no lag is added on top of
+   * the inference latency, and the service's `PointerSmoother` has already
+   * filtered the target.
+   */
+  const cursor = {
+    fromX: 0,
+    fromY: 0,
+    toX: 0,
+    toY: 0,
+    x: 0,
+    y: 0,
+    startedAt: 0,
+    segmentMs: 0,
+    lastSampleAt: 0,
+    live: false,
+    timer: null as NodeJS.Timeout | null,
+  };
+
+  const stopCursorLoop = (): void => {
+    if (cursor.timer !== null) {
+      clearInterval(cursor.timer);
+      cursor.timer = null;
+    }
+    cursor.live = false;
+  };
+
+  const stepCursor = (now = Date.now()): void => {
+    if (!cursor.live) {
+      stopCursorLoop();
+      return;
+    }
+    const point = segmentPoint(
+      { x: cursor.fromX, y: cursor.fromY },
+      { x: cursor.toX, y: cursor.toY },
+      cursor.startedAt,
+      cursor.segmentMs,
+      now,
+    );
+    cursor.x = point.x;
+    cursor.y = point.y;
+    systemPointer.move(point.x, point.y);
+    if (point.t >= 1) stopCursorLoop();
+  };
+
+  /** Send the OS cursor towards a screen point, drawing the trip at 60 Hz. */
+  const aimCursor = (x: number, y: number): void => {
+    const now = Date.now();
+    const gap = cursor.lastSampleAt === 0 ? 60 : now - cursor.lastSampleAt;
+    cursor.lastSampleAt = now;
+    cursor.fromX = cursor.live ? cursor.x : x;
+    cursor.fromY = cursor.live ? cursor.y : y;
+    cursor.toX = x;
+    cursor.toY = y;
+    cursor.startedAt = now;
+    cursor.segmentMs = segmentDuration(gap);
+    cursor.live = true;
+    if (cursor.timer === null) {
+      cursor.timer = setInterval(() => stepCursor(), WINDOW_DRAG_TICK_MS);
+      cursor.timer.unref?.();
+    }
+    stepCursor(now);
+  };
+
+  /**
+   * Draw the dragged window at the point the current segment has reached.
+   *
+   * Called both when a hand sample arrives (so the new target takes effect
+   * immediately) and by the 60 Hz timer (so the window keeps moving between
+   * samples). Everything here works from `fromX/fromY -> toX/toY`, never from
+   * wall-clock easing that would depend on how many samples happened to arrive.
+   */
+  const stepWindowDrag = (now = Date.now()): void => {
+    const drag = windowDrag;
+    if (!drag || drag.toX === null || drag.toY === null) return;
+    const point = segmentPoint(
+      { x: drag.fromX, y: drag.fromY },
+      { x: drag.toX, y: drag.toY },
+      drag.segmentStart,
+      drag.segmentMs,
+      now,
+    );
+    const x = point.x;
+    const y = point.y;
+    drag.smoothX = x;
+    drag.smoothY = y;
+
+    // The window only ever moves inside the laptop's display now. Transfer is
+    // confirmed by opening the fist (the iPad reports it); pushing the window
+    // over an edge while looking at the iPad used to send it by itself, which is
+    // not "release my fist to send" and left the real window parked off-screen.
+
+    // Keep a strip of the window on screen in every direction. The older clamp
+    // held only the top-left corner inside the display, which still allowed a
+    // 800 px window to be dragged fully off a 1536 px screen at x = 1536 - with
+    // no way to get it back except Win+arrow.
+    const MIN_VISIBLE = 72;
+    const clampMinX = drag.screenLeft - Math.max(0, drag.width - MIN_VISIBLE);
+    const clampMaxX = drag.screenLeft + drag.screenWidth - MIN_VISIBLE;
+    const clampMinY = drag.screenTop;
+    const clampMaxY = drag.screenTop + drag.screenHeight - MIN_VISIBLE;
+    const sendX = Math.min(Math.max(x, clampMinX), clampMaxX);
+    const sendY = Math.min(Math.max(y, clampMinY), clampMaxY);
+
+    if (sendY > drag.screenTop + 40) drag.wasBelowTop = true;
+
+    // Dragging the window to the top edge is the grab gesture's equivalent of
+    // Windows' snap-to-maximise. The window is moved with SetWindowPos, which
+    // does not go through the shell's drag machinery, so the shell cannot
+    // maximise it by itself: do the same thing explicitly and finish the carry.
+    if (
+      drag.hwnd &&
+      !drag.pinned &&
+      !drag.handedOff &&
+      drag.wasBelowTop &&
+      sendY <= drag.screenTop + 4
+    ) {
+      systemPointer.maximizeWindow(drag.hwnd);
+      carryIndicator().finish('dropped');
+      grabHeld = false;
+      grabHeldAt = 0;
+      grabHwnd = null;
+      endWindowDrag();
+      return;
+    }
+
+    // Whole pixels only, and only when they changed: a still hand would
+    // otherwise send the same position 60 times a second and keep the helper
+    // and the overlay busy for nothing.
+    const ix = Math.round(sendX);
+    const iy = Math.round(sendY);
+    if (!drag.pinned && (ix !== drag.sentX || iy !== drag.sentY)) {
+      drag.sentX = ix;
+      drag.sentY = iy;
+      systemPointer.moveWindow(ix, iy);
+    }
+    // The overlay follows the same interpolated position as the window, on every
+    // changed pixel. Throttling it to 20 Hz left the ring up to 50 ms behind the
+    // window it is supposed to outline - reported as "even the outline around
+    // the window doesn't keep up." Two compositor moves per 16 ms tick is more
+    // work, but a ring that trails the window is worse than no ring.
+    if (ix !== drag.overlayX || iy !== drag.overlayY) {
+      drag.overlayX = ix;
+      drag.overlayY = iy;
+      carryIndicator().move(ix, iy);
+    }
   };
 
   /**
@@ -274,6 +614,7 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
    */
   const endWindowDrag = (): void => {
     windowGrabToken += 1;
+    stopDragTimer();
     if (!windowDrag) return;
     windowDrag = null;
     systemPointer.endWindowMove();
@@ -301,9 +642,27 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
   const handOffToTablet = (via: 'release' | 'tablet-fist'): boolean => {
     if (!grabHeld) return false;
     if (!receiverConnected()) return false;
+    // ORBIT is never cast to the iPad. The grab of its own window creates no
+    // panel, so this is the second half of the same rule.
+    if (grabHwnd !== null && grabHwnd === ownWindowHandle()) {
+      log.info('ipc', 'Refused to hand ORBIT itself to the iPad.', { via });
+      gestureHud().flash('ORBIT STAYS HERE', 'its own window cannot be sent to the iPad');
+      grabHeld = false;
+      grabHeldAt = 0;
+      grabHwnd = null;
+      endWindowDrag();
+      return false;
+    }
     grabHeld = false;
     grabHeldAt = 0;
+    const handed = grabHwnd;
     endWindowDrag();
+    // The carry drag restores a maximised window to move it, and a normal
+    // window is left wherever the hand stopped - often a corner. That rect was
+    // then what the iPad's cursor was mapped onto, so the pointer felt broken.
+    // Put the real window back to full screen before the iPad starts steering;
+    // its bounds are now the whole display and every remote point maps cleanly.
+    if (handed) systemPointer.maximizeWindow(handed);
     // Flash green over the window that is leaving, so the hand-off is confirmed
     // on the laptop too and not only on the tablet the user is looking at.
     carryIndicator().finish('sent');
@@ -381,6 +740,23 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
    * only guards the fallback.
    */
   const resolveGrabSource = async (hwnd: string): Promise<{ id: string; name: string } | null> => {
+    // The cached list answers the common case without touching the capturer,
+    // which is what a grab needs: enumerating windows blocks the thread the
+    // drag is being serviced on, so a grab used to freeze the hand for half a
+    // second at the exact moment the window was picked up.
+    const fromCache = (list: WindowSource[]): { id: string; name: string } | null => {
+      const exact =
+        list.find((s) => s.id === `window:${hwnd}:0`) ??
+        list.find((s) => s.id.startsWith(`window:${hwnd}:`));
+      if (exact) return { id: exact.id, name: exact.name };
+      const first = list.find((s) => !s.name.startsWith('ORBIT'));
+      return first ? { id: first.id, name: first.name } : null;
+    };
+    if (sourceCache) {
+      const hit = fromCache(sourceCache);
+      if (hit) return hit;
+    }
+
     let sources: Awaited<ReturnType<typeof desktopCapturer.getSources>>;
     try {
       sources = await desktopCapturer.getSources({
@@ -419,7 +795,16 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     const grabX = lastPointer.x;
     const grabY = lastPointer.y;
     const token = ++windowGrabToken;
-    void systemPointer.grabWindow(process.pid).then((target) => {
+    // The grab targets the window the hand is pointing at, not the focused one.
+    // `grabX/grabY` are the hand position at the moment of the grab, which is
+    // what the cursor was showing then.
+    const aimed = toScreenPoint(grabX, grabY);
+    const request = systemPointer.grabWindow(
+      process.pid,
+      ownWindowHandle() ?? undefined,
+      aimed,
+    );
+    void request.then((target) => {
       if (token !== windowGrabToken) return;
       if (!target) {
         log.warn('ipc', 'Grab found no window to move.');
@@ -434,17 +819,32 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
           ? screen.getDisplayMatching(win.getBounds())
           : screen.getPrimaryDisplay();
       windowDrag = {
+        hwnd: target.hwnd,
         left: target.left,
         top: target.top,
+        width: Math.max(1, target.right - target.left),
+        height: Math.max(1, target.bottom - target.top),
         screenWidth: display.bounds.width,
         screenHeight: display.bounds.height,
-        grabX,
-        grabY,
+        grabX: null,
+        grabY: null,
         smoothX: null,
         smoothY: null,
+        fromX: 0,
+        fromY: 0,
+        toX: null,
+        toY: null,
+        segmentStart: 0,
+        segmentMs: 0,
+        lastFrameAt: 0,
+        sentX: Number.NaN,
+        sentY: Number.NaN,
+        overlayX: Number.NaN,
+        overlayY: Number.NaN,
         screenLeft: display.bounds.x,
         screenTop: display.bounds.y,
         handedOff: false,
+        wasBelowTop: false,
         // With the system pointer off the ring is still drawn (it shows what
         // was picked up) but `moveWindow` is never called for it.
         pinned: !dragWindow,
@@ -458,6 +858,11 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
         width: Math.max(1, target.right - target.left),
         height: Math.max(1, target.bottom - target.top),
       });
+      // Redraw the window at 60 Hz between hand samples. See stepWindowDrag.
+      if (dragTimer === null) {
+        dragTimer = setInterval(() => stepWindowDrag(), WINDOW_DRAG_TICK_MS);
+        dragTimer.unref?.();
+      }
       // Tell the renderer *which* window to capture, by handle.
       //
       // Reported: "it was a small black window with the title status." The
@@ -465,6 +870,15 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
       // list it could not check, and a hidden helper window wins that race every
       // time. The helper already knows the HWND it grabbed and a capture source id
       // is `window:<hwnd>:0`, so the exact window is named instead of guessed.
+      if (target.hwnd === ownWindowHandle()) {
+        // Requested: "you shouldn't be able to transfer this window to the iPad,
+        // otherwise it would get very confusing." The window can be dragged - it
+        // is grabbed and moved like any other - but it is never captured, so no
+        // panel is created and no release can send it across.
+        log.info('ipc', 'Grabbed ORBIT itself; it cannot be sent to the iPad.');
+        gestureHud().flash('ORBIT STAYS HERE', 'its own window cannot be sent to the iPad');
+        return;
+      }
       void resolveGrabSource(target.hwnd).then((source) => {
         if (token !== windowGrabToken) return;
         if (!source) {
@@ -541,13 +955,91 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
    * is being used to control. Only ORBIT's own window is affected, and only while
    * it has focus, so clicking another app's title bar still works.
    */
-  const isOwnCaptionButton = (point: { x: number; y: number }): boolean => {
+  /**
+   * ORBIT's own main window, as a decimal handle string.
+   *
+   * The helper skips this process's windows so the click-through overlays can
+   * never be grabbed - which also made ORBIT itself ungrabbable. This handle is
+   * passed back to the helper as the one exception.
+   */
+  const ownWindowHandle = (): string | null => {
     const win = getWindow();
-    if (!win || win.isDestroyed() || win.isMinimized() || !win.isFocused()) return false;
+    if (!win || win.isDestroyed()) return null;
+    try {
+      const buffer = win.getNativeWindowHandle();
+      // Windows pointers are 8 bytes little-endian on x64 and 4 on ia32.
+      const value =
+        buffer.length >= 8 ? buffer.readBigUInt64LE(0) : BigInt(buffer.readUInt32LE(0));
+      return value.toString();
+    } catch (error) {
+      log.warn('ipc', 'Could not read the app window handle.', error);
+      return null;
+    }
+  };
+
+  /**
+   * Which of ORBIT's own caption buttons a point lands on, if any.
+   *
+   * Reported: "even minimizing doesn't work (although I wish it did)". The guard
+   * that stopped a hand from clicking the app's own Close button - which is what
+   * the "crash on boot" actually was - was rejecting the whole band, so Minimize
+   * and Maximize were dead too. Only Close is refused now, and it says so.
+   */
+  const ownCaptionButton = (
+    point: { x: number; y: number },
+  ): 'close' | 'maximize' | 'minimize' | null => {
+    const win = getWindow();
+    if (!win || win.isDestroyed() || win.isMinimized() || !win.isFocused()) return null;
     const bounds = win.getBounds();
-    const inBand = point.y >= bounds.y && point.y <= bounds.y + CAPTION_BAND;
-    const inCluster = point.x >= bounds.x + bounds.width - CAPTION_BUTTONS_WIDTH && point.x <= bounds.x + bounds.width;
-    return inBand && inCluster;
+    if (point.y < bounds.y || point.y > bounds.y + CAPTION_BAND) return null;
+    const fromRight = bounds.x + bounds.width - point.x;
+    // The whole cluster is `CAPTION_BUTTONS_WIDTH` wide, and each button inside
+    // it is about `CAPTION_BUTTON_WIDTH`. Anything right of the cluster is not a
+    // caption button at all.
+    if (fromRight < 0 || fromRight > CAPTION_BUTTONS_WIDTH) return null;
+    if (fromRight <= CAPTION_BUTTON_WIDTH) return 'close';
+    if (fromRight <= CAPTION_BUTTON_WIDTH * 2) return 'maximize';
+    return 'minimize';
+  };
+
+  /**
+   * Whether a hand click on the caption band must be refused.
+   *
+   * Only Close is refused. Minimize and Maximize used to be swallowed by the
+   * band-wide guard above, which is why "even minimizing doesn't work" was true
+   * no matter how precisely the hand was aimed.
+   */
+  const blocksOwnCaptionClick = (point: { x: number; y: number }): boolean => {
+    const button = ownCaptionButton(point);
+    if (button === null) return false;
+    if (button !== 'close') {
+      log.info('ipc', `Hand click on ORBIT's own ${button} button.`, point);
+      return false;
+    }
+    log.warn('ipc', "Refused a hand click on ORBIT's own Close button.", point);
+    gestureHud().flash('CLOSE BUTTON', 'the hand cannot close ORBIT · use the mouse');
+    return true;
+  };
+
+  /**
+   * Whether a screen point lands on ORBIT's own window.
+   *
+   * Used while the window switcher is open: the switcher holds Alt down, so a
+   * click that reaches the desktop is applied to whichever window the switcher
+   * would activate, which is not necessarily the one under the cursor. A click
+   * inside ORBIT's own window cannot do that - it is ORBIT's own UI, and the
+   * window previews and their caption buttons live there.
+   */
+  const pointInOwnWindow = (point: { x: number; y: number }): boolean => {
+    const win = getWindow();
+    if (!win || win.isDestroyed() || win.isMinimized() || !win.isVisible()) return false;
+    const bounds = win.getBounds();
+    return (
+      point.x >= bounds.x &&
+      point.x <= bounds.x + bounds.width &&
+      point.y >= bounds.y &&
+      point.y <= bounds.y + bounds.height
+    );
   };
 
   const status = (): OrbitStatus => ({
@@ -572,7 +1064,9 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     // Timestamp on receipt, not from the iPad's clock: a tablet whose clock is
     // minutes ahead would otherwise look "fresh" forever and keep control after
     // it had gone away. The wire `at` is only a diagnostic.
+    const changed = tabletGaze.looking !== looking;
     tabletGaze = { looking, at: Date.now() };
+    if (changed) log.info('ipc', 'Tablet gaze changed.', { looking });
     // The iPad taking over is the moment the laptop must let go of the mouse.
     // A held drag that crossed screens would otherwise continue invisibly on
     // the laptop while the user is looking at the iPad.
@@ -661,11 +1155,21 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     const hwnd = castWindows.get(panelId);
     if (!hwnd) return;
     lastRemotePointerAt = Date.now();
-    void systemPointer.bounds(hwnd).then((rect) => {
+    const cached = remoteRectCache.get(panelId);
+    const fresh = kind === 'down' || kind === 'up';
+    const bounds =
+      !fresh && cached && Date.now() - cached.at < REMOTE_RECT_TTL_MS
+        ? Promise.resolve(cached.rect)
+        : systemPointer.bounds(hwnd).then((rect) => {
+            if (rect) remoteRectCache.set(panelId, { rect, at: Date.now() });
+            return rect;
+          });
+    void bounds.then((rect) => {
       if (!rect) {
         // The window is gone (closed, or on another desktop). Forget it rather
         // than aiming clicks at a stale rectangle.
         castWindows.delete(panelId);
+        remoteRectCache.delete(panelId);
         return;
       }
       const width = Math.max(1, rect.right - rect.left);
@@ -721,10 +1225,12 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
   client.on('panelSelect', (id: string) => emit(EV.panelSelect, id));
   client.on('panelClose', (id: string) => {
     castWindows.delete(id);
+    remoteRectCache.delete(id);
     emit(EV.panelClose, id);
   });
   client.on('panelReturn', (id: string) => {
     castWindows.delete(id);
+    remoteRectCache.delete(id);
     emit(EV.panelReturn, id);
   });
   client.on('panelMove', (id: string, rect: unknown) => emit(EV.panelMove, id, rect));
@@ -792,6 +1298,11 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     if (typeof patch.retainTranscripts === 'boolean') clean.retainTranscripts = patch.retainTranscripts;
     if (typeof patch.onboardingComplete === 'boolean') clean.onboardingComplete = patch.onboardingComplete;
     if (typeof patch.gestureArmedByDefault === 'boolean') clean.gestureArmedByDefault = patch.gestureArmedByDefault;
+    // Without this allow-list entry the Enable tracking box wrote nothing and
+    // silently reverted on the next launch.
+    if (typeof patch.gestureTrackingEnabled === 'boolean') {
+      clean.gestureTrackingEnabled = patch.gestureTrackingEnabled;
+    }
     if (typeof patch.systemPointer === 'boolean') {
       clean.systemPointer = patch.systemPointer;
       // Turning the system pointer off mid-drag must not strand the button or
@@ -804,20 +1315,17 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     return settings.update(clean) as OrbitPrefs;
   });
 
-  ipcMain.handle(IPC.requestSources, async (_e, options: { thumbnails: boolean }) => {
-    // Always ask for a thumbnail, even when the caller does not need one.
-    //
-    // Reported: "When I drop a window onto the iPad, it renders as a really
-    // small black rectangle with the title 'status' I can't actually see the
-    // window I dropped."
-    //
-    // That was a hidden helper window being treated as a capturable source. With
-    // `thumbnailSize: {0,0}` there is no way to tell a real window from an
-    // invisible 0x0 shell window: both enumerate with a name, and the invisible
-    // one then captures as pure black. The thumbnail is the only cheap evidence
-    // of whether a window actually has pixels, so it is now always requested and
-    // the result is used as a filter.
-    const wantsThumbs = options?.thumbnails !== false;
+  /** The last list handed to the renderer, so a page can open without capturing. */
+  let sourceCache: WindowSource[] | null = null;
+  let sourceCapturedAt = 0;
+  let sourceRefreshTimer: NodeJS.Timeout | null = null;
+  /** How long a cached list is served before a background refresh is worth it. */
+  const SOURCE_CACHE_TTL_MS = 3000;
+
+  const handIsIdle = (): boolean =>
+    Date.now() >= handBusyUntil && !osPressed && !windowDrag && !grabHeld;
+
+  const captureSources = async (wantsThumbs: boolean): Promise<WindowSource[]> => {
     const sources = await desktopCapturer.getSources({
       types: ['window'],
       thumbnailSize: { width: 320, height: 200 },
@@ -826,7 +1334,7 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     const win = getWindow();
     const selfTitle = win && !win.isDestroyed() ? win.getTitle() : '';
 
-    return sources
+    const list = sources
       .filter((s) => {
         const name = s.name?.trim();
         if (!name) return false;
@@ -849,6 +1357,64 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
         thumbnailDataUrl:
           wantsThumbs && !s.thumbnail.isEmpty() ? s.thumbnail.toDataURL() : undefined,
       }));
+
+    sourceCache = list;
+    sourceCapturedAt = Date.now();
+    return list;
+  };
+
+  /**
+   * Re-read the window list once the hand is out of the camera, then announce it.
+   *
+   * The capture is unavoidable and unavoidably blocking, so the only thing that
+   * can be controlled is *when* it happens: never while a hand is steering.
+   */
+  const scheduleSourceRefresh = (wantsThumbs: boolean): void => {
+    if (sourceRefreshTimer) return;
+    if (sourceCache && Date.now() - sourceCapturedAt < SOURCE_CACHE_TTL_MS) return;
+    const attempt = (): void => {
+      sourceRefreshTimer = null;
+      if (!handIsIdle()) {
+        sourceRefreshTimer = setTimeout(attempt, 120);
+        return;
+      }
+      void captureSources(wantsThumbs)
+        .then((list) => emit(EV.sourceList, list))
+        .catch((error) => log.warn('ipc', 'Background window refresh failed.', formatError(error)));
+    };
+    sourceRefreshTimer = setTimeout(attempt, 120);
+  };
+
+  ipcMain.handle(IPC.requestSources, async (_e, options: { thumbnails?: boolean; fresh?: boolean }) => {
+    // Always ask for a thumbnail, even when the caller does not need one.
+    //
+    // Reported: "When I drop a window onto the iPad, it renders as a really
+    // small black rectangle with the title 'status' I can't actually see the
+    // window I dropped."
+    //
+    // That was a hidden helper window being treated as a capturable source. With
+    // `thumbnailSize: {0,0}` there is no way to tell a real window from an
+    // invisible 0x0 shell window: both enumerate with a name, and the invisible
+    // one then captures as pure black. The thumbnail is the only cheap evidence
+    // of whether a window actually has pixels, so it is now always requested and
+    // the result is used as a filter.
+    const wantsThumbs = options?.thumbnails !== false;
+    // `fresh` is the user pressing "Refresh windows". Anything else - opening the
+    // Workspace page above all - is answered from the cache, because the capture
+    // below blocks the thread the pointer runs on for up to half a second.
+    const fresh = options?.fresh === true;
+
+    if (!fresh && sourceCache) {
+      scheduleSourceRefresh(wantsThumbs);
+      return sourceCache;
+    }
+    if (!fresh && !handIsIdle()) {
+      // Nothing captured yet and a hand is in the camera: serve an empty list now
+      // and let the idle refresh fill it in, rather than freeze the cursor.
+      scheduleSourceRefresh(wantsThumbs);
+      return [];
+    }
+    return captureSources(wantsThumbs);
   });
 
   /**
@@ -862,6 +1428,7 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     if (typeof panelId !== 'string' || !panelId) return { ok: false };
     if (typeof hwnd === 'string' && /^\d+$/.test(hwnd)) castWindows.set(panelId, hwnd);
     else castWindows.delete(panelId);
+    remoteRectCache.delete(panelId);
     return { ok: true };
   });
 
@@ -987,6 +1554,10 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     if (state !== 'running') {
       releaseOsPointer();
       endWindowDrag();
+      endWindowCycle('gesture service stopped');
+      // Its monotonic clock restarts with the process, so an old marker would
+      // otherwise be replayed (or a real one ignored) on the next connection.
+      lastPeaceToggle = 0;
     }
     log.info('ipc', `Gesture service state: ${state}.`, error ? { error } : undefined);
     if (state === 'running' && settings.prefs.gestureArmedByDefault) gestures.arm();
@@ -1010,11 +1581,43 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     // visible result until a screen has already moved, so "is it even seeing my
     // hand?" is otherwise unanswerable in the moment.
     if (status && typeof status === 'object') {
-      const reading = status as { leftFist?: unknown; deskProgress?: unknown };
+      const reading = status as {
+        leftFist?: unknown;
+        leftThreePinch?: unknown;
+        deskProgress?: unknown;
+        peaceProgress?: unknown;
+        peaceToggle?: unknown;
+        armed?: unknown;
+      };
+      // Pinch first: the pinch pill owns the overlay while it is showing.
+      gestureHud().leftHandPinch(reading.leftThreePinch === true);
       gestureHud().leftHand(
         reading.leftFist === true,
         Number.isFinite(Number(reading.deskProgress)) ? Number(reading.deskProgress) : 0,
       );
+
+      // The peace sign: a counter at the top right while it is held, and one
+      // announcement when the hold completes. The service flips its own
+      // armed flag at that moment, so this only mirrors it - the checkbox, the
+      // overlay and the state machine all read that same flag and cannot
+      // disagree.
+      const armed = reading.armed === true;
+      peaceHud().peace(
+        Number.isFinite(Number(reading.peaceProgress)) ? Number(reading.peaceProgress) : 0,
+        armed,
+      );
+      const toggleAt = Number.isFinite(Number(reading.peaceToggle))
+        ? Number(reading.peaceToggle)
+        : 0;
+      if (toggleAt > 0 && toggleAt !== lastPeaceToggle) {
+        lastPeaceToggle = toggleAt;
+        // Persist with the action, like the arm/disarm commands do: a peace-sign
+        // disarm must survive a camera restart, or the next `running`
+        // transition would hand control back on its own.
+        settings.update({ gestureArmedByDefault: armed });
+        peaceHud().flash(armed);
+        log.info('ipc', `Peace sign toggled gestures ${armed ? 'on' : 'off'}.`);
+      }
     }
   });
   gestures.on('event', (event: unknown) => {
@@ -1047,40 +1650,140 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
         if (!settings.prefs.systemPointer || gaze === 'tablet') return;
         if (!Number.isFinite(x) || !Number.isFinite(y)) return;
         const point = toScreenPoint(x, y);
-        if (isOwnCaptionButton(point)) {
-          log.warn('ipc', 'Ignored a hand click on ORBIT\'s own window buttons.', point);
+        // The switcher holds Alt down, so a click that lands outside ORBIT goes
+        // to whichever window the switcher would activate rather than the one
+        // the user aimed at - so it is still dropped. A click inside ORBIT's own
+        // window is the reported case: hold the switcher with the left hand,
+        // close a preview with the right. Those click ORBIT's own UI, and there
+        // is no alt-held ambiguity about them.
+        if (windowCycleOpen && !pointInOwnWindow(point)) {
+          log.debug(
+            'ipc',
+            'Ignored a pointer press outside ORBIT while the window switcher is open.',
+          );
+          return;
+        }
+        if (blocksOwnCaptionClick(point)) {
           return;
         }
         log.info('ipc', 'Pointer press.', { x: point.x, y: point.y, gaze });
-        systemPointer.press(point.x, point.y);
+        // The taskbar is outside the display's work area. A press there must be
+        // a click even if the hand drifts: dragging a taskbar button hands the
+        // mouse to the shell, which can leave a jump list or task view owning
+        // the capture and swallow the next gestures. See `taskbarPress`.
+        const work = screen.getPrimaryDisplay().workArea;
+        const onTaskbar =
+          point.x < work.x ||
+          point.y < work.y ||
+          point.x >= work.x + work.width ||
+          point.y >= work.y + work.height;
+        systemPointer.press(point.x, point.y, onTaskbar);
         osPressed = true;
+        pressHand = { x, y };
+        pressHandAt = Date.now();
         return;
       }
 
       // A release is always safe to perform locally: the press may have
       // happened before the head moved, and an unmatched up is harmless while
       // a missing one leaves the desktop stuck in a drag.
-      if (osPressed) log.info('ipc', 'Pointer release.');
+      if (osPressed) {
+        log.info('ipc', 'Pointer release.', { held_ms: Date.now() - pressHandAt });
+      }
       releaseOsPointer();
       return;
     }
 
     if (kind === 'pointer.scroll') {
-      const notches = Number(detail['notches'] ?? 0);
+      // Windows units, 120 to a detent. The service sends the fraction of a
+      // detent the hand actually travelled, so a slow sweep arrives as many small
+      // deltas instead of one jump - that is what makes the page move smoothly.
+      // `notches` is still accepted for an older service build.
+      const delta = Number(detail['delta'] ?? Number(detail['notches'] ?? 0) * 120);
       const gaze = resolveGaze(detail['gaze']);
       detail['gaze'] = gaze;
       detail['systemPointer'] = settings.prefs.systemPointer;
       emit(EV.gestureEvent, msg);
-      // One wheel event per notch, in the notch's own direction. The service
+      // One wheel message per event, in the event's own direction. The service
       // has already accumulated slow hand movement, so this is the only place
-      // that needs to know Windows uses 120 units per detent.
+      // that knows how many units make a detent.
       if (!settings.prefs.systemPointer) return;
+      if (windowCycleOpen) {
+        log.debug('ipc', 'Ignored a scroll while the window switcher is open.');
+        return;
+      }
       // The wheel goes wherever the cursor is, and while the iPad is driving a
       // window the cursor is on that window - so the scroll belongs to it. With
       // nothing under remote control, a scroll aimed at the iPad has no laptop
       // meaning and is dropped, as before.
       if (gaze === 'tablet' && !remoteControllerActive()) return;
-      if (Number.isFinite(notches) && notches !== 0) systemPointer.wheel(notches);
+      if (Number.isFinite(delta) && delta !== 0) systemPointer.wheel(delta);
+      return;
+    }
+
+    // Left hand, three fingers pinched: cycle windows like Alt+Tab held down.
+    //
+    // The service emits `start` once the pose has held for two frames, a `step`
+    // for every `switch_step` of sideways travel, and `end` when the pinch is
+    // released. The desktop holds Alt between start and end, which is what makes
+    // the *shell's* switcher appear - its ordering is the one the user knows,
+    // and it also draws the highlight, so there is nothing to imitate here.
+    if (
+      kind === 'window.cycle.start' ||
+      kind === 'window.cycle.step' ||
+      kind === 'window.cycle.end'
+    ) {
+      detail['systemPointer'] = settings.prefs.systemPointer;
+      emit(EV.gestureEvent, msg);
+
+      if (kind === 'window.cycle.end') {
+        // Always release, whatever the other gates say: this is the frame where
+        // the user has let go of the pinch, and a held Alt is a stuck modifier.
+        endWindowCycle('pinch released');
+        return;
+      }
+
+      if (!settings.prefs.systemPointer) return;
+
+      if (kind === 'window.cycle.start') {
+        // A window is physically held in the right hand: the left hand is
+        // resting, not asking to switch. Same rule as the desktop slide.
+        if (windowDrag || grabHeld) {
+          log.debug('ipc', 'Ignored the window switcher while a window is held.');
+          return;
+        }
+        if (windowCycleOpen) return;
+        // Anything the hand was already holding is let go first, so the button
+        // cannot stay down while Alt owns the keyboard.
+        releaseOsPointer();
+        windowCycleOpen = true;
+        log.info('ipc', 'Window switcher open.');
+        // The switcher is a grid with more than a few windows open, so both axes
+        // are live. See `cycleStep`.
+        gestureHud().flash('WINDOWS', 'left pinch · slide to move · up/down for rows');
+        // Count the shell's windows and let the service scale its hand travel.
+        // Fire-and-forget: the first step is ~90 ms away, so the count lands
+        // before the hand has moved far.
+        void systemPointer.windowCount().then((count) => {
+          if (count !== null && count > 0) gestures.windowCount(count);
+        });
+        systemPointer.cycleBegin();
+        armWindowCycleWatchdog();
+        return;
+      }
+
+      // A step belongs to an open switcher. Without this a stale step (the
+      // service opened it, the desktop refused the start) would tap Tab into
+      // whatever the user is doing.
+      if (!windowCycleOpen) return;
+      // The shell's switcher is a grid once a few windows are open, so a step is
+      // either along the row (Tab) or between rows (Up/Down). The service picks
+      // the axis from whichever way the hand actually travelled.
+      systemPointer.cycleStep(
+        detail['direction'] === 'backward' ? -1 : 1,
+        detail['axis'] === 'vertical' ? 'vertical' : 'horizontal',
+      );
+      armWindowCycleWatchdog();
       return;
     }
 
@@ -1106,6 +1809,12 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
       // concept with no counterpart on the tablet, so there is nothing to route.
       // Only the master switch (systemPointer) still applies.
       if (!settings.prefs.systemPointer) return;
+      if (windowCycleOpen) {
+        // The pinched hand is driving the switcher; a desktop slide underneath
+        // it would leave Alt held over the wrong desktop.
+        log.debug('ipc', 'Ignored a desktop slide while the window switcher is open.');
+        return;
+      }
 
       // One gesture, two meanings, chosen by which screen the user is on.
       //
@@ -1158,6 +1867,16 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     }
 
     if (kind === 'window.grab') {
+      // One carry per fist. The gesture service emits a fresh `window.grab`
+      // whenever the laptop camera sees the fist start, and it can see the same
+      // fist again after a hand-off has already cleared the carry. Re-arming it
+      // here renamed nothing (`grabHwnd` is null by then) and left a second
+      // carry for the next release to try to send, which is how a successful
+      // hand-off was followed by "no iPad connected".
+      if (grabHeld) {
+        log.debug('ipc', 'Ignored a repeated grab while a carry is held.', {});
+        return;
+      }
       // A grab always belongs to the machine the hand is in front of.
       //
       // Reported: "When I look at the laptop and try to grab a window, nothing
@@ -1186,6 +1905,11 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     }
 
     if (kind === 'window.release') {
+      // Whether this release actually ends a carry. A hand-off already cleared
+      // `grabHeld` and flashed green; a late release from the same fist must not
+      // paint a grey "dropped" over that confirmation, which made a successful
+      // transfer look like a failure.
+      const wasCarrying = grabHeld;
       endWindowDrag();
       // Disarming is a cancel, not a routing decision: whatever the user was
       // looking at when they turned gestures off, the window stays where it is.
@@ -1196,36 +1920,36 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
       grabOwner = 'laptop';
       // A grab that never reached the laptop has no laptop window to release.
       if (fromTablet) return;
+      // Looking at the iPad and losing the fist is not the send confirmation by
+      // itself. The old code sent here, and turning the head was enough to move
+      // the hand out of the laptop camera's grab band, emit `window.release`, and
+      // transfer a window the user had only looked at. Keep the carry alive and
+      // let the iPad's own camera report the fist actually opening; that is the
+      // release the user asked for.
+      if (gaze === 'tablet' && receiverConnected() && wasCarrying) {
+        endWindowDrag();
+        // Re-arm the carry timeout: the physical drag is over but the hand is
+        // still closed in front of the iPad until it says otherwise.
+        grabHeldAt = Date.now();
+        log.info('ipc', 'Fist left the laptop while looking at the iPad; waiting for the iPad camera.');
+        // Deliberately no `window.release` to the renderer: that event clears
+        // `heldPanel` and the carry card, and the card is the prompt asking the
+        // user to open their hand on the iPad.
+        return;
+      }
       emit(EV.gestureEvent, msg);
-      // Releasing while looking at the iPad *is* the send gesture.
-      //
-      // Reported: "I should look over at the laptop, cup my fist in front to
-      // select the window, and when i look over at my iPad with something in my
-      // hand, it should show a preview of the window I have and if I look away it
-      // should disappear. But if i look at my iPad and release my fist, the
-      // window transfer should take place."
-      //
-      // The previous design required the window to be physically dragged past
-      // the laptop screen edge before it would move, which made the transfer
-      // reachable only by shoving the window off-screen - not what "carry it over
-      // by looking" means. Releasing toward the iPad is deliberate: the preview
-      // is already visible there, so the user has seen exactly what they are
-      // about to send and the release is the confirmation.
-      //
-      // The handoff handler also clears `grabHeld`, so the two paths cannot both
-      // send the same window: whichever sees the release first wins.
-      const sent = gaze === 'tablet' && receiverConnected() ? handOffToTablet('release') : false;
-      if (!sent && gaze === 'tablet') {
+      // Releasing while looking at the laptop is an ordinary drop, never a send.
+      // The carry is over: released, or nowhere to go.
+      grabHeld = false;
+      grabHeldAt = 0;
+      grabHwnd = null;
+      if (gaze === 'tablet' && wasCarrying) {
         // An iPad that has gone away mid-carry: the release still ends the
         // carry, it just has nowhere to send it.
         log.info('ipc', 'Released a carried window with no iPad connected.', {});
       }
-      // The carry is over either way: released, sent, or nowhere to go.
-      grabHeld = false;
-      grabHeldAt = 0;
-      grabHwnd = null;
       // A hand-off already flashed green; grey over the top would erase it.
-      if (!sent) carryIndicator().finish('dropped');
+      if (wasCarrying) carryIndicator().finish('dropped');
       return;
     }
 
@@ -1237,6 +1961,7 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
       // service emits `gesture.reset` once tracking has been gone long enough.
       if (kind === 'gesture.reset') {
         endWindowDrag();
+        endWindowCycle('gesture reset');
         // A reset caused by the head turning to the iPad is not a cancel: the
         // carry is what the turn is for, and the iPad will report the release.
         // Any other reset (hand lowered, camera lost, tracking disarmed) is.
@@ -1252,6 +1977,10 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
       if (currentOwner() === 'tablet') return;
       emit(EV.gestureEvent, msg);
       if (!settings.prefs.systemPointer) return;
+      if (windowCycleOpen) {
+        log.debug('ipc', 'Ignored dictation while the window switcher is open.');
+        return;
+      }
       // Dictation behaves like WisprFlow rather than a bare Win+H toggle.
       //
       // Reported: "I need dictation to work properly as well. Similar to
@@ -1318,8 +2047,7 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     lastPointer.x = x;
     lastPointer.y = y;
     const point = toScreenPoint(x, y);
-    if (isOwnCaptionButton(point)) {
-      log.warn('ipc', 'Ignored a hand click on ORBIT\'s own window buttons.', point);
+    if (blocksOwnCaptionClick(point)) {
       return;
     }
     systemPointer.click(point.x, point.y);
@@ -1331,36 +2059,18 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     if (!frame.armed) {
       releaseOsPointer();
       endWindowDrag();
+      endWindowCycle('disarmed');
+      stopCursorLoop();
       if (grabHeld) carryIndicator().finish('dropped');
       grabHeld = false;
       grabHeldAt = 0;
       return;
     }
-    // The iPad's live reading wins. Without one, fall back to the service's
-    // head-pose router. The renderer uses the same value for the relayed
-    // cursor, so both sides switch screens on the same frame.
-    // The service's gaze is live, so it outranks the remembered one.
-    //
-    // `lastPointer.gaze` is only ever a fallback for a frame that carries no
-    // routing of its own. Preferring the sticky value over `frame.gaze` is what
-    // pinned control to the iPad after the head had already come back: the iPad
-    // had stopped reporting (stale), but the remembered value still said
-    // 'tablet'. The freshly measured gaze is the better evidence every time.
-    // The service measures the user's head from the laptop camera on every
-    // frame, so when it has an opinion that opinion *is* where the user is
-    // looking. It is checked first for the same reason as `resolveGaze`: an iPad
-    // on a stand sees a face all session, and letting it outrank the laptop's own
-    // reading made the cursor freeze in bursts and broke window drags.
-    const decidedFromService = frame.gaze === 'tablet' || frame.gaze === 'laptop';
-    const decided = decidedFromService
-      ? (frame.gaze as 'laptop' | 'tablet')
-      : tabletGazeFresh()
-        ? tabletGaze.looking
-          ? 'tablet'
-          : 'laptop'
-        : lastPointer.gaze === 'tablet'
-          ? 'tablet'
-          : 'laptop';
+    // The iPad has already applied smoothing and dwell. Its fresh reading must
+    // outrank the laptop router's lost-face grace, or the next pointer frame
+    // immediately takes back the handoff and the OS cursor keeps moving here.
+    const local = frame.gaze === 'tablet' || frame.gaze === 'laptop' ? frame.gaze : null;
+    const decided = arbitrateGaze(local, tabletReading(), lastPointer.gaze);
     // No iPad: keep the OS cursor on this laptop even if the head is turned
     // toward where the iPad would be. Otherwise movement stops at the worst
     // possible moment and the user reasonably reads it as "gestures are broken".
@@ -1381,6 +2091,7 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     }
     lastPointer.gaze = settled ? gaze : 'laptop';
     lastPointerAt = Date.now();
+    if (frame.handVisible) noteHandBusy();
 
     if (settled && gaze === 'tablet') {
       // The hand follows the head: while the user looks at the iPad the OS
@@ -1406,7 +2117,12 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
       // tracking is really gone, which is what ends the physical move.
       return;
     }
-    if (!settings.prefs.systemPointer) return;
+    if (!settings.prefs.systemPointer) {
+      // The user turned hand control off: a segment already in flight must not
+      // keep steering the real cursor.
+      stopCursorLoop();
+      return;
+    }
     lastPointer.x = frame.x;
     lastPointer.y = frame.y;
 
@@ -1422,96 +2138,88 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     if (frame.scrolling && !windowDrag) return;
 
     if (!windowDrag) {
+      // A press stays a click until the *hand* has moved far enough.
+      //
+      // The limits are in frame units, which is what the hand does: 1.2% of the
+      // frame is about 48 px at the default gain on a 1920-wide screen, and 3% is
+      // a deliberate move. See `pressHand` for why this cannot be done in px.
+      if (osPressed && pressHand) {
+        const held = Date.now() - pressHandAt;
+        const settling = held < HAND_CLICK_SETTLE_MS;
+        const slop = settling ? HAND_CLICK_SLOP : HAND_DRAG_SLOP;
+        if (Math.hypot(frame.x - pressHand.x, frame.y - pressHand.y) < slop) {
+          if (held >= HAND_CLICK_COMMIT_MS && !frame.pinch) {
+            // Only an already-open hand may end the press. While the pinch is
+            // still held the user may be about to drag, and committing at 170 ms
+            // was exactly what stopped a slow drag from ever starting: the button
+            // went up, the next movement was only a cursor move, and the window
+            // or text selection never followed. The service's `pointer.release`
+            // is the real end of a press; this path only clears a press whose
+            // pinch state was already lost.
+            releaseOsPointer();
+            pressHand = null;
+            log.debug('ipc', 'Click committed after the pinch ended.', {
+              held_ms: held,
+            });
+          } else {
+            // Still deciding whether this is a click. The cursor keeps following
+            // the hand here; `SystemPointer.move` holds it within a few pixels of
+            // the press point, so the click cannot slide off its target. Freezing
+            // it instead is what made every click look like a momentary freeze.
+            const frozen = toScreenPoint(frame.x, frame.y);
+            aimCursor(frozen.x, frozen.y);
+            return;
+          }
+        } else {
+          // The hand really moved: from here on this is a drag.
+          pressHand = null;
+        }
+      }
       const point = toScreenPoint(frame.x, frame.y);
-      systemPointer.move(point.x, point.y);
+      aimCursor(point.x, point.y);
       return;
     }
 
     // Direct manipulation: a hand movement of one screen width moves the window
-    // the same distance. The grab origin is the hand position at the moment the
-    // hold completed, so the window does not jump on pickup.
-    //
-    // Eased rather than snapped. Window positions were sent raw every frame and
-    // rounded to whole pixels, so at 30 Hz with landmark jitter the window
-    // juddered and could jump several pixels on a single bad frame. Following a
-    // target that moves a fraction of the way each frame turns those jumps into
-    // motion the eye reads as smooth, and it costs one frame of latency.
-    const targetX = windowDrag.left + (frame.x - windowDrag.grabX) * windowDrag.screenWidth;
-    const targetY = windowDrag.top + (frame.y - windowDrag.grabY) * windowDrag.screenHeight;
-
-    // Ease first, then decide, so the edge test sees where the window actually
-    // is this frame rather than where it was at the start of it.
-    if (windowDrag.smoothX === null || windowDrag.smoothY === null) {
-      windowDrag.smoothX = targetX;
-      windowDrag.smoothY = targetY;
-    } else {
-      windowDrag.smoothX += (targetX - windowDrag.smoothX) * WINDOW_DRAG_EASING;
-      windowDrag.smoothY += (targetY - windowDrag.smoothY) * WINDOW_DRAG_EASING;
+    // the same distance. The origin is taken from the *first drag frame*, not
+    // from the grab event; see `grabX` above.
+    stopCursorLoop();
+    if (windowDrag.grabX === null || windowDrag.grabY === null) {
+      windowDrag.grabX = frame.x;
+      windowDrag.grabY = frame.y;
     }
+    const targetX =
+      windowDrag.left +
+      (frame.x - windowDrag.grabX) * windowDrag.screenWidth * WINDOW_DRAG_GAIN;
+    const targetY =
+      windowDrag.top +
+      (frame.y - windowDrag.grabY) * windowDrag.screenHeight * WINDOW_DRAG_GAIN;
 
-    // Hand the window to the iPad only when the user *deliberately* pushes it off
-    // the laptop while looking at the tablet.
+    // Start a new segment from wherever the window has been drawn to.
     //
-    // Reported: "If I grab it, it should move within the laptop first. Only if I
-    // then look at the iPad and drag the window out of bounds of the computer
-    // screen, should it hide it from the computer and transfer it to the iPad."
-    //
-    // So the drag is bounded by the laptop and gaze alone never moves a window.
-    // Crossing the edge while looking at the laptop just stops at the border;
-    // crossing it while looking at the tablet is the handoff.
-    if (!windowDrag.handedOff) {
-      const { screenLeft, screenTop, screenWidth, screenHeight } = windowDrag;
-      const lookingAtTablet = resolveGaze(lastPointer.gaze) === 'tablet';
-      // The window must be *at* the edge, not merely past it.
-      //
-      // Hand coordinates are normalised 0..1, so the furthest the window can
-      // travel is one screen width from where it was grabbed — and a window
-      // grabbed mid-screen never reaches a point 15% of a screen *beyond* the
-      // right edge. An overshoot threshold made the handoff unreachable in
-      // practice. Touching the edge is already deliberate: the drag is clamped
-      // there, so the user has visibly pushed as far as they can go.
-      const overshoot = 0;
-      const pastLeft = windowDrag.smoothX !== null && windowDrag.smoothX < screenLeft - overshoot;
-      const pastRight =
-        windowDrag.smoothX !== null && windowDrag.smoothX > screenLeft + screenWidth + overshoot;
-      const pastTop = windowDrag.smoothY !== null && windowDrag.smoothY < screenTop - overshoot;
-      const pastBottom =
-        windowDrag.smoothY !== null &&
-        windowDrag.smoothY > screenTop + screenHeight + overshoot;
-
-      if (lookingAtTablet && (pastLeft || pastRight || pastTop || pastBottom)) {
-        windowDrag.handedOff = true;
-        // One implementation of "send it": it also ends the physical drag and
-        // clears the carry, so a release that follows cannot send it twice.
-        handOffToTablet('release');
-        return;
-      }
-    }
-    // Keep the window on the laptop while the user is looking at the laptop.
-    //
-    // This is the other half of the report: "it should move within the laptop
-    // first". Without a clamp the window followed the hand straight off the
-    // right edge and vanished from the screen it was being dragged on, which is
-    // not what picking a window up should do.
-    const bounds = windowDrag;
-    const clampMinX = bounds.screenLeft;
-    const clampMaxX = bounds.screenLeft + bounds.screenWidth;
-    const clampMinY = bounds.screenTop;
-    const clampMaxY = bounds.screenTop + bounds.screenHeight;
-    const restingOnLaptop = resolveGaze(lastPointer.gaze) !== 'tablet';
-    const sendX = restingOnLaptop
-      ? Math.min(Math.max(windowDrag.smoothX, clampMinX), clampMaxX)
-      : windowDrag.smoothX;
-    const sendY = restingOnLaptop
-      ? Math.min(Math.max(windowDrag.smoothY, clampMinY), clampMaxY)
-      : windowDrag.smoothY;
-    if (!windowDrag.pinned) systemPointer.moveWindow(sendX, sendY);
-    carryIndicator().move(sendX, sendY);
+    // The pointer stream is the hand landmarker's rate - 10-20 Hz once a hand is
+    // in view, which is what "it feels like it is trying to react but is being
+    // slowed down by something" was describing. A window that only moved when a
+    // sample arrived stepped, and the step was bigger the later the sample was.
+    // Drawing a straight line to the new target over one sample interval, at
+    // 60 Hz, keeps the window's speed equal to the hand's and removes the steps
+    // without adding an easing tail on top of the inference latency.
+    const now = Date.now();
+    const gap = windowDrag.lastFrameAt === 0 ? 60 : now - windowDrag.lastFrameAt;
+    windowDrag.lastFrameAt = now;
+    windowDrag.segmentMs = segmentDuration(gap);
+    windowDrag.segmentStart = now;
+    windowDrag.fromX = windowDrag.smoothX ?? targetX;
+    windowDrag.fromY = windowDrag.smoothY ?? targetY;
+    windowDrag.toX = targetX;
+    windowDrag.toY = targetY;
+    stepWindowDrag(now);
   });
   gestures.on('error', (message: string) => {
     log.error('ipc', 'Gesture bridge reported an error.', message);
     releaseOsPointer();
     endWindowDrag();
+    endWindowCycle('gesture error');
     emit(EV.gestureState, { state: 'failed', error: message });
   });
 
@@ -1519,11 +2227,13 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
   ipcMain.handle(IPC.gestureRestart, () => {
     releaseOsPointer();
     endWindowDrag();
+    endWindowCycle('restart');
     return gestures.restart();
   });
   ipcMain.handle(IPC.gestureStop, () => {
     releaseOsPointer();
     endWindowDrag();
+    endWindowCycle('stopped');
     gestures.stop();
   });
   ipcMain.handle(IPC.gestureArm, () => {
@@ -1543,6 +2253,7 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     // and a wedged helper must not leave the OS button down or a window moving.
     releaseOsPointer();
     endWindowDrag();
+    endWindowCycle('disarmed');
     const ok = gestures.disarm();
     if (ok) settings.update({ gestureArmedByDefault: false });
     return {

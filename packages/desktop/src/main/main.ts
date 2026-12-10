@@ -9,6 +9,7 @@ import { SystemPointer } from './system-pointer.js';
 import { initLogging, log, logFile, startFreezeWatchdog } from './log.js';
 import { carryIndicator } from './carry-indicator.js';
 import { gestureHud } from './gesture-hud.js';
+import { peaceHud } from './peace-hud.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -44,10 +45,21 @@ if (!primaryInstance) {
 } else {
   app.on('second-instance', () => {
     log.info('app', 'Second launch redirected to the running window.');
-    if (mainWindow) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
+      return;
     }
+    // The window was closed while the process stayed alive (an overlay kept
+    // `window-all-closed` from firing, or a quit was interrupted). The launch
+    // that just happened is the user asking for the app, so build the window
+    // again rather than leaving them with a process they cannot see or reach.
+    log.info('app', 'Second launch rebuilt the window.');
+    // Before `whenReady` the first launch is still building its own window and
+    // has not registered the IPC handlers yet, so a window created here would be
+    // a blank shell. Nothing is lost by waiting: that launch is seconds away.
+    if (!app.isReady()) return;
+    createWindow();
   });
 }
 
@@ -75,18 +87,37 @@ function createWindow(): void {
     },
   });
 
-  mainWindow.once('ready-to-show', () => {
-    log.info('window', 'Renderer ready; showing the window.');
-    mainWindow?.show();
-  });
+  // Show as soon as the document is ready, not after the first full paint.
+  //
+  // `ready-to-show` waits for the renderer's first paint, which in development
+  // means waiting for Vite to transform the whole module graph: measured at
+  // 3.6 s from `app: Ready` to the window appearing, on a launch that had
+  // nothing else to do. The window's own background is already ORBIT's dark
+  // colour, so showing it earlier costs no white flash and the shell fills in a
+  // moment later. `ready-to-show` is kept as a fallback, and so is a timer for a
+  // renderer that never gets that far - a hidden app is worse than a dark one.
+  let shown = false;
+  const showWindow = (reason: string): void => {
+    if (shown || !mainWindow || mainWindow.isDestroyed()) return;
+    shown = true;
+    log.info('window', 'Showing the window.', { reason });
+    mainWindow.show();
+  };
+  mainWindow.once('ready-to-show', () => showWindow('first paint'));
+  mainWindow.webContents.once('dom-ready', () => showWindow('dom ready'));
+  const showFallback = setTimeout(() => showWindow('startup fallback'), 1500);
+  showFallback.unref?.();
 
   mainWindow.on('closed', () => {
     log.info('window', 'Window closed.');
-    // The carry overlay is a second visible window, and `window-all-closed` only
-    // fires once every window is gone. Destroying it first keeps "close ORBIT" a
-    // single action instead of leaving a ghost ring on the desktop and a process
-    // that will not exit.
+    // The overlays are ordinary windows too, so `window-all-closed` only fires
+    // once every one of them is gone. They are hidden but alive between
+    // gestures, which meant closing ORBIT left a process with no visible window
+    // at all - and the next launch then refused to start with "ORBIT is already
+    // running" and nothing on screen to use. Tear them down with the window.
     carryIndicator().destroy();
+    gestureHud().destroy();
+    peaceHud().destroy();
     mainWindow = null;
   });
 
@@ -193,13 +224,27 @@ app.whenReady().then(() => {
 
   const settings = new Settings(app.getPath('userData'));
   client = new OrbitClient(settings);
-  gestures = new GestureBridge(repoRoot);
+  gestures = new GestureBridge(repoRoot, app.getPath('userData'));
   const pointer = new SystemPointer(join(app.getPath('userData'), 'orbit', 'pointer-agent.ps1'));
   systemPointer = pointer;
 
   registerIpc({ client, settings, getWindow: () => mainWindow, desktopCapturer, gestures, systemPointer: pointer });
 
   createWindow();
+
+  // Start the camera while the renderer is still loading, not after it mounts.
+  //
+  // The renderer used to be the only caller of `gestureStart()`: it had to
+  // load, receive preferences over IPC and run an effect first, and only then
+  // did the Python service begin its ~6 s of imports and model loading. Starting
+  // it here overlaps that work with the window load instead of adding to it.
+  // `start()` is idempotent and the renderer's own call becomes a no-op, and
+  // this still respects a stored "tracking off" so the camera never opens for
+  // someone who disabled it.
+  if (settings.prefs.gestureTrackingEnabled) {
+    log.info('gestures', 'Starting the gesture service alongside the window.');
+    void gestures.start();
+  }
 
   app.on('activate', () => {
     if (!mainWindow) createWindow();
@@ -219,6 +264,7 @@ app.on('before-quit', () => {
   log.info('app', 'Quitting.');
   carryIndicator().destroy();
   gestureHud().destroy();
+  peaceHud().destroy();
   client?.dispose();
   gestures?.stop();
   systemPointer?.dispose();
