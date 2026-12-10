@@ -195,6 +195,21 @@ POINTER_HZ = 45
 # opening the hand ends the scroll immediately.
 SCROLL_STICKY_MS = 150
 
+# How long after a confirmed right-hand frame the pointer may keep following a
+# hand whose label has flipped to the other side.
+#
+# MediaPipe relabels the right hand `Left` when it travels toward the edge of the
+# frame or when a held object confuses the classifier. Refusing every explicit
+# Left froze the cursor mid-screen - the reported "invisible barrier" on the
+# right - because the hand that had been the cursor was still exactly where it
+# was, only the classifier's opinion had changed.
+#
+# Keeping it unconditionally was worse in the other direction: once the right
+# hand actually left the frame, a left hand resting nearby could inherit the
+# cursor. A short window is the compromise - a label flicker is ridden out, a
+# hand that really is absent loses control a moment later.
+POINTER_LABEL_GRACE_MS = 1000
+
 # How often a pinch that did not become a scroll may be described in the log.
 # See the `pinch, not scroll:` line.
 PINCH_DIAG_MS = 1000
@@ -408,6 +423,13 @@ class GestureService:
         # The last position of a closed left hand, so a frame where the detector
         # loses the hand entirely can hold the swipe instead of resetting it.
         self._left_anchor_last: tuple[float, float] | None = None
+        # Where the *other* (left-labelled) hand was while a right-labelled one
+        # was also present, and when. Used by the label-flip keep so a left hand
+        # sitting near the cursor cannot inherit it when the right hand's label
+        # changes. Only written when both labels exist, so a lone relabelled
+        # right hand does not count as the left hand against itself.
+        self._left_seen_anchor: tuple[float, float] | None = None
+        self._left_seen_at = 0.0
         # When the scroll pose was last seen. Used to keep the scroll "sticky"
         # across a brief flicker without latching it on forever.
         self._scroll_seen_ms = 0
@@ -416,6 +438,10 @@ class GestureService:
         # Where the hand that is driving the cursor was last frame. Used to keep
         # the same hand chosen when a second one also claims to be the right hand.
         self._pointer_anchor: tuple[float, float] | None = None
+        # When the chosen pointer hand last carried the preferred label. The
+        # label-flip keep only fires for a moment after this; see
+        # POINTER_LABEL_GRACE_MS.
+        self._pointer_right_at = 0.0
         # A hand resting on a keyboard or held low at launch is not a pointing
         # pose. Until the pointer has been seen once near the middle of the
         # frame, do not move the OS cursor at all: otherwise the first frame
@@ -571,6 +597,10 @@ class GestureService:
         self._calibrating = False
         self._pointer_ready = False
         self._pointer_origin = None
+        self._pointer_anchor = None
+        self._pointer_right_at = 0.0
+        self._left_seen_anchor = None
+        self._left_seen_at = 0.0
         self.smoother.reset()
         return [
             GestureEvent(
@@ -1016,9 +1046,44 @@ class GestureService:
                 (a.x, a.y) if (a := pointer_anchor(candidate)) is not None else None
                 for candidate in result.hands
             ]
+            # Remember where the other hand is while the labels are trustworthy.
+            # If the right hand is relabelled Left, this anchor is what tells a
+            # genuinely different left hand apart from the same right hand.
+            now_mono = time.monotonic()
+            right_anchors = [
+                hand_anchors[index]
+                for index, label in enumerate(result.hand_labels)
+                if str(label).strip().lower() == preferred_hand.lower()
+                and index < len(hand_anchors)
+                and hand_anchors[index] is not None
+            ]
+            left_anchors = [
+                hand_anchors[index]
+                for index, label in enumerate(result.hand_labels)
+                if str(label).strip().lower() == "left"
+                and index < len(hand_anchors)
+                and hand_anchors[index] is not None
+            ]
+            if right_anchors and left_anchors:
+                # The genuine other hand is the Left detection farthest from
+                # the Right cluster: a duplicate of the right hand can also be
+                # labelled Left, and must not become the anchor that blocks the
+                # right hand's own label-flip keep.
+                def _nearest_right(anchor: tuple[float, float]) -> float:
+                    return min(
+                        ((anchor[0] - other[0]) ** 2 + (anchor[1] - other[1]) ** 2) ** 0.5
+                        for other in right_anchors
+                    )
+
+                self._left_seen_anchor = max(left_anchors, key=_nearest_right)
+                self._left_seen_at = now_mono
             # A held object makes the detector report two hands where there is
             # one. Collapse them before anything reads the labels.
-            distinct = dedupe_hands(hand_anchors, result.hand_scores)
+            distinct = dedupe_hands(
+                hand_anchors,
+                result.hand_scores,
+                labels=result.hand_labels,
+            )
             distinct_labels = [result.hand_labels[i] for i in distinct if i < len(result.hand_labels)]
             distinct_anchors = [hand_anchors[i] for i in distinct]
             distinct_scores = [
@@ -1030,6 +1095,22 @@ class GestureService:
                 anchors=distinct_anchors,
                 near=self._pointer_anchor,
                 scores=distinct_scores,
+                # Only while the cursor has a history and the hand driving it
+                # was recently confirmed as the right one. Without that, a lone
+                # left hand would start moving the pointer on its own.
+                allow_label_flip=(
+                    self._pointer_ready
+                    and self._pointer_anchor is not None
+                    and self._pointer_right_at > 0.0
+                    and now_mono - self._pointer_right_at <= POINTER_LABEL_GRACE_MS / 1000.0
+                ),
+                # Only a fresh left-hand anchor is meaningful; a stale one could
+                # block a relabelled right hand that has moved onto that spot.
+                avoid=(
+                    self._left_seen_anchor
+                    if now_mono - self._left_seen_at <= POINTER_LABEL_GRACE_MS / 1000.0
+                    else None
+                ),
             )
             hand_index = distinct[local_index] if local_index is not None and local_index < len(distinct) else None
             # Two hands and no Right label: MediaPipe sometimes calls both of
@@ -1116,6 +1197,8 @@ class GestureService:
                 if hand_index is not None and hand_index < len(result.hand_labels)
                 else ""
             )
+            if hand_label.strip().lower() == preferred_hand.lower():
+                self._pointer_right_at = time.monotonic()
             hand_score = (
                 result.hand_scores[hand_index]
                 if hand_index is not None and hand_index < len(result.hand_scores)

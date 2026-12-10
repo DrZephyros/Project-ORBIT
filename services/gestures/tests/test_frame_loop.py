@@ -118,6 +118,47 @@ def test_the_frame_loop_survives_every_pose() -> None:
     assert any(m.get("type") == "status" for m in sent), "no status frame went out"
 
 
+def test_a_flipped_label_does_not_freeze_the_cursor() -> None:
+    """MediaPipe relabels a moving right hand `Left`; the cursor must survive it.
+
+    Reported as an "invisible barrier" at the edge of the screen: the hand was
+    still exactly where the cursor was, but `choose_hand` refused every explicit
+    Left and the pointer stopped until the label came back. The frame loop has to
+    keep the same hand for a moment after a confirmed right-hand frame.
+    """
+    service = serve.GestureService()
+    # The synthetic loop runs far faster than real time, so the intent gate's
+    # 33 ms dwell would never elapse. Start it open; the pose below keeps it in
+    # the zone (`palm_camera_dot` = 1.0, well clear of the mouth).
+    service._intent_active = True
+    hand = make_anatomical_hand(Point(0.72, 0.72), curled=False)
+    world = make_world_hand()
+    frames = [(hand, world, "Right")] * 10 + [(hand, world, "Left")] * 10
+    sent: list[dict] = []
+
+    async def fake_broadcast(message, **kwargs):
+        sent.append(message)
+
+    tracker = FakeTracker(frames)
+    service.broadcast = fake_broadcast
+    service.tracker = tracker
+
+    real_tracker = serve.Tracker
+    serve.Tracker = lambda *args, **kwargs: tracker
+    try:
+        asyncio.run(asyncio.wait_for(service.run(), timeout=60))
+    except _Exhausted:
+        pass
+    finally:
+        serve.Tracker = real_tracker
+
+    pointer_frames = [m for m in sent if m.get("type") == "pointer"]
+    assert pointer_frames, "no pointer frame went out"
+    visible = [m for m in pointer_frames if m.get("x") is not None]
+    assert visible, "the pointer never became visible"
+    assert pointer_frames[-1].get("x") is not None, "the flipped label froze the cursor"
+
+
 def test_the_middle_of_the_frame_is_the_middle_of_the_screen() -> None:
     """The mapping is deliberately this simple.
 

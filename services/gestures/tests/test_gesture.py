@@ -357,6 +357,32 @@ def test_a_held_object_is_not_two_hands() -> None:
         dedupe_hands([(0.03, 0.62), (0.04, 0.63)], [0.61, 0.98]) == [1],
     )
 
+    # A Left and a Right this close are two hands (or one hand and a reflection),
+    # never one object. Merging them kept only the higher score, and when that
+    # survivor was the Left the pointer had no right hand left to follow:
+    #
+    #   hand pick: chose None of 2 ([0] Left 1.00 at=0.40,0.81 [1] Right 0.96 ...)
+    #
+    # The cursor froze while a perfectly good Right detection sat next to it.
+    check(
+        "opposite labels are never merged into one hand",
+        dedupe_hands(
+            [(0.40, 0.81), (0.44, 0.84)],
+            [1.0, 0.96],
+            labels=["Left", "Right"],
+        )
+        == [0, 1],
+    )
+    check(
+        "and two detections that agree still merge",
+        dedupe_hands(
+            [(0.40, 0.81), (0.44, 0.84)],
+            [1.0, 0.96],
+            labels=["Left", "Left"],
+        )
+        == [0],
+    )
+
     # The hand that was the cursor keeps it when its label is *missing*: that is
     # what a held object does to the classifier. An explicit "Left" is different -
     # that hand must never take over the right hand's pointer or grab.
@@ -368,6 +394,45 @@ def test_a_held_object_is_not_two_hands() -> None:
         ["Left", "Left", "Left"], prefer="Right", anchors=anchors, near=(0.90, 0.66), scores=scores
     )
     check("a left hand cannot inherit the right hand's cursor", kept_left is None, f"{kept_left} ({why_left})")
+
+    # The same hand with a flipped label, still where the cursor was. This is the
+    # "invisible barrier" at the right of the screen: MediaPipe called the moving
+    # right hand Left, no candidate carried the Right label, and the cursor froze
+    # at the last position it had reached.
+    flipped, why_flipped = choose_hand(
+        ["Left"],
+        prefer="Right",
+        anchors=[(0.90, 0.66)],
+        near=(0.90, 0.65),
+        scores=[0.91],
+        allow_label_flip=True,
+    )
+    check("the hand that was the cursor keeps it when its label flips", flipped == 0, f"{flipped} ({why_flipped})")
+    check("and the log says the label flipped", why_flipped == "kept (label flipped)", why_flipped)
+    # Without the grace the caller grants after a confirmed right-hand frame, the
+    # same frame must stay refused: a left hand may not inherit the pointer.
+    check(
+        "a flipped label is refused without the grace",
+        choose_hand(
+            ["Left"], prefer="Right", anchors=[(0.90, 0.66)], near=(0.90, 0.65), scores=[0.91]
+        )[0]
+        is None,
+    )
+    # If the candidate is closer to where the *other* hand was than to the
+    # cursor, it is the left hand and must not inherit the pointer.
+    check(
+        "a left hand sitting near the cursor is not mistaken for a flipped label",
+        choose_hand(
+            ["Left"],
+            prefer="Right",
+            anchors=[(0.90, 0.66)],
+            near=(0.90, 0.65),
+            scores=[0.91],
+            allow_label_flip=True,
+            avoid=(0.90, 0.66),
+        )[0]
+        is None,
+    )
 
     # Half a hand's travel: an unrelated hand further away cannot take over.
     taken, why_taken = choose_hand(

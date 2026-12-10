@@ -1999,6 +1999,7 @@ def dedupe_hands(
     anchors: Sequence[Sequence[float] | None],
     scores: Sequence[float] | None = None,
     distance: float = SAME_HAND_DISTANCE,
+    labels: Sequence[str] | None = None,
 ) -> list[int]:
     """Indices of the detections that are distinct objects.
 
@@ -2010,6 +2011,13 @@ def dedupe_hands(
 
     The survivor of a merged pair is the one with the higher score, so a real hand
     and its reflection in a phone screen resolve to the hand.
+
+    A known Left and a known Right are *never* merged, however close they are.
+    They cannot be one object: two hands held together, or a hand and the other
+    hand's reflection, are two real detections. Merging them kept only the higher
+    score, and when that survivor happened to carry the wrong label the pointer
+    had no right hand left to follow and froze. Proximity alone is not identity
+    when the classifier has given the two detections opposite answers.
     """
     keep: list[int] = []
     for index, anchor in enumerate(anchors):
@@ -2020,6 +2028,8 @@ def dedupe_hands(
         for position, kept in enumerate(keep):
             other = anchors[kept]
             if other is None:
+                continue
+            if _labels_disagree(labels, index, kept):
                 continue
             distance_apart = ((anchor[0] - other[0]) ** 2 + (anchor[1] - other[1]) ** 2) ** 0.5
             if distance_apart <= distance:
@@ -2035,6 +2045,19 @@ def dedupe_hands(
     return keep
 
 
+def _labels_disagree(
+    labels: Sequence[str] | None, left_index: int, right_index: int
+) -> bool:
+    """True when two detections carry opposite, known handedness labels."""
+    if labels is None:
+        return False
+    if left_index >= len(labels) or right_index >= len(labels):
+        return False
+    first = str(labels[left_index]).strip().lower()
+    second = str(labels[right_index]).strip().lower()
+    return {first, second} == {"left", "right"}
+
+
 def choose_hand(
     labels: Sequence[str],
     prefer: str = "Right",
@@ -2042,6 +2065,8 @@ def choose_hand(
     near: Sequence[float] | None = None,
     scores: Sequence[float] | None = None,
     max_jump: float = 0.25,
+    allow_label_flip: bool = False,
+    avoid: Sequence[float] | None = None,
 ) -> tuple[int | None, str]:
     """`pick_hand_index`, plus which rule decided. See that function.
 
@@ -2062,10 +2087,11 @@ def choose_hand(
         # is still the cursor: same place, next frame, nothing about it changed but
         # a classifier's opinion.
         #
-        # The radius is half a hand's frame travel, so an unrelated hand that
-        # happens to be near the last cursor position cannot take over, and with no
-        # history at all (`near` is None) the rule cannot fire - a lone left hand
-        # still never starts moving the pointer.
+        # Without history (`near` is None) neither rule can fire, so a lone left
+        # hand still never starts moving the pointer. A hand with a missing or
+        # unknown label must be within half a hand's frame travel of the cursor.
+        # An explicitly opposite label is handled separately below, under the
+        # tighter conditions the caller controls (`allow_label_flip`, `avoid`).
         if anchors is not None and near is not None and len(anchors) == len(labels):
             # Never keep the *other* hand. The fallback exists for a missing or
             # confused label on the hand that was already the cursor (a phone in
@@ -2073,15 +2099,41 @@ def choose_hand(
             # into the right one. Reported: "Left hand grab should move between
             # desktops but it grabs windows, which is the right hand fist's job."
             other = "left" if want == "right" else "right" if want == "left" else ""
+            best_flip: tuple[float, int] | None = None
             for index, anchor in enumerate(anchors):
                 if not anchor:
                     continue
                 label = str(labels[index]).strip().lower()
-                if other and label == other:
-                    continue
                 distance = ((anchor[0] - near[0]) ** 2 + (anchor[1] - near[1]) ** 2) ** 0.5
+                if other and label == other:
+                    # MediaPipe sometimes relabels the hand that is already
+                    # driving the cursor: the right hand becomes Left as it
+                    # travels toward the edge of the frame, or when a held object
+                    # confuses the classifier. Refusing every explicit Left then
+                    # froze the pointer mid-screen - the reported "invisible
+                    # barrier" on the right.
+                    #
+                    # The keep is bounded twice. It must be within one frame's
+                    # travel of the cursor (`max_jump`; the pointer anchor moves
+                    # with the hand every frame it is kept, so a slow sweep stays
+                    # tracked), and the caller only enables it for a short grace
+                    # after a confirmed right-hand frame. `avoid` is where the
+                    # *other* hand was last seen: a candidate that is closer to
+                    # that anchor is the left hand, not a relabelled right one,
+                    # and must not inherit the cursor.
+                    if not allow_label_flip or distance > max_jump:
+                        continue
+                    if avoid is not None:
+                        d_avoid = ((anchor[0] - avoid[0]) ** 2 + (anchor[1] - avoid[1]) ** 2) ** 0.5
+                        if d_avoid <= distance:
+                            continue
+                    if best_flip is None or distance < best_flip[0]:
+                        best_flip = (distance, index)
+                    continue
                 if distance <= max_jump * 0.5:
                     return index, "kept"
+            if best_flip is not None:
+                return best_flip[1], "kept (label flipped)"
         return None, "no preferred label"
     if len(candidates) == 1:
         return candidates[0], "only"
@@ -2112,6 +2164,8 @@ def pick_hand_index(
     near: Sequence[float] | None = None,
     scores: Sequence[float] | None = None,
     max_jump: float = 0.25,
+    allow_label_flip: bool = False,
+    avoid: Sequence[float] | None = None,
 ) -> int | None:
     """Which detected hand should drive the cursor.
 
@@ -2151,6 +2205,8 @@ def pick_hand_index(
         near=near,
         scores=scores,
         max_jump=max_jump,
+        allow_label_flip=allow_label_flip,
+        avoid=avoid,
     )[0]
 
 

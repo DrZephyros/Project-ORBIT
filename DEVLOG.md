@@ -8,6 +8,42 @@ Newest entries first.
 
 ---
 
+## 2026-12-11 — A close Right is still a Right, and a flipped label keeps the cursor
+
+Two separate ways the pointer stopped moving while a perfectly good hand was in
+frame. Both were visible in the log as `chose None of 2`:
+
+```
+[0] Left score=1.00 at=0.40,0.81 [1] Right score=0.96 at=0.44,0.84
+[0] Left score=0.98 at=0.35,0.64 [1] Left score=0.96 at=0.34,0.61
+```
+
+1. **Dedupe merged opposite hands.** `dedupe_hands` collapsed anything within
+   `0.06` of the frame into one detection, regardless of label. When a Left and
+   a Right sat close together it kept the higher-scoring one — often the Left —
+   and the pointer had no right hand left to follow. Opposite, known labels now
+   never merge: two detections that disagree about handedness are two hands, not
+   one object seen twice. Same-label duplicates still merge as before.
+
+2. **A relabelled right hand was refused.** MediaPipe calls the right hand
+   `Left` near the edge of the frame, or when a held object confuses it. The
+   cursor then froze at its last position until the label came back — the
+   "invisible barrier". A candidate with the wrong label is now kept while it is
+   within one frame's travel of the cursor **and** the hand driving the cursor
+   was confirmed Right in the last second. So a label flicker is ridden out,
+   while the left hand cannot inherit the pointer once the right hand is really
+   gone. When both hands are visible, the position of the left one is remembered
+   and a candidate closer to *that* anchor is still refused, so a genuine left
+   hand sitting by the cursor is not mistaken for a flipped right one.
+
+A frame-loop regression test drives ten Right frames followed by ten Left frames
+at the same position and asserts the pointer stays visible, and the dedupe and
+choice rules have direct unit checks.
+
+Verified: 456 gesture checks, 244 pytest tests, 5 frame-loop tests.
+
+---
+
 ## 2026-12-11 — Revert the regressions, restore fixed cursor mapping
 
 Reverted the hand-label continuity change: it could let a hand with the wrong
