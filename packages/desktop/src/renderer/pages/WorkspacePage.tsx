@@ -84,7 +84,7 @@ export function WorkspacePage({
                 className={state.activeReceiverId === receiver.id ? 'is-active' : ''}
                 onClick={() => setActiveReceiver(receiver.id)}
               >
-                {receiver.kind === 'ipad' ? 'iPad' : 'Laptop'}
+                {receiver.kind === 'ipad' ? 'Mobile' : 'Laptop'}
               </button>
             ))}
           </div>
@@ -181,7 +181,7 @@ export function WorkspacePage({
                   <button
                     className="btn btn-sm btn-ghost"
                     onClick={() => void returnPanel(panel.id)}
-                    title="Stop sharing this panel and remove it from the iPad"
+                    title="Stop sharing this panel and remove it from the device"
                   >
                     Return
                   </button>

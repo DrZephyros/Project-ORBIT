@@ -1115,3 +1115,63 @@ button {
   font-size: 16px;
   pointer-events: none;
 }
+
+/* -------------------------------------------------------- phone comfort -- */
+/* iPad-sized layouts already fit, but phones are narrower. The six pairing
+   cells were 54px wide plus gaps, which overflowed a 390px screen; the
+   workspace bar also carried more controls than a phone can show comfortably. */
+@media (max-width: 480px) {
+  :root {
+    --radius: 12px;
+    --tap: 46px;
+  }
+
+  .screen {
+    padding: calc(16px + var(--safe-t)) calc(14px + var(--safe-r))
+      calc(16px + var(--safe-b)) calc(14px + var(--safe-l));
+  }
+
+  .pair h1 {
+    font-size: 23px;
+    margin-top: 22px;
+  }
+
+  .pair p {
+    font-size: 14px;
+    margin-bottom: 20px;
+  }
+
+  .code-input {
+    gap: 5px;
+  }
+
+  .code-cell {
+    width: min(13vw, 46px);
+    height: 58px;
+    border-radius: 10px;
+    font-size: 24px;
+  }
+
+  .btn {
+    padding: 0 15px;
+  }
+
+  .ws-bar {
+    gap: 8px;
+    padding: 8px 12px;
+  }
+
+  .ws-bar h2 {
+    font-size: 14px;
+    max-width: 46vw;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ws-bar .btn {
+    min-height: 38px;
+    padding: 0 12px;
+    font-size: 13px;
+  }
+}

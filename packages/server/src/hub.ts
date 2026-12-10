@@ -10,7 +10,7 @@ import {
 } from '@orbit/shared';
 import { SessionRegistry, type ManagedSession } from './session.js';
 import { lanAddress } from './net.js';
-import { receiverScheme } from './config.js';
+import { HTTP_PORT_DEFAULT, receiverScheme } from './config.js';
 
 interface Client {
   socketId: string;
@@ -140,6 +140,10 @@ export class OrbitHub {
             code: pairing.code,
             expiresAt: pairing.expiresAt,
             qrPayload: `${base}#c=${pairing.code}`,
+            plainUrl:
+              receiverScheme() === 'http'
+                ? base
+                : `http://${lanAddress()}:${HTTP_PORT_DEFAULT}/r`,
           },
         });
         return;

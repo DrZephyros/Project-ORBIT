@@ -65,6 +65,8 @@ export function SetupPage({ state, setActiveReceiver }: SharedProps) {
   const receivers = state.session?.receivers ?? [];
   const connected = receivers.length > 0;
   const isLaptop = deviceKind === 'laptop';
+  const laptopUrl = state.pairing?.plainUrl ??
+    (state.pairing ? state.pairing.url.replace(/^https:/, 'http:').replace(/:(\d+)\/r$/, ':8788/r') : undefined);
   const certUrl = pairingCertUrl(state.pairing?.url);
   // Derived from the clock, not from `countdown`, which starts at 0 for one
   // render before the first tick and would look like an expired code on mount.
@@ -126,11 +128,11 @@ export function SetupPage({ state, setActiveReceiver }: SharedProps) {
     <>
       <div className="page-head">
         <div>
-          <h1>{isLaptop ? 'Connect a laptop' : 'Connect your iPad'}</h1>
+          <h1>{isLaptop ? 'Connect a laptop' : 'Connect a mobile device'}</h1>
           <p>
             {isLaptop
               ? 'Open the address below in a browser on the other laptop, then enter the six-digit code. That tab becomes a second display — no QR scanner needed.'
-              : 'Scan the QR code in Safari — it carries the code, so pairing starts on its own. You can also open the address below and type the six digits. The iPad then shows a standby clock until you grab a window and open your hand while looking at it.'}
+              : 'Scan the QR code or open the address on a phone or tablet. It carries the code, so pairing starts on its own. The device then shows a standby clock until you grab a window and open your hand while looking at it.'}
           </p>
         </div>
         <div className="actions">
@@ -147,7 +149,7 @@ export function SetupPage({ state, setActiveReceiver }: SharedProps) {
           className={deviceKind === 'ipad' ? 'is-active' : ''}
           onClick={() => setDeviceKind('ipad')}
         >
-          iPad
+          Mobile
         </button>
         <button
           role="tab"
@@ -170,7 +172,7 @@ export function SetupPage({ state, setActiveReceiver }: SharedProps) {
 
       <div className="card">
         <h2>
-          {isLaptop ? 'Laptop pairing' : 'Pairing code'}
+          {isLaptop ? 'Laptop pairing' : 'Mobile pairing'}
           <span className="sub">
             {connected ? `${receivers.length} of 2 devices connected` : 'Waiting for a device'}
           </span>
@@ -207,15 +209,19 @@ export function SetupPage({ state, setActiveReceiver }: SharedProps) {
 
             <div className="url-row" style={{ marginTop: 14 }}>
               <span className="val">
-                {state.pairing?.url ??
-                  (state.link === 'online' ? 'Getting the local address…' : 'Starting the local server…')}
+                {isLaptop
+                  ? laptopUrl ?? (state.link === 'online' ? 'Getting the local address…' : 'Starting the local server…')
+                  : state.pairing?.url ??
+                    (state.link === 'online' ? 'Getting the local address…' : 'Starting the local server…')}
               </span>
               <button
                 className="btn btn-sm btn-ghost"
                 onClick={async () => {
                   if (!state.pairing) return;
                   await navigator.clipboard.writeText(
-                    isLaptop ? state.pairing.qrPayload : state.pairing.url,
+                    isLaptop
+                      ? `${laptopUrl ?? state.pairing.plainUrl ?? state.pairing.url}#c=${state.pairing.code}`
+                      : state.pairing.url,
                   );
                   setCopied(true);
                   setTimeout(() => setCopied(false), 1600);
@@ -226,7 +232,7 @@ export function SetupPage({ state, setActiveReceiver }: SharedProps) {
               </button>
               <button
                 className="btn btn-sm btn-ghost"
-                onClick={() => void api().openReceiverPage()}
+                onClick={() => void api().openReceiverPage(isLaptop ? laptopUrl : undefined)}
                 disabled={!state.pairing}
               >
                 Open
@@ -260,21 +266,31 @@ export function SetupPage({ state, setActiveReceiver }: SharedProps) {
                 </>
               ) : (
                 <>
-                  <li>On your iPad, open the address above in Safari.</li>
+                  <li>On your phone or tablet, open the address above.</li>
                   <li>Scan the QR code — it carries the code, so pairing starts by itself.</li>
                   <li>
-                    That is it — the iPad shows a standby clock, and the camera starts for
+                    That is it — the device shows a standby clock, and its camera starts for
                     gestures.
                   </li>
                 </>
               )}
             </ol>
 
+            {!isLaptop && (
+              <p className="note" style={{ marginTop: 12 }}>
+                First visit on a phone or tablet? The browser may warn that the ORBIT
+                certificate is not trusted. That warning is expected for a local device — tap
+                Advanced → Proceed once, or install the certificate below to stop it appearing.
+              </p>
+            )}
+
             {certUrl && (
               <p className="note" style={{ marginTop: 12 }}>
-                If the iPad loads the page but cannot connect, install the certificate once:{' '}
-                <span className="val">{certUrl}</span> → then Settings → General → About →
-                Certificate Trust Settings → turn on “ORBIT Local CA”.
+                Phones and tablets use HTTPS for camera access, so the first visit may show a
+                certificate warning once. Tap <strong>Advanced → Proceed</strong>, or install the
+                ORBIT certificate here: <span className="val">{certUrl}</span> (iOS: Settings →
+                General → About → Certificate Trust Settings → turn on “ORBIT Local CA”). Laptops
+                use the plain address and never see this warning.
               </p>
             )}
           </div>
@@ -295,7 +311,7 @@ export function SetupPage({ state, setActiveReceiver }: SharedProps) {
               return (
                 <li key={receiver.id} className={active ? 'device-row is-active' : 'device-row'}>
                   <span>
-                    <strong>{receiver.kind === 'ipad' ? 'iPad' : 'Laptop'}</strong>
+                    <strong>{receiver.kind === 'ipad' ? 'Mobile' : 'Laptop'}</strong>
                     {' · '}
                     {receiver.name}
                     {' · '}

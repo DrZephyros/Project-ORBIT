@@ -37,6 +37,7 @@ try { Add-Type -AssemblyName UIAutomationTypes } catch { }
 Add-Type -Language CSharp -ReferencedAssemblies 'UIAutomationClient','UIAutomationTypes','WindowsBase' @"
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public static class OrbitMouse {
   [StructLayout(LayoutKind.Sequential)]
   public struct RECT {
@@ -112,6 +113,9 @@ public static class OrbitMouse {
 
   [DllImport("user32.dll")]
   public static extern int GetWindowTextLength(IntPtr hWnd);
+
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
   [DllImport("user32.dll")]
   public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
@@ -612,6 +616,16 @@ public static class OrbitMouse {
     // A titled, reasonably sized top-level window. This skips tooltips, the
     // desktop, and the invisible helper windows every app creates.
     if (GetWindowTextLength(h) == 0) return false;
+    // Shell transient windows: the Alt+Tab / Task View surface is a visible,
+    // titled, full-screen window, so it passed every other check and a grab
+    // picked "Task Switching" instead of the window behind it. Moving that
+    // overlay does nothing visible, which is exactly "the window will not move".
+    var cls = new StringBuilder(256);
+    if (GetClassName(h, cls, cls.Capacity) > 0) {
+      var name = cls.ToString();
+      if (name == "TaskSwitcherWnd" || name == "MultitaskingViewFrame" ||
+          name == "XamlExplorerHostIslandWindow") return false;
+    }
     uint pid;
     GetWindowThreadProcessId(h, out pid);
     // Our own windows are skipped, with one exception: the app's main window can

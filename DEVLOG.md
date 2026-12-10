@@ -8,6 +8,39 @@ Newest entries first.
 
 ---
 
+## 2026-12-11 — Mobile devices, reliable grabs/dictation, no laptop certificate warning
+
+**Mobile devices.** The Setup tab now says Mobile rather than iPad, and the
+receiver has a narrow-screen layout: the pairing code fits a 390px phone, the
+workspace bar tightens its spacing and button sizes, and safe-area padding is
+preserved. The same receiver serves iPad, phone and laptop.
+
+**Grab.** The shell's Alt+Tab / Task View surface is a titled full-screen
+window, so the grab helper was picking "Task Switching" instead of the window
+behind it. Moving that overlay does nothing, which read as "the window will not
+move". The candidate filter now excludes `TaskSwitcherWnd`,
+`MultitaskingViewFrame` and `XamlExplorerHostIslandWindow`.
+
+**Dictation.** A right fist at the mouth is chosen even when MediaPipe labels
+both hands Left; the service scans right-labelled hands (then the pointer's
+choice) for the cup. A briefly occluded face reuses the last mouth geometry for
+1.2 s, so the cup is not rejected exactly while the hand covers the chin.
+
+**First-visit warning.** Laptops now pair over a plain-HTTP receiver address on
+port 8788, which serves the app directly instead of redirecting to a
+self-signed HTTPS certificate. Mobile devices keep HTTPS because their cameras
+need a secure context; the Setup page explains the one-time warning and offers
+the local CA install link.
+
+### Verified
+
+* `npm run typecheck`, `npm run build` — clean.
+* Gesture tests — **243 passed**.
+* Server protocol tests — **22 passed**.
+* `curl http://127.0.0.1:8898/r` and `https://127.0.0.1:8899/r` both 200.
+
+---
+
 ## 2026-12-11 — Dictation owns the hand at the mouth
 
 A fist brought to the mouth curled the thumb toward the index, so the pointer

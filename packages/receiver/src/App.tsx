@@ -515,7 +515,7 @@ export function App() {
               {carried.title}
             </span>
             <span className="carried-hint">
-              Open your hand while looking here to send this window to the iPad
+              Open your hand while looking here to send this window to this device
             </span>
           </div>
           <span className="carried-scan" aria-hidden="true" />

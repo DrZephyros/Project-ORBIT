@@ -1515,9 +1515,13 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     client.send({ t: 'desktop.voice.state', state });
   });
 
-  ipcMain.handle(IPC.openReceiverPage, async () => {
+  ipcMain.handle(IPC.openReceiverPage, async (_e, url?: string) => {
     const p = client.pairing;
-    if (p) await shell.openExternal(p.url);
+    if (!p) return;
+    // The renderer may ask for the laptop (plain HTTP) address. Reject anything
+    // that is not a local receiver URL rather than opening an arbitrary link.
+    const target = typeof url === 'string' && /^https?:\/\//.test(url) ? url : p.url;
+    await shell.openExternal(target);
   });
 
   ipcMain.handle(IPC.newPairingCode, () => {

@@ -122,7 +122,7 @@ function identify(status: GestureStatus): Label[] {
     // Works with or without calibration: the default split already decides
     // which screen the head is turned to.
     labels.push({
-      text: gaze.target === 'tablet' ? 'Looking at iPad' : 'Looking at laptop',
+      text: gaze.target === 'tablet' ? 'Looking at mobile device' : 'Looking at laptop',
       tone: 'accent',
     });
   } else if (gaze?.mode === 'default' && gaze.yaw != null) {
@@ -497,7 +497,7 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
           </span>
           {status?.gaze?.target ? (
             <span className="badge accent" title="Which screen the head is turned to.">
-              {status.gaze.target === 'tablet' ? 'Eyes: iPad' : 'Eyes: laptop'}
+              {status.gaze.target === 'tablet' ? 'Eyes: mobile' : 'Eyes: laptop'}
             </span>
           ) : null}
           <button
@@ -512,9 +512,9 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
             className="btn btn-ghost"
             onClick={() => void calibrateGaze('tablet')}
             disabled={!ready || !status?.faceVisible}
-            title="Optional refinement: turn to the iPad, then press this. Without it, a large turn either way already counts as the iPad."
+            title="Optional refinement: turn to the mobile device, then press this. Without it, a large turn either way already counts as the mobile device."
           >
-            Look at iPad
+            Look at mobile
           </button>
           <button
             className="btn btn-ghost"
@@ -573,7 +573,7 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
       </label>
       <p style={{ color: 'var(--text-faint)', fontSize: 12, margin: '0 0 14px' }}>
         {armed
-          ? 'Gestures are on. Pinching presses and holds the left mouse button; a fist in front grabs the active window; the left fist slides between desktops. Works with or without an iPad.'
+          ? 'Gestures are on. Pinching presses and holds the left mouse button; a fist in front grabs the active window; the left fist slides between desktops. Works with or without a mobile device.'
           : 'Gestures are off. Tracking still runs, so the preview and the diagnostics below keep updating, but no pinch, grab or swipe does anything. Hold a peace sign for three seconds to turn them back on.'}
       </p>
 
@@ -914,7 +914,7 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
                 <td>Gaze target</td>
                 <td className="mono">
                   {status?.gaze?.target === 'tablet'
-                    ? 'iPad'
+                    ? 'Mobile'
                     : status?.gaze?.target === 'laptop'
                       ? 'laptop'
                       : status?.gaze?.yaw != null
@@ -928,12 +928,12 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
                 <td className="mono">
                   {status?.gaze?.mode === 'calibrated'
                     ? status.gaze.laptopYaw != null && status.gaze.tabletYaw != null
-                      ? `calibrated · laptop ${status.gaze.laptopYaw.toFixed(0)}° / iPad ${status.gaze.tabletYaw.toFixed(0)}°`
+                      ? `calibrated · laptop ${status.gaze.laptopYaw.toFixed(0)}° / mobile ${status.gaze.tabletYaw.toFixed(0)}°`
                       : 'calibrated'
                     : status?.gaze?.mode === 'invalid'
                       ? 'invalid anchors — look at each screen again'
                       : status?.gaze
-                        ? 'default · face the laptop, or turn away for the iPad'
+                        ? 'default · face the laptop, or turn away for the mobile device'
                         : '—'}
                 </td>
               </tr>

@@ -450,6 +450,12 @@ class GestureService:
         # request can capture where the hand is *right now*.
         self._last_anchor: tuple[float, float] | None = None
         self._last_hand_label = ""
+        # The last good face landmarks and when they were seen. Bringing a fist
+        # against the mouth can hide the chin from MediaPipe for a frame or two;
+        # without a remembered mouth the cup was rejected exactly when it was
+        # being formed, which is why dictation felt like it did not work.
+        self._last_face: list[object] | None = None
+        self._last_face_at = 0.0
 
         # Intent gate state: tracks how many consecutive frames the palm has
         # been in / out of the gesture-ready zone, to implement entry/exit
@@ -1120,6 +1126,62 @@ class GestureService:
             # tracking a hand whose landmarks are right there.
             hand_confidence = 1.0 if hand is not None else 0.0
             face = result.faces[0] if result.faces else None
+            now_face = time.monotonic()
+            if face is not None:
+                self._last_face = face
+                self._last_face_at = now_face
+            elif self._last_face is not None and now_face - self._last_face_at <= 1.2:
+                # Keep the mouth geometry through a brief occlusion by the hand.
+                face = self._last_face
+
+            # A cupped hand at the mouth is dictation no matter which hand the
+            # pointer happened to pick.
+            #
+            # MediaPipe often labels both hands "Left" when one is partly behind
+            # the other, and the pointer fallback then keeps the hand it was
+            # already following. The right fist brought to the mouth could be the
+            # other one, so dictation never fired. Scan the labelled right hand
+            # first, then the pointer's choice, and let a mouth cup reclaim the
+            # frame.
+            if self.machine.armed and face is not None:
+                right_candidates = [
+                    index
+                    for index, label in enumerate(result.hand_labels)
+                    if str(label).strip().lower() == preferred_hand.lower()
+                ]
+                if hand_index is not None and hand_index not in right_candidates:
+                    right_candidates.append(hand_index)
+                for candidate_index in right_candidates:
+                    if candidate_index >= len(result.hands):
+                        continue
+                    candidate_world = (
+                        result.world_hands[candidate_index]
+                        if candidate_index < len(result.world_hands)
+                        else None
+                    )
+                    mouth = detect_fist(
+                        result.hands[candidate_index],
+                        face,
+                        curl_threshold=GRAB_CURL_THRESHOLD,
+                        pinching=False,
+                        scrolling=False,
+                        world_hand=candidate_world,
+                    )
+                    if mouth.at_mouth:
+                        hand_index = candidate_index
+                        hand = result.hands[candidate_index]
+                        world_hand = candidate_world
+                        hand_label = (
+                            result.hand_labels[candidate_index]
+                            if candidate_index < len(result.hand_labels)
+                            else ""
+                        )
+                        hand_score = (
+                            result.hand_scores[candidate_index]
+                            if candidate_index < len(result.hand_scores)
+                            else 0.0
+                        )
+                        break
 
             # Remember where the palm is so a calibrate request can capture it.
             anchor = pointer_anchor(hand) if hand else None

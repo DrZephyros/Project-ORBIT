@@ -83,7 +83,7 @@ export interface DesktopChannel {
   getPrefs: () => Promise<OrbitPrefs>;
   setPrefs: (patch: Partial<OrbitPrefs>) => Promise<OrbitPrefs>;
   /** Opens the receiver URL in the default browser for a local test. */
-  openReceiverPage: () => Promise<void>;
+  openReceiverPage: (url?: string) => Promise<void>;
   /** Opens the folder holding the persistent main-process log. */
   openLogFolder: () => Promise<{ ok: boolean; path: string; file: string | null; error: string | null }>;
   /** Renders a QR code for the pairing URL locally; returns a data URL. */

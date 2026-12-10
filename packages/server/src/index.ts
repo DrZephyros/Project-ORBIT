@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, extname, join, normalize, resolve } from 'node:path';
-import { LAN_PORT_DEFAULT, receiverScheme } from './config.js';
+import { HTTP_PORT_DEFAULT, LAN_PORT_DEFAULT, receiverScheme } from './config.js';
 import { OrbitHub } from './hub.js';
 import { lanAddress } from './net.js';
 import { ensureCertificate, hasCertificate } from './tls.js';
@@ -20,7 +20,7 @@ import { ensureCertificate, hasCertificate } from './tls.js';
 const port = Number(process.env.ORBIT_PORT ?? LAN_PORT_DEFAULT);
 const host = process.env.ORBIT_BIND ?? '0.0.0.0';
 /** Plain-HTTP helper port: desktop signalling socket + certificate download. */
-const httpPort = Number(process.env.ORBIT_HTTP_PORT ?? 8788);
+const httpPort = Number(process.env.ORBIT_HTTP_PORT ?? HTTP_PORT_DEFAULT);
 
 /**
  * Resolve the built receiver app relative to this file, not the caller's cwd.
@@ -167,26 +167,13 @@ function startRedirect(): Server | null {
   const redirectPort = httpPort;
   if (redirectPort === port) return null; // Configuration would clash.
 
+  // This listener is not a redirect any more. A laptop receiver has no need
+  // for the iOS secure-context certificate, and sending it through HTTPS meant
+  // every first visit showed "Site is not safe — Advanced — Proceed". Serve the
+  // same receiver app over plain HTTP instead. The QR/mobile link still uses
+  // HTTPS because phone cameras require a secure context.
   const redirect = createHttpServer((req, res) => {
-    const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
-
-    // Serve the CA over plain HTTP on purpose. This is the one thing the iPad
-    // may need *before* it can trust the HTTPS side; redirecting it into the
-    // very TLS connection that is failing would be a dead end.
-    if (pathname === '/cert') {
-      res.writeHead(200, {
-        'content-type': 'application/x-x509-ca-cert',
-        'content-disposition': 'attachment; filename="orbit-ca.cer"',
-        'cache-control': 'no-store',
-      });
-      res.end(ensureCertificate().caDer);
-      return;
-    }
-
-    const hostHeader = (req.headers.host ?? '').replace(/:\d+$/, '');
-    const target = `https://${hostHeader || lanAddress()}:${port}${req.url ?? '/r'}`;
-    res.writeHead(308, { location: target, 'cache-control': 'no-store' });
-    res.end();
+    void handler(req, res);
   });
   redirect.on('clientError', (_err, socket) => socket.destroy());
   redirect.on('error', (err: NodeJS.ErrnoException) => {
@@ -201,7 +188,7 @@ function startRedirect(): Server | null {
 
   redirect.listen(redirectPort, host, () => {
     process.stdout.write(
-      `  http  : http://${lanAddress()}:${redirectPort}/r redirects to https\n` +
+      `  http  : http://${lanAddress()}:${redirectPort}/r for laptops (no certificate warning)\n` +
         `  ws    : ws://127.0.0.1:${redirectPort}/ws for the desktop app\n`,
     );
   });
@@ -224,12 +211,12 @@ server.listen(port, host, () => {
       '',
       '  ORBIT signalling server',
       `  local : ${scheme}://localhost:${port}/r`,
-      `  ipad  : ${scheme}://${ip}:${port}/r`,
+      `  mobile: ${scheme}://${ip}:${port}/r`,
       tls && !hadCertificate
         ? '  tls   : local certificate generated — accept the Safari warning once'
         : '',
-      tls ? '  note  : the iPad must use https:// — plain http:// is redirected automatically' : '',
-      tls ? `  trust : install http://${ip}:${httpPort}/cert on the iPad if the socket cannot connect` : '',
+      tls ? '  note  : phones/tablets must use https://; laptops use the plain-http port' : '',
+      tls ? `  trust : install http://${ip}:${httpPort}/cert on a phone/tablet if the socket cannot connect` : '',
       '',
     ]
       .filter(Boolean)

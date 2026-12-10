@@ -45,6 +45,12 @@ export interface PairingOffer {
   expiresAt: number;
   /** Optional QR payload: same url with the code embedded. */
   qrPayload: string;
+  /**
+   * Plain-HTTP address for a laptop receiver. Laptops do not need the secure
+   * context that iOS camera access requires, and a self-signed certificate
+   * warning on first visit is exactly the friction this avoids.
+   */
+  plainUrl?: string;
 }
 
 export interface ReceiverRecord {
