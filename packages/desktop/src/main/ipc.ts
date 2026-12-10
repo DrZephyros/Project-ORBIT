@@ -109,7 +109,7 @@ const HAND_CLICK_COMMIT_MS = HAND_CLICK_SETTLE_MS + 50;
 // short of the top, which is exactly where Windows 11's snap-to-maximise target
 // lives: a drag towards the top of the screen stopped a few pixels below the
 // edge, so the shell never saw the pointer enter the snap zone. ORBIT's own
-// caption buttons are protected separately by `blocksOwnCaptionClick`.
+// non-client frame is handled separately by `handleOwnFramePress`.
 const SCREEN_EDGE_INSET = 0;
 
 /**
@@ -987,10 +987,11 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
   /**
    * Which of ORBIT's own caption buttons a point lands on, if any.
    *
-   * Reported: "even minimizing doesn't work (although I wish it did)". The guard
-   * that stopped a hand from clicking the app's own Close button - which is what
-   * the "crash on boot" actually was - was rejecting the whole band, so Minimize
-   * and Maximize were dead too. Only Close is refused now, and it says so.
+   * Only called once `ownFrameHit` has established that the point is inside the
+   * caption, so this is purely the horizontal split of the button cluster.
+   * Reported: "even minimizing doesn't work (although I wish it did)". The older
+   * band-wide guard swallowed all three buttons; Close is the only one a hand
+   * must never press.
    */
   const ownCaptionButton = (
     point: { x: number; y: number },
@@ -998,7 +999,6 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     const win = getWindow();
     if (!win || win.isDestroyed() || win.isMinimized() || !win.isFocused()) return null;
     const bounds = win.getBounds();
-    if (point.y < bounds.y || point.y > bounds.y + CAPTION_BAND) return null;
     const fromRight = bounds.x + bounds.width - point.x;
     // The whole cluster is `CAPTION_BUTTONS_WIDTH` wide, and each button inside
     // it is about `CAPTION_BUTTON_WIDTH`. Anything right of the cluster is not a
@@ -1010,21 +1010,111 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
   };
 
   /**
-   * Whether a hand click on the caption band must be refused.
+   * Which part of ORBIT's own non-client frame a point lands on, if any.
    *
-   * Only Close is refused. Minimize and Maximize used to be swallowed by the
-   * band-wide guard above, which is why "even minimizing doesn't work" was true
-   * no matter how precisely the hand was aimed.
+   * The frame has to be identified exactly, not approximated. A synthetic
+   * `mouse_event` press on a title bar enters Windows' modal move loop, and one
+   * on a resize border enters the modal resize loop. Both run on the thread that
+   * owns the window - here, Electron's main thread - so they block every timer,
+   * socket and gesture until the button goes up.
+   *
+   * Reported: "I clicked the minimize button with the pinch gesture and the whole
+   * thing crashed." The log showed a hand press in the caption at 21:12:15, a
+   * main-process event loop block of 8749 ms, and the matching pointer release
+   * 8875 ms later. The press had been forwarded to Windows as a real click; it
+   * landed on the title bar rather than the button, started a modal drag, and
+   * froze the app until the pinch opened.
+   *
+   * `getContentBounds` gives the client area, so the difference from
+   * `getBounds` is the real frame thickness at the current DPI. That is what
+   * distinguishes the caption from the border instead of trusting a constant.
    */
-  const blocksOwnCaptionClick = (point: { x: number; y: number }): boolean => {
-    const button = ownCaptionButton(point);
-    if (button === null) return false;
-    if (button !== 'close') {
-      log.info('ipc', `Hand click on ORBIT's own ${button} button.`, point);
-      return false;
+  const ownFrameHit = (point: { x: number; y: number }): 'caption' | 'resize' | null => {
+    const win = getWindow();
+    if (!win || win.isDestroyed() || win.isMinimized() || !win.isVisible() || !win.isFocused()) {
+      return null;
     }
-    log.warn('ipc', "Refused a hand click on ORBIT's own Close button.", point);
-    gestureHud().flash('CLOSE BUTTON', 'the hand cannot close ORBIT · use the mouse');
+    const bounds = win.getBounds();
+    if (
+      point.x < bounds.x ||
+      point.x > bounds.x + bounds.width ||
+      point.y < bounds.y ||
+      point.y > bounds.y + bounds.height
+    ) {
+      return null;
+    }
+
+    const content = win.getContentBounds();
+    const frameTop = content.y - bounds.y;
+    const frameLeft = content.x - bounds.x;
+    const frameRight = bounds.x + bounds.width - (content.x + content.width);
+    const frameBottom = bounds.y + bounds.height - (content.y + content.height);
+
+    // The caption is everything above the client area. Fall back to the nominal
+    // band if a frameless/hidden-frame window reports no measurable frame.
+    if (frameTop >= 8 && point.y <= content.y) return 'caption';
+    if (frameTop < 8 && point.y <= bounds.y + CAPTION_BAND) return 'caption';
+
+    // A real frame is non-zero on every side. Clamp so a maximised window, whose
+    // frame is pushed off-screen, cannot produce a negative band.
+    const pad = (value: number): number => Math.max(0, value);
+    if (
+      point.x <= bounds.x + pad(frameLeft) ||
+      point.x >= bounds.x + bounds.width - pad(frameRight) ||
+      point.y <= bounds.y + pad(frameTop) ||
+      point.y >= bounds.y + bounds.height - pad(frameBottom)
+    ) {
+      return 'resize';
+    }
+
+    return null;
+  };
+
+  /**
+   * Handle a hand press that lands on ORBIT's own non-client frame.
+   *
+   * Returns true when the press was consumed and must not reach Windows. This is
+   * deliberately in-process: Minimize and Maximize are applied with the Electron
+   * API, and every other part of the frame (the title text, the resize border)
+   * is dropped. Forwarding any of it as a synthetic click is what caused the
+   * modal loop and the freeze.
+   *
+   * Close is still refused; a hand must never quit the app that is driving it.
+   */
+  const handleOwnFramePress = (point: { x: number; y: number }): boolean => {
+    const hit = ownFrameHit(point);
+    if (hit === null) return false;
+    const win = getWindow();
+    if (!win || win.isDestroyed()) return false;
+
+    if (hit === 'caption') {
+      const button = ownCaptionButton(point);
+      if (button === 'close') {
+        log.warn('ipc', "Refused a hand click on ORBIT's own Close button.", point);
+        gestureHud().flash('CLOSE BUTTON', 'the hand cannot close ORBIT · use the mouse');
+        return true;
+      }
+      if (button === 'minimize') {
+        log.info('ipc', "Hand click on ORBIT's own minimize button; minimizing in-process.", point);
+        win.minimize();
+        return true;
+      }
+      if (button === 'maximize') {
+        const maximized = win.isMaximized();
+        log.info(
+          'ipc',
+          `Hand click on ORBIT's own maximize button; ${maximized ? 'restoring' : 'maximizing'} in-process.`,
+          point,
+        );
+        if (maximized) win.unmaximize();
+        else win.maximize();
+        return true;
+      }
+    }
+
+    // The title text or the resize border. A pinch here is not a window drag
+    // (the left fist is), and sending it to Windows would freeze the app.
+    log.debug('ipc', "Ignored a hand press on ORBIT's own window frame.", { ...point, hit });
     return true;
   };
 
@@ -1684,7 +1774,7 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
           );
           return;
         }
-        if (blocksOwnCaptionClick(point)) {
+        if (handleOwnFramePress(point)) {
           return;
         }
         log.info('ipc', 'Pointer press.', { x: point.x, y: point.y, gaze });
@@ -2068,7 +2158,7 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     lastPointer.x = x;
     lastPointer.y = y;
     const point = toScreenPoint(x, y);
-    if (blocksOwnCaptionClick(point)) {
+    if (handleOwnFramePress(point)) {
       return;
     }
     systemPointer.click(point.x, point.y);

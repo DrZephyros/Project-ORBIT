@@ -8,6 +8,20 @@ Newest entries first.
 
 ---
 
+## 2026-12-11 — Caption presses handled in-process
+
+A hand pinch on ORBIT's own title bar or resize border used to be forwarded to
+Windows as a real click. That enters the modal move/resize loop on Electron's
+main thread and freezes every gesture until the pinch opens. The non-client
+frame is now identified exactly from `getContentBounds` against `getBounds`:
+Minimize and Maximize are applied through the Electron API, Close stays refused,
+and title-text or border presses are dropped instead of forwarded.
+
+Verified: typecheck, desktop/receiver builds, 240 gesture tests and 22 server
+tests all pass.
+
+---
+
 ## 2026-12-11 — The camera frame centre is the screen centre, from the first frame
 
 The last of the pointer calibration is gone. There was never a useful pose to
