@@ -7,7 +7,6 @@ Run: python -m pytest services/gestures/tests -q
 from __future__ import annotations
 
 import copy
-import json
 import math
 import sys
 from pathlib import Path
@@ -29,11 +28,9 @@ from orbit_gestures.geometry import (  # noqa: E402
     HAND_THUMB_TIP,
     HAND_WRIST,
     Point,
-    PointerCalibration,
     PointerSmoother,
     ThrowDirection,
     ThrowTracker,
-    calibration_from,
     detect_fist,
     detect_mouth_contact,
     detect_pointer,
@@ -54,8 +51,6 @@ from orbit_gestures.geometry import (  # noqa: E402
     _closure_curls,
     FIST_CURL_THRESHOLD,
     GRAB_CURL_THRESHOLD,
-    POINTER_GAIN,
-    POINTER_POSITION_GAIN_X,
     hand_width,
     finger_curls,
     finger_curls_3d,
@@ -1189,8 +1184,8 @@ def make_relaxed_fist(x: float = 0.5, y: float = 0.5) -> list[Point]:
     return hand
 
 
-def cursor_at(cx: float, cy: float, calibration=None) -> tuple[float, float]:
-    reading = detect_pointer(make_aiming_hand(cx, cy), calibration=calibration)
+def cursor_at(cx: float, cy: float) -> tuple[float, float]:
+    reading = detect_pointer(make_aiming_hand(cx, cy))
     return (reading.x, reading.y)
 
 
@@ -1353,77 +1348,6 @@ def test_pointer_is_clamped_to_the_screen() -> None:
     check("an extreme position reaches the right edge", far_right.x >= 0.99, f"x={far_right.x}")
     check("pointer y cannot leave the screen", 0.0 <= far_down.y <= 1.0, f"y={far_down.y}")
     check("an extreme position reaches the bottom", far_down.y >= 0.99, f"y={far_down.y}")
-
-
-# ---------------------------------------------------------------------------
-# Calibration: which hand position means "the middle"
-# ---------------------------------------------------------------------------
-
-def test_calibration_centres_the_cursor() -> None:
-    """The captured position becomes dead centre, and offsets stay proportional."""
-    calibration = calibration_from(make_aiming_hand(0.42, 0.58), label="Left")
-    assert calibration is not None
-
-    centred = cursor_at(0.42, 0.58, calibration)
-    check("the calibrated position is dead centre",
-          abs(centred[0] - 0.5) < 1e-9 and abs(centred[1] - 0.5) < 1e-9, f"{centred}")
-
-    # 0.10 of frame width right of the calibrated point scales by the master
-    # gain, so the expected value comes from the constants rather than a number
-    # that has to be re-typed every time sensitivity is tuned.
-    expected = 0.5 + 0.10 * POINTER_POSITION_GAIN_X * POINTER_GAIN
-    shifted = cursor_at(0.52, 0.58, calibration)
-    check("a shift from the calibrated point scales by the gain",
-          abs(shifted[0] - expected) < 1e-9, f"{shifted[0]:.3f} vs {expected:.3f}")
-
-
-def test_calibration_keeps_the_full_screen_reachable() -> None:
-    """Calibrating off-centre must not eat the range on one side."""
-    calibration = calibration_from(make_aiming_hand(0.40, 0.55))
-    assert calibration is not None
-    left = cursor_at(0.15, 0.55, calibration)
-    right = cursor_at(0.65, 0.55, calibration)
-    check("the left edge is still reachable after calibrating", left[0] <= 0.01, f"{left[0]:.3f}")
-    check("the right edge is still reachable after calibrating", right[0] >= 0.99, f"{right[0]:.3f}")
-
-
-def test_calibration_survives_a_round_trip_through_json() -> None:
-    """The calibration is stored on disk, so it has to survive serialisation."""
-    original = calibration_from(make_aiming_hand(0.42, 0.58), label="Left")
-    assert original is not None
-    restored = PointerCalibration.from_dict(json.loads(json.dumps(original.as_dict())))
-    # `as_dict` rounds to six decimals so the file stays readable.
-    check(
-        "a saved calibration reloads unchanged",
-        restored is not None
-        and abs(restored.x - original.x) < 1e-6
-        and abs(restored.y - original.y) < 1e-6,
-        f"{restored} vs {original}",
-    )
-    check("the hand label is kept", restored is not None and restored.hand == "Left")
-
-
-def test_a_corrupt_or_stale_calibration_file_is_ignored() -> None:
-    """A half-written file, or one from the old aim-based calibration, must not
-    be mistaken for image coordinates — those numbers are palm tangents and
-    would park the cursor in a corner."""
-    bad = (
-        None,
-        {},
-        {"x": "nope", "y": 0.5},
-        {"x": 0.5},
-        {"aim_x": -0.25, "aim_y": 0.14},      # old format
-        {"x": -0.25, "y": 1.9},               # out of range
-        "garbage",
-        [],
-    )
-    for raw in bad:
-        check(f"bad calibration {raw!r} is rejected", PointerCalibration.from_dict(raw) is None)
-
-
-def test_calibration_needs_a_visible_palm() -> None:
-    """There is nothing to capture if the landmarks are incomplete."""
-    check("no hand means no calibration", calibration_from([]) is None)
 
 
 def test_only_the_right_hand_drives_the_cursor() -> None:

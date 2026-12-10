@@ -74,10 +74,6 @@ export interface GestureStatus {
   faceVisible: boolean;
   /** Which hand the pointer is following, as MediaPipe labels it. */
   handLabel: string;
-  /** True once a neutral palm pose has been captured, so the aim is offset-free. */
-  calibrated: boolean;
-  /** True while the service is learning the neutral palm position. */
-  calibrating: boolean;
   /** Where the head is turned: the screen that owns the next released window. */
   gaze: GazeReading | null;
   confidence: number;
@@ -992,16 +988,6 @@ export class GestureBridge extends EventEmitter {
   }
 
   /**
-   * Ask the service to adopt the palm pose being held right now as "aiming at
-   * the middle of the screen". The service captures it from the latest frame,
-   * so this is fire-and-forget: the result arrives as a `pointer.calibrate`
-   * event rather than as a return value.
-   */
-  calibrate(): boolean {
-    return this.command({ t: 'gesture.calibrate' });
-  }
-
-  /**
    * Record where the head is pointing now as one of the two screens. The
    * service needs both anchors before it will route anything, so the UI
    * exposes one button per screen.
@@ -1353,8 +1339,6 @@ function normaliseStatus(msg: Record<string, unknown>): GestureStatus {
     cameraDark: Boolean(msg.cameraDark),
     faceVisible: Boolean(msg.faceVisible),
     handLabel: String(msg.handLabel ?? ''),
-    calibrated: Boolean(msg.calibrated),
-    calibrating: Boolean(msg.calibrating),
     gaze: normaliseGaze(msg.gaze),
     confidence: Number(msg.confidence ?? 0),
     landmarks: {

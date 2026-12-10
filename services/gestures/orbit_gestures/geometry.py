@@ -119,7 +119,7 @@ FACE_RIGHT_CHEEK = 454
 # so this only rejects frames where the landmarks collapsed onto a line.
 PALM_PLANE_MIN_AREA = 1.0e-4
 
-# Pointer mapping: where the palm is, scaled up around a calibrated centre.
+# Pointer mapping: where the palm is, scaled up around the camera frame centre.
 #
 # This is a *position* device, like a trackpad: move the hand and the cursor
 # follows. It replaced an attempt to aim by the palm's surface normal, and the
@@ -1715,7 +1715,7 @@ def pointer_anchor(hand: Sequence[object]) -> Point | None:
     The midpoint is also immune to the knuckle line's tilt, so rolling the hand
     does not drag the cursor sideways.
 
-    The raw value is returned; the gain and the calibrated centre are applied by
+    The raw value is returned; the gain and the frame centre are applied by
     `pointer_position`, so this stays a pure measurement.
     """
     if len(hand) <= max(HAND_INDEX_MCP, HAND_PINKY_MCP):
@@ -1824,81 +1824,19 @@ def palm_camera_dot(world_hand: Sequence[object]) -> float:
     return 0.0 if n is None else n.z
 
 
-@dataclass(frozen=True)
-class PointerCalibration:
-    """Where the hand sits when the user wants the cursor in the middle.
-
-    This is the anchor for a *position* mapping: the palm centre measured at the
-    moment the user pressed Calibrate, in normalised image coordinates. Every
-    later frame is measured as an offset from it, so a hand held in the user's
-    natural working pose maps to dead centre instead of wherever their arm
-    happens to rest.
-
-    Without it the mapping would still work, but the centre of the screen would
-    sit wherever the middle of the camera frame is — which is not where a person
-    actually holds their hand.
-
-    `hand` is the handedness label that was visible when the calibration was
-    taken. It is used to pick the same hand out of the frame later, which is
-    more reliable than assuming a label convention — the labels have been
-    observed to disagree with the documentation on at least one build.
-    """
-
-    x: float
-    y: float
-    hand: str = ""
-
-    def as_dict(self) -> dict[str, object]:
-        return {"x": round(self.x, 6), "y": round(self.y, 6), "hand": self.hand}
-
-    @staticmethod
-    def from_dict(raw: object) -> "PointerCalibration | None":
-        """Rebuild from stored JSON, tolerating a corrupt or partial file.
-
-        A file written by the old aim-based calibration has `aim_x`/`aim_y`
-        instead of `x`/`y`. It is rejected rather than misinterpreted: those
-        numbers are tangents of palm angles, and treating them as image
-        coordinates would put the cursor in a corner.
-        """
-        if not isinstance(raw, dict):
-            return None
-        try:
-            x = float(raw["x"])
-            y = float(raw["y"])
-        except (KeyError, TypeError, ValueError):
-            return None
-        # A stale aim-based file could still be numerically parseable if it
-        # happened to carry both keys; guard the range as well.
-        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
-            return None
-        return PointerCalibration(x, y, str(raw.get("hand", "") or ""))
-
-
-def calibration_from(hand: Sequence[object], label: str = "") -> PointerCalibration | None:
-    """Take a calibration from where the palm is right now.
-
-    `label` is the handedness MediaPipe reported for this hand, stored so the
-    same hand can be picked out of the frame later.
-    """
-    anchor = pointer_anchor(hand)
-    if anchor is None:
-        return None
-    return PointerCalibration(anchor.x, anchor.y, label)
-
-
 def pointer_position(
     hand: Sequence[object],
     world_hand: Sequence[object] | None = None,
     center: float = POINTER_CENTER,
-    calibration: PointerCalibration | None = None,
 ) -> tuple[float, float] | None:
     """Where the hand is, as a cursor position in [0, 1].
 
-    The palm centre's position in the frame is scaled up around the calibrated
-    neutral point, so a comfortable sweep of the hand covers the whole screen.
-    This is the mapping a trackpad uses, and it is what the hand can actually do:
-    position is easy and precise, whereas a palm facing the camera cannot be
-    yawed by the wrist at all (see the module constants).
+    The middle of the camera frame is the middle of the screen. A palm at that
+    point maps to (0.5, 0.5), and every later frame is measured as an offset
+    from it. The offset is scaled up so a comfortable sweep covers the whole
+    screen. There is no learned origin and no per-camera calibration: the same
+    hand position always means the same place on screen, whatever size display
+    is attached.
 
     `world_hand` is accepted but not used for the cursor — metric world
     landmarks are hand-centred, so they carry no absolute position. The
@@ -1917,12 +1855,9 @@ def pointer_position(
     if anchor is None:
         return None
 
-    origin_x = calibration.x if calibration is not None else center
-    origin_y = calibration.y if calibration is not None else center
-
     # +y is down in image space and on screen, so both axes map straight through.
-    x = center + (anchor.x - origin_x) * POINTER_POSITION_GAIN_X * POINTER_GAIN
-    y = center + (anchor.y - origin_y) * POINTER_POSITION_GAIN_Y * POINTER_GAIN
+    x = center + (anchor.x - center) * POINTER_POSITION_GAIN_X * POINTER_GAIN
+    y = center + (anchor.y - center) * POINTER_POSITION_GAIN_Y * POINTER_GAIN
     return (max(0.0, min(1.0, x)), max(0.0, min(1.0, y)))
 
 
@@ -2327,7 +2262,6 @@ def detect_pointer(
     was_pinching: bool = False,
     was_scrolling: bool = False,
     world_hand: Sequence[object] | None = None,
-    calibration: PointerCalibration | None = None,
     fist_curl_threshold: float = FIST_CURL_THRESHOLD,
 ) -> PointerReading:
     """Read the hand as a cursor, with a hysteresis pinch.
@@ -2345,10 +2279,6 @@ def detect_pointer(
     Thumb + index + middle together is a scroll. It is checked before the pinch
     so the click path is suppressed on the same frame the third finger arrives;
     otherwise the hand would click and then start scrolling.
-
-    `calibration` is the palm position the user captured as "the middle", if
-    any; without it the middle of the camera frame is treated as the middle of
-    the screen.
     """
     if hand is None:
         return PointerReading(0.0, 0.0, False, float("inf"), False, confidence, "no hand")
@@ -2356,7 +2286,7 @@ def detect_pointer(
     if confidence < min_confidence:
         return PointerReading(0.0, 0.0, False, float("inf"), True, confidence, "low confidence")
 
-    position = pointer_position(hand, world_hand=world_hand, calibration=calibration)
+    position = pointer_position(hand, world_hand=world_hand)
     if position is None:
         return PointerReading(
             0.0, 0.0, False, float("inf"), False, confidence, "hand landmarks incomplete"

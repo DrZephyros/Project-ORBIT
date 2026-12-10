@@ -110,10 +110,6 @@ export interface GestureStatus {
   faceVisible: boolean;
   /** Which hand the pointer is following, as MediaPipe labels it. */
   handLabel: string;
-  /** True once a neutral palm pose has been captured, so the aim is offset-free. */
-  calibrated: boolean;
-  /** True while the service is sampling a new neutral palm pose. */
-  calibrating?: boolean;
   /** Which screen the head is turned to, and where a release would send a window. */
   gaze: GazeReading | null;
   /**

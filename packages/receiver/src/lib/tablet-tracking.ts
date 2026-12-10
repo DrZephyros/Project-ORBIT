@@ -132,12 +132,23 @@ const SMOOTHING = 0.65;
 // being discarded, which froze the cursor mid-sweep.
 const MAX_JUMP = 0.95;
 /**
- * Below this distance from the learned centre, the hand counts as still.
+ * Below this distance from the centre of the camera frame, the hand counts as
+ * still.
  *
  * Scaled down with the gain rise: 0.014 was 4% of the screen once amplified,
  * which read as a sticky spot in the middle of the display.
  */
 const DEAD_ZONE = 0.009;
+/**
+ * The camera frame's centre, in normalised landmarks.
+ *
+ * This is the middle of the screen. There is no learned neutral point: a hand
+ * at the centre of the frame is always the centre of the display, and every
+ * movement is measured from that fixed origin. A point learned from wherever
+ * the hand happened to rest would move the centre with it, so a hand first seen
+ * off to one side made part of the screen unreachable.
+ */
+const CENTRE = 0.5;
 /**
  * How long the cursor stays on screen after the last frame that placed it.
  *
@@ -353,9 +364,6 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
   /** Clears the "tap anywhere to start" listener once tracking is live. */
   const detachTouchRef = useRef<() => void>(() => {});
 
-  /** Centre of the usable box, learned from where the hand first rests. */
-  const centreRef = useRef<{ x: number; y: number } | null>(null);
-  const centreSamplesRef = useRef<Array<{ x: number; y: number }>>([]);
   const smoothRef = useRef<{ x: number; y: number } | null>(null);
   const lastHandAtRef = useRef(0);
   const lastFaceAtRef = useRef(0);
@@ -559,8 +567,6 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
     }
     pinchRef.current = { active: false, since: 0, pressed: false, wasPinching: false };
     pinchLostAtRef.current = 0;
-    centreRef.current = null;
-    centreSamplesRef.current = [];
     smoothRef.current = null;
     lastHandAtRef.current = 0;
     lastFaceAtRef.current = 0;
@@ -801,38 +807,7 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
     // The right hand is a fist only when the right hand is a fist; paging moved
     // to the left hand above, so nothing here turns a page.
 
-    // Learn the neutral point from the first stationary frames. Without it the
-    // cursor would start wherever the arm happens to rest, usually a corner.
-    if (!centreRef.current) {
-      centreSamplesRef.current.push(palm);
-      // Reject a calibration taken while the hand was moving.
-      //
-      // The neutral point was learned from whichever eight frames happened to
-      // arrive first, including ones caught mid-swing. A centre learned off to
-      // one side shifts the whole usable range with it - which is the other way
-      // "the cursor only covers half the screen" can happen. Requiring the
-      // samples to be tightly clustered keeps the learned centre where the hand
-      // actually rests.
-      if (centreSamplesRef.current.length >= 8) {
-        const xs = centreSamplesRef.current.map((p) => p.x).sort((a, b) => a - b);
-        const ys = centreSamplesRef.current.map((p) => p.y).sort((a, b) => a - b);
-        const midX = xs[Math.floor(xs.length / 2)]!;
-        const midY = ys[Math.floor(ys.length / 2)]!;
-        const spread = Math.max(xs[xs.length - 1]! - xs[0]!, ys[ys.length - 1]! - ys[0]!);
-        if (spread <= 0.08) {
-          centreRef.current = { x: midX, y: midY };
-          centreSamplesRef.current = [];
-        } else {
-          // Hand was moving: drop the oldest half and keep sampling.
-          centreSamplesRef.current = centreSamplesRef.current.slice(4);
-        }
-      }
-    }
-    // Sans a learned centre, start from the middle of the frame rather than a
-    // guess at where the arm rests.
-    const centre = centreRef.current ?? { x: 0.5, y: 0.5 };
-
-    // A small dead zone around the learned centre.
+    // A small dead zone around the fixed frame centre.
     //
     // Without it, landmark noise of a few percent kept the cursor in constant
     // sub-pixel motion even with a still hand, which is what read as "glitchy".
@@ -844,22 +819,16 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
       if (magnitude <= DEAD_ZONE) return 0;
       return Math.sign(value) * (magnitude - DEAD_ZONE);
     };
-    const dx = shift(palm.x - centre.x);
-    const dy = shift(palm.y - centre.y);
+    const dx = shift(palm.x - CENTRE);
+    const dy = shift(palm.y - CENTRE);
     const target = {
-      x: Math.min(1, Math.max(0, 0.5 + dx * GAIN_X)),
-      y: Math.min(1, Math.max(0, 0.5 + dy * GAIN_Y)),
+      x: Math.min(1, Math.max(0, CENTRE + dx * GAIN_X)),
+      y: Math.min(1, Math.max(0, CENTRE + dy * GAIN_Y)),
     };
 
     // Time-based exponential smoothing with a jump guard, matching the laptop.
     const previous = smoothRef.current;
     let next = target;
-    if (!centreRef.current && !previous) {
-      // The first hand frame always puts the cursor dead centre. On a phone
-      // that is held wherever it happens to be, starting it at the hand's
-      // position looked like the cursor had initialized in the wrong place.
-      next = { x: 0.5, y: 0.5 };
-    }
     if (previous) {
       const gap = now - lastHandAtRef.current;
       const jump = Math.hypot(target.x - previous.x, target.y - previous.y);

@@ -45,7 +45,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from orbit_gestures.geometry import (  # noqa: E402
     Point,
-    PointerCalibration,
     PointerSmoother,
     ThrowTracker,
     detect_fist,
@@ -105,18 +104,9 @@ _STATE_DIR = Path(
 )
 MODELS_DIR = _STATE_DIR / "models"
 
-# Where the user's neutral palm pose is remembered. Kept with the service's own
-# state rather than in the desktop app's settings because it is meaningless
-# without this exact camera and this exact MediaPipe model.
-CALIBRATION_FILE = _STATE_DIR / "calibration.json"
-# The neutral point learned automatically (or with the Calibrate cursor button).
-# Kept separately from the older manual file so a stale calibration from before
-# automatic centring cannot pull the cursor off again.
-POINTER_CENTER_FILE = _STATE_DIR / "pointer_center.json"
-
 # Which head angle counts as "looking at the laptop" and "looking at the iPad".
-# Kept apart from the pointer calibration because it is independent of it and
-# can be redone on its own.
+# Gaze is the one thing that genuinely needs recording: two screens, two head
+# angles, and no fixed camera-frame position that could stand in for them.
 GAZE_FILE = _STATE_DIR / "gaze_calibration.json"
 
 
@@ -135,22 +125,12 @@ def save_gaze(path: Path, calibration: GazeCalibration) -> None:
         print(f"[orbit-gestures] could not save gaze calibration: {exc}", file=sys.stderr)
 
 
-def load_calibration(path: Path) -> PointerCalibration | None:
-    """Read the saved neutral pose, or None if there is none (or it is corrupt)."""
-    try:
-        return PointerCalibration.from_dict(json.loads(path.read_text(encoding="utf-8")))
-    except (OSError, ValueError):
-        return None
-
-
 def migrate_legacy_state(target: Path, *names: str) -> None:
     """Copy state written by an older build into the writable state directory.
 
     These files used to live next to the source. Moving them to a writable
-    directory would otherwise silently discard a calibration the user had
-    already done - and with no calibration the service falls back to learning a
-    neutral point from the first hand sightings, which is both less accurate and
-    was crashing outright.
+    directory would otherwise silently discard the gaze anchors the user had
+    already recorded.
     """
     legacy = Path(__file__).resolve().parent
     for name in names:
@@ -164,15 +144,6 @@ def migrate_legacy_state(target: Path, *names: str) -> None:
             print(f"[orbit-gestures] moved {name} into {target}", file=sys.stderr)
         except OSError as exc:
             print(f"[orbit-gestures] could not move {name}: {exc}", file=sys.stderr)
-
-
-def save_calibration(path: Path, calibration: PointerCalibration) -> None:
-    """Persist the neutral pose. A failure here is not fatal — the calibration
-    still applies to this session, it just will not survive a restart."""
-    try:
-        path.write_text(json.dumps(calibration.as_dict(), indent=2) + "\n", encoding="utf-8")
-    except OSError as exc:
-        print(f"[orbit-gestures] could not save calibration: {exc}", file=sys.stderr)
 
 # Target cadence. MediaPipe on CPU handles 30fps for a single hand + face on a
 # modern laptop; we cap the broadcast rate separately so the UI is not flooded.
@@ -346,15 +317,6 @@ PEACE_HOLD_MS = 3000
 # effectively impossible to complete.
 PEACE_GRACE_MS = 400
 
-# There is no hand-position calibration. The middle of the camera frame is the
-# middle of the screen, so a palm held at the centre of the frame puts the
-# cursor at the centre of the display. This is predictable on every laptop and
-# needs no ritual: moving the hand right moves the cursor right, moving it left
-# moves it left. Earlier versions learned a "neutral" palm position at launch,
-# which meant a hand parked near an edge was baked in as the middle and dragged
-# the cursor far to the side as soon as it moved back to the middle.
-FIXED_CURSOR_CENTRE = PointerCalibration(0.5, 0.5, "")
-
 # Frame-health recovery. A Windows camera opened while another process still
 # holds it can return a stream that reads successfully but is pure black;
 # MediaPipe then finds nothing and the UI looks like "no hand". Measuring the
@@ -368,7 +330,7 @@ REOPEN_COOLDOWN_S = 8.0
 
 class GestureService:
     def __init__(self) -> None:
-        migrate_legacy_state(_STATE_DIR, CALIBRATION_FILE.name, GAZE_FILE.name)
+        migrate_legacy_state(_STATE_DIR, GAZE_FILE.name)
         self.machine = MouthGestureMachine(
             GestureConfig(hold_ms=600, cooldown_ms=1500, lost_tracking_grace_ms=400)
         )
@@ -442,18 +404,10 @@ class GestureService:
         # label-flip keep only fires for a moment after this; see
         # POINTER_LABEL_GRACE_MS.
         self._pointer_right_at = 0.0
-        # A hand resting on a keyboard or held low at launch is not a pointing
-        # pose. Until the pointer has been seen once near the middle of the
-        # frame, do not move the OS cursor at all: otherwise the first frame
-        # teleports it to whichever corner the resting hand happened to occupy
-        # (reported as "the cursor starts in the bottom right"). This is a
-        # one-time gate per launch, never a rolling re-centre.
+        # Whether the pointer has been visible at least once since launch. Used
+        # only by the label-flip keep: there is no cursor to keep before the
+        # first frame, and the fixed frame-centre mapping needs no warm-up.
         self._pointer_ready = False
-        # The palm position at the moment the pointer was first enabled near the
-        # middle of the frame. This is the one-shot origin: the cursor starts at
-        # dead centre and then moves relative to the hand. It is never updated
-        # later, so aiming at a target cannot drag the origin with it.
-        self._pointer_origin: tuple[float, float] | None = None
         # When the choice between several detected hands was last described.
         self._pick_log_at = 0.0
         self.pointer: tuple[float, float] | None = None
@@ -464,18 +418,12 @@ class GestureService:
         # Palm origin + normal in metres, for the diagnostics panel and the
         # preview's palm marker. It no longer drives the cursor.
         self.ray: dict[str, list[float]] | None = None
-        # The marionette is deliberately simple: the camera frame's centre is
-        # the screen's centre. No learned origin and no per-seat calibration,
-        # so the starting point cannot be dragged left or right by where the
-        # hand happened to be at launch.
-        self.calibration = FIXED_CURSOR_CENTRE
-        self._auto_center = (0.5, 0.5)
-        self._auto_samples = []
-        self._calibrating = False
-        # The latest palm centre and the hand it came from, so a calibration
-        # request can capture where the hand is *right now*.
+        # The mapping is deliberately simple: the camera frame's centre is the
+        # screen's centre. No learned origin and no per-seat calibration, so the
+        # starting point cannot be dragged left or right by where the hand
+        # happened to be at launch.
+        # The latest palm centre, for the diagnostics panel and the preview.
         self._last_anchor: tuple[float, float] | None = None
-        self._last_hand_label = ""
         # The last good face landmarks and when they were seen. Bringing a fist
         # against the mouth can hide the chin from MediaPipe for a frame or two;
         # without a remembered mouth the cup was rejected exactly when it was
@@ -575,41 +523,12 @@ class GestureService:
             events = self.machine.arm(now)
         elif kind == "gesture.disarm":
             events = self.machine.disarm(now)
-        elif kind == "gesture.calibrate":
-            events = self._calibrate(now)
         elif kind == "gesture.windows":
             self.machine.set_window_count(msg.get("count"))
         elif kind == "gaze.calibrate":
             events = self._calibrate_gaze(now, str(msg.get("target") or LAPTOP))
         for event in events:
             await self.broadcast(self._event_payload(event))
-
-    def _calibrate(self, now_ms: int) -> list[GestureEvent]:
-        """Reset the cursor to the fixed frame-centre mapping.
-
-        Kept for the existing UI button and protocol. There is nothing to
-        sample any more: a hand at the centre of the camera frame is always the
-        centre of the screen.
-        """
-        self.calibration = FIXED_CURSOR_CENTRE
-        self._auto_center = (0.5, 0.5)
-        self._auto_samples = []
-        self._calibrating = False
-        self._pointer_ready = False
-        self._pointer_origin = None
-        self._pointer_anchor = None
-        self._pointer_right_at = 0.0
-        self._left_seen_anchor = None
-        self._left_seen_at = 0.0
-        self.smoother.reset()
-        return [
-            GestureEvent(
-                "pointer.calibrate",
-                self.machine.phase,
-                "Cursor centred — the middle of the camera is the middle of the screen.",
-                now_ms,
-            )
-        ]
 
     def _calibrate_gaze(self, now_ms: int, target: str) -> list[GestureEvent]:
         """Record where the head is pointing right now as one of the two screens.
@@ -675,20 +594,6 @@ class GestureService:
                 },
             )
         ]
-
-    def _effective_calibration(
-        self, anchor: Point | tuple[float, float] | None
-    ) -> PointerCalibration | None:
-        """The fixed frame-centre mapping.
-
-        The middle of the camera frame is the middle of the screen, always. A
-        hand that happens to rest low, or at the top edge at launch, used to
-        become the origin and then only a sliver of the screen was reachable -
-        the reported "invisible barrier" across one side. The first visible
-        frame is still pinned to dead centre (see the frame loop), but that is
-        presentation only: it never changes the mapping.
-        """
-        return FIXED_CURSOR_CENTRE
 
     def _annotate(self, event: GestureEvent) -> None:
         """Attach the gaze destination to the end of a grab.
@@ -1271,7 +1176,6 @@ class GestureService:
             self._last_anchor = None if anchor is None else (anchor.x, anchor.y)
             if anchor is not None:
                 self._pointer_anchor = (anchor.x, anchor.y)
-            self._last_hand_label = hand_label
 
             now_ms = int(time.monotonic() * 1000)
 
@@ -1307,18 +1211,15 @@ class GestureService:
                 # restarted from zero - a grab that only worked when the hand
                 # happened to be balled tightly enough.
                 fist_curl_threshold=GRAB_CURL_THRESHOLD,
-                calibration=self._effective_calibration(anchor),
             )
             if not self._pointer_ready and pointer.hand_visible and anchor is not None:
-                # The first visible cursor frame is always dead centre. The
-                # mapping itself stays the fixed frame-centre one, so the very
-                # next frame follows the hand normally and every edge of the
-                # screen stays reachable whatever pose the run started in.
+                # Nothing is snapped or sampled here. The mapping is already
+                # absolute: the frame centre is the screen centre, so the first
+                # visible frame is exactly where the palm is. This flag only
+                # enables the label-flip keep for the rest of the run.
                 self._pointer_ready = True
-                self.smoother.reset()
-                pointer = dataclass_replace(pointer, x=0.5, y=0.5)
                 print(
-                    "[orbit-gestures] pointer initialized at screen centre "
+                    "[orbit-gestures] pointer started at the frame-centre mapping "
                     f"(hand x={anchor.x:.3f} y={anchor.y:.3f})",
                     file=sys.stderr,
                 )
@@ -1337,29 +1238,6 @@ class GestureService:
                     file=sys.stderr,
                 )
 
-            # No neutral point yet means no usable cursor position.
-            #
-            # `detect_pointer` treats a missing calibration as "the middle of the
-            # camera frame is the middle of the screen", which is only true if
-            # the user happens to hold their hand dead centre. With the gain that
-            # makes a comfortable sweep cross the screen, a hand even slightly
-            # off-centre maps to an edge - and the first frames after every
-            # launch are exactly when no neutral point has been learned yet.
-            #
-            # Reported as "it crashes immediately after it boots": the cursor was
-            # pinned to the top-right corner of the screen while the auto-centre
-            # was still sampling, and the next pinch landed on ORBIT's own close
-            # button. So until a neutral point exists the service reports no
-            # hand, and the desktop holds the cursor wherever it already is.
-            if self.calibration is None and self._auto_center is None and pointer.hand_visible:
-                pointer = dataclass_replace(
-                    pointer,
-                    x=0.0,
-                    y=0.0,
-                    pinch=False,
-                    hand_visible=False,
-                    reason="finding neutral point",
-                )
             fist = detect_fist(
                 hand,
                 face,
@@ -2075,8 +1953,6 @@ class GestureService:
                         "deskProgress": round(self.machine.desk_progress, 3),
                         "faceVisible": fist.face_visible,
                         "handLabel": hand_label,
-                        "calibrated": self.calibration is not None,
-                        "calibrating": self._calibrating,
                         "gaze": {
                             **self.router.snapshot(),
                             "pitch": None if self.pose is None else round(self.pose.pitch, 1),

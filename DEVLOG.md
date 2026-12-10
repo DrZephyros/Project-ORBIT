@@ -8,6 +8,36 @@ Newest entries first.
 
 ---
 
+## 2026-12-11 — The camera frame centre is the screen centre, from the first frame
+
+The last of the pointer calibration is gone. There was never a useful pose to
+learn: the middle of the camera frame is the middle of the display, whatever
+the screen size, and every movement is measured from that fixed origin. A hand
+at the frame centre maps to `(0.5, 0.5)`; a hand to the right maps to the right.
+
+Removed:
+
+* The first-frame pin to `(0.5, 0.5)` on the laptop and on the iPad/phone. It
+  made the first visible cursor frame disagree with where the hand actually
+  was, then jumped on the next frame. The first frame now uses the same
+  frame-centre mapping as every later frame.
+* The receiver's learned neutral point. It sampled the first eight hand
+  positions and moved the centre to wherever the arm happened to rest, which is
+  exactly the guessing the fixed mapping avoids. The centre is now a constant
+  `0.5`, with only the existing small dead zone for landmark noise.
+* `PointerCalibration`, the pointer calibration files, the `gesture.calibrate`
+  command and its IPC handler, and the stale "Pointer calibration" status row.
+  Gaze calibration is untouched: two screens really do need two recorded head
+  angles, and there is no camera-frame position that can stand in for them.
+
+The Windows pointer is still centred once when the gesture service starts, and
+the mapping then holds it to the camera frame rather than to a saved pose.
+
+Verified: 441 gesture checks, 240 pytest tests, typecheck, full build, 22
+pairing tests and 6 desktop tests pass.
+
+---
+
 ## 2026-12-11 — A close Right is still a Right, and a flipped label keeps the cursor
 
 Two separate ways the pointer stopped moving while a perfectly good hand was in

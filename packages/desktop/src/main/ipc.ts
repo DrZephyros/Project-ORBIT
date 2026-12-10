@@ -2284,15 +2284,6 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
         : 'The gesture service is not running.',
     };
   });
-  ipcMain.handle(IPC.gestureCalibrate, () => {
-    const ok = gestures.calibrate();
-    return {
-      ok,
-      message: ok
-        ? 'Capturing your palm pose — the cursor should jump to the middle.'
-        : 'The gesture service is not running.',
-    };
-  });
   ipcMain.handle(IPC.gestureGazeCalibrate, (_e, target: 'laptop' | 'tablet') => {
     const which: 'laptop' | 'tablet' = target === 'tablet' ? 'tablet' : 'laptop';
     const ok = gestures.calibrateGaze(which);

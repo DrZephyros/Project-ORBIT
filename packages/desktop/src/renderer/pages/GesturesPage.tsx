@@ -876,21 +876,7 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
                 <td>Tracking hand</td>
                 <td className="mono">
                   {status?.handLabel
-                    ? status.handLabel === 'Right' || status.calibrated
-                      ? status.handLabel.toLowerCase()
-                      : `${status.handLabel.toLowerCase()} (right preferred)`
-                    : '—'}
-                </td>
-              </tr>
-              <tr>
-                <td>Pointer calibration</td>
-                <td className="mono">
-                  {status
-                    ? status.calibrating
-                      ? 'calibrating…'
-                      : status.calibrated
-                        ? 'set'
-                        : 'not set — press Calibrate cursor'
+                    ? `${status.handLabel.toLowerCase()}${status.rightHand ? ' · pointer' : ''}`
                     : '—'}
                 </td>
               </tr>

@@ -4,7 +4,7 @@ Reported: *"The gesture service stopped unexpectedly (1) ... TypeError: 'Point'
 object is not subscriptable."*
 
 Nothing in the suite ran `GestureService.run` end to end, so a crash that only
-happens once a hand is actually in front of the camera - the auto-centre
+happens once a hand is actually in front of the camera - the old auto-centre
 learning a neutral point from `pointer_anchor`, which returns a `Point`, then
 indexing those samples as tuples - survived until the user hit it.
 
@@ -80,7 +80,7 @@ def _frames():
     open_hand = make_anatomical_hand(Point(0.5, 0.55), curled=False)
     world = make_world_hand()
     frames = []
-    # Enough for the auto-centre to learn a neutral point - the path that crashed.
+    # Enough frames for the pointer, pinch and gesture paths all to run.
     frames += [(open_hand, world, "Right")] * 12
     frames += [(make_anatomical_hand(Point(0.5, 0.55), pinching=True), world, "Right")] * 6
     frames += [(make_relaxed_fist(0.5, 0.55), world, "Right")] * 30
@@ -93,8 +93,6 @@ def _frames():
 
 def test_the_frame_loop_survives_every_pose() -> None:
     service = serve.GestureService()
-    # Force the auto-centre path: a deliberate calibration short-circuits it.
-    service.calibration = None
     sent: list[dict] = []
 
     async def fake_broadcast(message, **kwargs):
@@ -114,7 +112,6 @@ def test_the_frame_loop_survives_every_pose() -> None:
         serve.Tracker = real_tracker
 
     assert service.frames > 0, "the loop never processed a frame"
-    assert service._auto_center is not None, "the neutral point was never learned"
     assert any(m.get("type") == "status" for m in sent), "no status frame went out"
 
 
@@ -157,6 +154,43 @@ def test_a_flipped_label_does_not_freeze_the_cursor() -> None:
     visible = [m for m in pointer_frames if m.get("x") is not None]
     assert visible, "the pointer never became visible"
     assert pointer_frames[-1].get("x") is not None, "the flipped label froze the cursor"
+
+
+def test_the_first_pointer_frame_uses_the_frame_centre_mapping() -> None:
+    """The hand's actual offset from the frame centre is used from frame one.
+
+    There is no first-frame pin to (0.5, 0.5) and no learned origin: a palm to
+    the right of the frame centre must put the cursor to the right of the screen
+    centre on its very first visible frame.
+    """
+    service = serve.GestureService()
+    service._intent_active = True
+    hand = make_anatomical_hand(Point(0.72, 0.72), curled=False)
+    world = make_world_hand()
+    sent: list[dict] = []
+
+    async def fake_broadcast(message, **kwargs):
+        sent.append(message)
+
+    tracker = FakeTracker([(hand, world, "Right")] * 3)
+    service.broadcast = fake_broadcast
+    service.tracker = tracker
+
+    real_tracker = serve.Tracker
+    serve.Tracker = lambda *args, **kwargs: tracker
+    try:
+        asyncio.run(asyncio.wait_for(service.run(), timeout=60))
+    except _Exhausted:
+        pass
+    finally:
+        serve.Tracker = real_tracker
+
+    visible = [m for m in sent if m.get("type") == "pointer" and m.get("x") is not None]
+    assert visible, "the pointer never became visible"
+    expected = pointer_position(hand)
+    assert expected is not None
+    assert abs(visible[0]["x"] - expected[0]) < 0.05, (visible[0], expected)
+    assert visible[0]["x"] > 0.55, "the first frame was still pinned to the centre"
 
 
 def test_the_middle_of_the_frame_is_the_middle_of_the_screen() -> None:
@@ -211,15 +245,17 @@ def test_a_busy_camera_is_retried_in_the_same_process(monkeypatch) -> None:
 def test_the_origin_never_depends_on_where_the_hand_started() -> None:
     """An edge-of-frame hand must not become "the middle".
 
-    The old sampler accepted x=0.94 as centre, so moving back to the middle of
-    the camera frame threw the cursor hard left. The origin is now fixed at the
-    frame centre, regardless of where the hand is first seen.
+    The old sampler accepted an edge-of-frame palm as centre, so moving back to
+    the middle of the camera frame threw the cursor hard left. The origin is the
+    camera frame centre regardless of where the hand is first seen: the same
+    palm position always maps to the same place, and moving right only ever
+    moves the cursor right.
     """
-    service = serve.GestureService()
+    left = pointer_position(make_anatomical_hand(Point(0.20, 0.50), curled=False))
+    centre = pointer_position(make_anatomical_hand(Point(0.50, 0.50), curled=False))
+    right = pointer_position(make_anatomical_hand(Point(0.80, 0.50), curled=False))
 
-    edge = service._effective_calibration((0.94, 0.64))
-    corner = service._effective_calibration((0.05, 0.05))
-
-    assert edge is not None and corner is not None
-    assert (edge.x, edge.y) == (0.5, 0.5)
-    assert (corner.x, corner.y) == (0.5, 0.5)
+    assert left is not None and centre is not None and right is not None
+    assert left[0] < centre[0] < right[0], (left, centre, right)
+    assert abs(centre[0] - 0.5) < 0.05
+    assert left[0] < 0.1 and right[0] > 0.9

@@ -96,8 +96,6 @@ export interface DesktopChannel {
   gestureStop: () => Promise<void>;
   gestureArm: () => Promise<{ ok: boolean; message: string }>;
   gestureDisarm: () => Promise<{ ok: boolean; message: string }>;
-  /** Adopt the palm pose being held now as "aiming at the middle of the screen". */
-  gestureCalibrate: () => Promise<{ ok: boolean; message: string }>;
   /** Record the current head angle as looking at the laptop or the iPad. */
   gestureGazeCalibrate: (target: 'laptop' | 'tablet') => Promise<{ ok: boolean; message: string }>;
   gestureState: () => Promise<{
@@ -165,7 +163,6 @@ export const IPC = {
   gestureStop: 'orbit:gesture-stop',
   gestureArm: 'orbit:gesture-arm',
   gestureDisarm: 'orbit:gesture-disarm',
-  gestureCalibrate: 'orbit:gesture-calibrate',
   gestureGazeCalibrate: 'orbit:gesture-gaze-calibrate',
   gestureState: 'orbit:gesture-state',
 } as const;
