@@ -8,6 +8,7 @@
     "build:main": "tsc -p tsconfig.main.json && node -e \"require('fs').cpSync('src/preload','dist/preload',{recursive:true})\"",
     "build:renderer": "vite build",
     "build": "npm run build:main && npm run build:renderer",
+    "test:main": "node --import ./test/register-electron-stub.mjs --test test/",
     "dev": "node tools/dev.mjs",
     "start": "electron ."
   },

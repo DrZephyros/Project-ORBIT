@@ -580,22 +580,24 @@ export function App() {
         const hasReceiver = (stateRef.current.session?.receivers?.length ?? 0) > 0;
         // Which screen the user is on.
         //
-        // The laptop's own router is the wrong witness for this: the moment the
-        // head turns to the iPad, the laptop's webcam loses the face and `gaze`
-        // reports no target. The iPad's tracker is the one that can still see
-        // the user, so its opinion is preferred while it is fresh, and the
-        // laptop's reading is kept only as a fallback for a session with no
-        // tablet tracking at all.
+        // The laptop's own router is the authority whenever it has an opinion:
+        // that camera is the one the user faces while working on the laptop, and
+        // its reading arrives on every frame. The iPad often sees a face all
+        // session from its stand, so letting it decide first made it answer for
+        // the laptop - the HUD cursor vanished and the carry preview appeared
+        // while the user was still at the laptop.
+        //
+        // The iPad is a witness only for the moment the laptop camera has no
+        // face at all, which is exactly the hand-off: the user has turned to the
+        // iPad and the laptop router reports no target.
         const tabletReading = status.tabletGaze;
         const tabletFresh =
           Boolean(tabletReading) && Date.now() - Number(tabletReading?.at ?? 0) <= 2500;
         const tabletSaysTablet = tabletFresh && tabletReading?.looking === true;
         const tabletSaysLaptop = tabletFresh && tabletReading?.looking === false;
-        const decided = tabletSaysTablet
-          ? 'tablet'
-          : tabletSaysLaptop
-            ? 'laptop'
-            : (gaze?.target ?? null);
+        const laptopTarget = gaze?.target ?? null;
+        const decided =
+          laptopTarget ?? (tabletSaysTablet ? 'tablet' : tabletSaysLaptop ? 'laptop' : null);
         // With no iPad, everything stays local: turning the head toward where
         // an iPad would be must not hide the cursor or hand control on the only
         // screen that exists. The main process applies the same rule to clicks
@@ -831,10 +833,37 @@ export function App() {
     // deliberate disarm the moment the camera restarted.
     void (async () => {
       const current = await api().gestureState();
-      // Already running (a previous window): the main process already made the
-      // arming decision when it reached this state.
+      // Already running (a previous window, or this renderer reloading): adopt
+      // the state the main process already reached. Showing the boot pill here
+      // played the whole "Starting the camera" animation again over a camera
+      // that had been running for a while - reported as "the starting camera
+      // animation still plays even after it is started".
       if (current.state === 'running') {
         setCamera('live');
+        return;
+      }
+      if (current.state === 'failed') {
+        // Not reset here: nothing re-runs this effect (its only dependency is
+        // `prefsLoaded`), so clearing the flag would look like a retry path
+        // without being one. Recovery comes from the user's own Restart camera,
+        // which drives the state event.
+        setCamera('failed');
+        const reason = current.error;
+        if (reason) {
+          setState((s) =>
+            s.error?.message === reason
+              ? s
+              : { ...s, error: { code: 'camera', message: reason, at: Date.now() } },
+          );
+        }
+        return;
+      }
+      // Already starting (this is a reload mid-start, or a second window): do
+      // not start it again, and do not show a second animation. The main
+      // process announces `running` once real frames flow, and the pill is
+      // driven by that same event, so nothing is missed.
+      if (current.state === 'starting') {
+        setCamera('starting');
         return;
       }
       setCamera('starting');

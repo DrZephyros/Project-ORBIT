@@ -41,7 +41,98 @@ WHEEL_UNITS = 120
 @dataclass
 class GestureConfig:
     # How long a hand must be cupped near the mouth before dictation starts.
-    hold_ms: int = 600
+    #
+    # 600 -> 450 -> 350 ms. Requested: "when I bring my right fist next to my
+    # mouth it should turn on dictation." The cup is not a click and cannot fire
+    # from a hand that merely passes the face - even 350 ms is several frames -
+    # and every extra millisecond here is time the user waits with the fist held
+    # still. A dropout during the hold is absorbed by `mouth_gap_ms`, so this is
+    # real dwell time of the hand being there, not uninterrupted tracking.
+    hold_ms: int = 350
+    # A brief loss of the cup that must not reset the hold or end dictation.
+    #
+    # The fist is against the mouth, so it and the face are the two things
+    # MediaPipe re-segments most, and it drops one or the other for a frame or
+    # two exactly then. Releasing on the first missed frame restarted the 450 ms
+    # hold from zero (`gesture.cancel` every few frames, dictation never
+    # starting) and, once listening, switched the microphone off under the user.
+    # A hand that is really lowered releases after this - 150 ms is below what
+    # reads as a delay and well under the grab's own 300 ms grace, because
+    # dictation must stop the moment the hand leaves.
+    #
+    # This is the grace for *starting* a cup, not for holding one. Once dictation
+    # is running the user is speaking and shifting; see `dictation_gap_ms`.
+    mouth_gap_ms: int = 150
+    # How long a running dictation survives a frame where the hand does not read
+    # as a cup.
+    #
+    # Reported: "Currently if I move even a little bit the dictation just stops."
+    # The live log showed dictation sessions of 255-2560 ms with `at_mouth=true`
+    # readings on *both* sides of every stop. A cup is a hand in front of a moving
+    # face, and MediaPipe loses the hand, the face, or the curl reading for a few
+    # frames at a time - at the measured 30.5 fps two missed frames are 66 ms, and
+    # a short inference hitch crosses 150 ms routinely. Cutting a sentence off
+    # mid-word is far worse than stopping a few hundred milliseconds late.
+    #
+    # The long grace only applies while the hand is *still near the mouth*, which
+    # is the jitter the report is about. A hand that is visibly lowered - further
+    # than `dictation_near_distance` from the mouth - releases on the ordinary
+    # 150 ms, so putting the hand down still stops promptly.
+    #
+    # While the cup is still *approaching* the entry threshold, the same grace
+    # applies once the hand has been measured inside the mouth band. The 350 ms
+    # hold is otherwise restarted from zero by exactly the dropout this grace is
+    # for, and the user lowers the hand before it ever fires: "dictation doesn't
+    # even work in the first place". The approach grace stops at the entry band,
+    # not at `dictation_near_distance`, so a hand sweeping on into the grab band
+    # (1.15+) still releases on the short gap and the grab is not delayed.
+    dictation_gap_ms: int = 700
+    # How near the mouth a cup must stay, while it is still approaching, to earn
+    # the long dropout grace. The same 0.95 as `detect_fist`'s entry distance.
+    dictation_approach_distance: float = 0.95
+    # How near the mouth a running cup must stay to earn the long grace, in face
+    # widths. Just beyond the 0.95 entry band, so a frame that drifts out of the
+    # cup still counts as "near" rather than "lowered"; a hand passing down
+    # through the grab band (1.15+) is beyond it and releases normally.
+    dictation_near_distance: float = 1.2
+    # Tracking grace while dictation is running and the hand is still in view.
+    #
+    # `lost_tracking_grace_ms` (400) is tuned for grabs, where the hand is the
+    # only thing a drag needs. A cup also needs the *face*, and the fist at the
+    # mouth is exactly what hides it: a lean forward or a small shift makes the
+    # face landmarker drop out while the hand is plainly still there. At 400 ms
+    # that ended the dictation - the reported "if I move even a little bit". The
+    # longer grace is used only while the hand is still visible; a hand that has
+    # actually gone still resets on the ordinary 400 ms.
+    dictation_tracking_grace_ms: int = 1200
+    # How long a running dictation keeps the *previous* measured distance.
+    #
+    # While dictating, the fist sits in front of the mouth and hides it from the
+    # face landmarker; a small chair shift then loses the face for a few frames
+    # while the hand is plainly still there. Distance cannot be measured without
+    # the mouth, so the last good reading is kept for this long and used to decide
+    # whether the hand is still "near" - instead of reading infinity and treating
+    # a hidden face as a lowered hand.
+    mouth_distance_memory_ms: int = 800
+    # How long after a cup ends before the next one may start dictation.
+    #
+    # The 1500 ms shared `cooldown_ms` is right for grabs (a window is heavy; a
+    # second pickup that fast is always accidental) but wrong for dictation:
+    # after the hand comes down the user routinely raises it again within a
+    # second, and the old shared cooldown swallowed that second cup entirely, so
+    # dictation read as "delayed by several seconds". The cup's own 350 ms hold
+    # is the real guard against a hand that merely passes the face, so this only
+    # has to cover the release itself.
+    dictation_cooldown_ms: int = 400
+    # How long the fingers must stay apart before a press is released.
+    #
+    # This is what lets `pinch_off` sit close to `pinch_on` without turning a
+    # noisy pinch into a stream of clicks: one frame of thumb re-segmentation is
+    # not a release, but a deliberate opening is, 40 ms later. A rapid second
+    # pinch only has to open the thumb 0.04 of a hand width - past the 0.54
+    # release gate - for this long, which is the double-click the user could not
+    # make before.
+    pinch_release_ms: int = 40
     # How long a fist must be held in front before the window is grabbed.
     #
     # 650 → 500 ms. The 650 was set when the fist gate itself was unreliable, and
@@ -64,7 +155,18 @@ class GestureConfig:
     # Releasing on the first miss meant `window.grab` and `window.release` went
     # out in the same millisecond, so the window never moved at all. A held fist
     # survives this long; a lowered hand is still released promptly.
-    grab_release_grace_ms: int = 300
+    #
+    # 300 -> 120 ms. The comment above says "a frame or two", and that is now a
+    # measurable amount of time: this service runs at 17-30 fps on the hardware
+    # (the camera negotiates YUY2 and the loop falls back to ~17 fps under load),
+    # so two dropped frames are 66-118 ms. 300 ms was five to nine frames - far
+    # more than the defect it was written for - and it was the largest single
+    # delay left in the grab path: measured end to end, lowering a held window
+    # took 330 ms to emit `window.release`. 120 ms still covers two consecutive
+    # misses at the slowest observed rate, so a genuine flicker is still ridden
+    # out, while a deliberate lowering releases in about a tenth of a second.
+    # See `tests/probe_all_latency.py`, which times every release path.
+    grab_release_grace_ms: int = 120
     # Frames below this are treated as "no hand" even if a point was returned.
     min_confidence: float = 0.5
     # A pinch must persist this long before it counts as a click, so a finger
@@ -117,6 +219,33 @@ class GestureConfig:
     # progress: the accumulator only reaches a notch after several frames of
     # travel, and resetting on every dropout meant a real sweep scrolled nothing.
     scroll_grace_ms: int = 150
+    # Smoothing for the wheel, so it flows like the cursor instead of ticking.
+    #
+    # Reported: "make the scrolling more smoother, just like the moving of the
+    # cursor, silky smooth flowing like water, not jittery." The wheel was
+    # accumulated from the *raw* per-frame hand position. MediaPipe's y wobbles
+    # by a few thousandths even while the hand holds still, and every wobble
+    # that crossed the accumulator's integer boundary became a wheel notch - so
+    # the page twitched back and forth. The cursor is calm because it passes
+    # through `PointerSmoother`; the wheel now gets the equivalent: the hand's y
+    # is low-passed with this time constant, and travel is measured between
+    # filtered positions.
+    #
+    # 60 ms is short enough that a deliberate sweep still feels direct (about
+    # two frames at 30 fps) and long enough to swallow the landmark noise. The
+    # filter is on the position, so a wobble can only shift the output by the
+    # wobble's own size - it cannot accumulate into a slow drift - and the total
+    # travel of a real sweep is preserved as the filter settles onto the hand.
+    scroll_smoothing_ms: int = 60
+    # Smoothed hand speed (frame heights per second) that still counts as noise.
+    #
+    # After the position filter, a hand held in the scroll pose leaves a residual
+    # oscillation of a thousandth or two per frame - under a unit of wheel travel,
+    # but sent every frame it is a visible twitch. Below this speed the step is
+    # treated as stillness and dropped. A deliberate sweep, even a slow one, is
+    # several times this, so no real travel is lost; the tiny tail a filter leaves
+    # when the hand stops falls below it only once it is too small to see.
+    scroll_deadband: float = 0.05
     # Left-hand fist held out: horizontal travel (screen widths) per virtual
     # desktop, and a cooldown so one sweep cannot fly through the whole row.
     #
@@ -217,12 +346,20 @@ class GestureConfig:
     # 350 → 250 ms: a visible hand that opens is a deliberate commit, and the
     # highlighted window should activate without a perceptible lag.
     #
-    # Reported again: the switcher still closed after two windows. The live log
-    # showed the pinch latch dropping for a single missing frame mid-slide, so a
-    # 120 ms visible grace was shorter than the noise. The latch now holds a
-    # missing hand for 450 ms and this adds another 260 ms before committing:
-    # enough to survive the slide, still well under half a second on a real open.
-    switch_release_ms: int = 260
+    # 260 -> 120 -> 60 ms. The 260 was chosen when the latch had no missing-hand
+    # hold at all, so this grace was doing the dropout protection on its own. The
+    # latch holds a missing hand now, and the two delays added up: measured end to
+    # end, opening the hand took 627 ms to commit - over half a second of the user
+    # waiting on a gesture they had already finished. Reported as "there is a
+    # delay when I three pinch to shift windows and I leave it, it takes a while
+    # for it to register that I left it".
+    #
+    # The latch upstream has already required the pose to stay open for its own
+    # window, so this only has to absorb the frame between "the latch says no" and
+    # the machine seeing it. 60 ms is two frames at 30 fps. The longer
+    # `switch_missing_ms` below is untouched: a hand that leaves the frame is a
+    # dropout, not a release, and still has to be survived.
+    switch_release_ms: int = 60
     # How many consecutive pinched frames open the switcher. The pinch latch has
     # already smoothed the pose by this point, so two is enough evidence.
     #
@@ -230,7 +367,27 @@ class GestureConfig:
     # 33 ms threshold would still need two frames, so expressing it in ms only
     # made the gate slower at 60 Hz without helping at 10 Hz.
     switch_confirm_frames: int = 2
-    switch_missing_ms: int = 800
+    # How long the switcher survives the hand dropping out of frame.
+    #
+    # This is the slow path and the one the report was about: when the left hand
+    # leaves the camera, `left_pointer` is None and the call site passes
+    # `left_visible=False` on the first frame, so the pinch latch's own
+    # `hold_missing_ms` never reaches this machine. Measured end to end, a hand
+    # taken out of frame took 825 ms to commit - the "leave it and it takes a
+    # while for it to register that I left it".
+    #
+    # 800 -> 450 ms. This grace exists to ride out the left hand vanishing for
+    # 300-400 ms at a time mid-slide on this hardware (the dropout that used to
+    # close the switcher after two windows). 450 ms still clears that by 50-150 ms,
+    # while halving the wait when the user genuinely puts their hand down. The
+    # latch's `hold_missing_ms` is not a floor here: the latch is not in this path
+    # at all (the machine is told the hand is gone on the first missing frame), so
+    # this number only has to beat the measured dropout burst.
+    #
+    # The two releases remain deliberately asymmetric: open the hand in frame and
+    # it commits in ~230 ms (`switch_release_ms`), take the hand out of frame and
+    # it is treated as a dropout for 450 ms.
+    switch_missing_ms: int = 450
     # After the window switcher commits, ignore the desktop swipe for this long.
     #
     # Letting go of a three-finger pinch closes the hand, and the tracker reports
@@ -268,6 +425,15 @@ class MouthGestureMachine:
         self.phase = Phase.INACTIVE
         self.armed = False
         self._mouth_since: int | None = None
+        # When the cup was first missed while `_mouth_since` is still open. See
+        # `mouth_gap_ms`.
+        self._mouth_gap_since: int | None = None
+        # The last distance measured while a cup was running, and when. The face
+        # is often hidden by the fist at the mouth, which makes the next frame's
+        # distance unmeasurable; keeping the last good reading stops a hidden face
+        # from being judged as a lowered hand. See `mouth_distance_memory_ms`.
+        self._mouth_distance: float | None = None
+        self._mouth_distance_ms = 0
         self._front_since: int | None = None
         self._grab_phase: int | None = None
         self._lost_since: int | None = None
@@ -282,6 +448,9 @@ class MouthGestureMachine:
         # Pointer / pinch state. Kept here so hysteresis survives between frames.
         self.pinching = False
         self._pinch_since: int | None = None
+        # When the fingers were first seen apart while the button is down. The
+        # press is released only after `pinch_release_ms`. See `_update_pointer`.
+        self._pinch_open_since: int | None = None
         # True while the left mouse button we opened for this pinch is still
         # down. The click is press-on-settle / release-on-open, not a one-shot
         # click: a held pinch must drag and select exactly like a held mouse.
@@ -296,6 +465,11 @@ class MouthGestureMachine:
         self.scrolling = False
         self._scroll_last_y: float | None = None
         self._scroll_last_ms: int | None = None
+        # Low-passed hand y. Raw landmark y jumps by a few thousandths between
+        # frames even while the hand is still, and accumulating that raw produced
+        # notches that stuttered in both directions - the "jittery, not silky"
+        # report. The wheel now takes its travel from this filtered position.
+        self._scroll_smooth_y: float | None = None
         self._scroll_accum = 0.0
         self._scroll_grace_until = 0
         self.scroll_count = 0
@@ -544,7 +718,14 @@ class MouthGestureMachine:
                         now_ms,
                     )
                 )
-            elif now_ms - self._lost_since > self.config.lost_tracking_grace_ms:
+            elif now_ms - self._lost_since > (
+                # Only while the hand is still in view: that is the case the
+                # longer grace is for - the fist hides the mouth, not the user
+                # leaving. A hand that has gone keeps the ordinary 400 ms.
+                self.config.dictation_tracking_grace_ms
+                if self.phase is Phase.LISTENING and hand_visible
+                else self.config.lost_tracking_grace_ms
+            ):
                 if left_owned:
                     # The switcher or desktop slide owns the frame; its own
                     # missing-hand timer decides when to finish.
@@ -552,6 +733,25 @@ class MouthGestureMachine:
                 if self._active_hold() or self.phase is Phase.APPROACHING:
                     events.append(
                         GestureEvent("gesture.reset", self.phase, "Tracking lost — gesture cancelled.", now_ms)
+                    )
+                # Listening is the one hold that has to be *ended*, not just
+                # forgotten.
+                #
+                # `gesture.reset` only cancels the gesture on this side; the
+                # desktop's handler for it ends drags and carries but does not
+                # touch dictation, which it only stops on `dictation.stop`. A
+                # hand that left the frame while dictating - a fast lowering, a
+                # camera dropout - therefore left Windows voice typing recording
+                # with nothing holding it on.
+                if self.phase is Phase.LISTENING:
+                    events.append(
+                        GestureEvent(
+                            "dictation.stop",
+                            self.phase,
+                            "Tracking lost — dictation ended.",
+                            now_ms,
+                            {"reason": "tracking lost"},
+                        )
                     )
                 self._clear_holds()
                 self._end_scroll()
@@ -575,7 +775,7 @@ class MouthGestureMachine:
                 self._release_since = None
                 events.extend(self._update_grab(now_ms, distance, curl))
             else:
-                events.extend(self._release_after_grace(now_ms))
+                events.extend(self._release_after_grace(now_ms, distance, hand_visible))
             return events
 
         if pinching or self._scroll_armed:
@@ -595,16 +795,78 @@ class MouthGestureMachine:
             # The *armed* flag, not the raw pose, is what counts here. Pose alone
             # cannot tell a scroll from a fist on a real hand, and using it sent
             # every deliberate grab into the wheel; a hand held still is a fist.
+            #
+            # A cup has to be *released*, not just forgotten. The service clears
+            # the pinch flag on frames where `fist.at_mouth` is true, so the pinch
+            # only appears here on the frame the hand has left the mouth - exactly
+            # when the closed fingers read as thumb-to-index. Clearing the hold
+            # silently there dropped the `dictation.stop` and left Windows voice
+            # typing recording with the hand already down, which is the other half
+            # of "it stops several seconds late".
+            if self._mouth_since is not None:
+                # A *single* pinch-shaped frame with the hand still at the mouth
+                # is jitter, not the end of the sentence.
+                #
+                # Reported: "if I move even a little bit the dictation just
+                # stops." The log shows cup frames with `at_mouth=true` either
+                # side of every stop and `pinch, not scroll: ... curls=[0.28 0.27
+                # 0.25 0.21]` between them: a hand held in front of the face
+                # relaxes between words and curls its thumb toward the index for
+                # one frame. That frame read as a pinch and released the cup
+                # instantly. The grace is the same one a missed cup gets, and a
+                # hand that has really left the mouth - measured away from it -
+                # still releases at once.
+                # A pinch-shaped frame has no distance of its own: `detect_fist`
+                # reports `inf` for a pinching hand so it cannot also be read as
+                # a grab. While a cup is open, the mouth reading from a moment
+                # ago is the best evidence of where the hand is, exactly as in
+                # `_release_after_grace`. Without this, every pinch-shaped
+                # jitter frame looked like a hand that had left the mouth:
+                # `near` was false, the branch below was skipped, and the cup
+                # was cancelled before its 350 ms hold could ever complete.
+                known = distance
+                if known == float("inf") and self._mouth_distance is not None:
+                    if now_ms - self._mouth_distance_ms <= self.config.mouth_distance_memory_ms:
+                        known = self._mouth_distance
+                near = hand_visible and known <= self.config.dictation_near_distance
+                # The grace covers the *approach* too, not just a running
+                # dictation. A cup that is still short of `hold_ms` is the one
+                # most likely to be interrupted: the user is holding a fist
+                # against a moving face specifically to start dictation, and a
+                # pinch-shaped frame two hundred milliseconds in killed it, so
+                # the hold restarted from zero and dictation never began. That
+                # is the reported "dictation doesn't even work in the first
+                # place". A hand genuinely away from the mouth still releases
+                # at once, and a lowered cup still ends on the 150 ms gap.
+                if near:
+                    events.extend(
+                        self._release_after_grace(now_ms, distance, hand_visible)
+                    )
+                    if self._mouth_since is not None:
+                        # Still inside the grace: the cup is unchanged and the
+                        # pinch was noise. Do not arm the wheel or clear holds.
+                        return events
+                else:
+                    events.extend(self._release(now_ms))
             self._clear_holds()
             self._release_since = None
             if self.phase is not Phase.COOLDOWN:
                 self.phase = Phase.ARMED
             return events
 
-        if in_front:
+        if in_front and self._mouth_since is None:
             # Grabbing takes priority over the mouth band: an outstretched fist is
             # unambiguous, and the mouth band is far away, so the two never both
             # apply.
+            #
+            # ...but a hand that already holds a cup must not be stolen by this
+            # branch. Lowering the fist from the mouth passes *through* the front
+            # band, and `_update_grab` clears `_mouth_since` on the way past. The
+            # release then found no mouth hold, emitted no `dictation.stop`, and
+            # Windows voice typing kept recording with the hand already down -
+            # reported as "it stops several seconds late". With the cup owning
+            # the frame, the front band is just the first part of the release:
+            # `_release_after_grace` ends it after `mouth_gap_ms`.
             self._release_since = None
             events.extend(self._update_grab(now_ms, distance, curl))
             return events
@@ -631,12 +893,19 @@ class MouthGestureMachine:
 
         # Neither gesture this frame. Keep the hold through a short flicker, then
         # release it for real.
-        events.extend(self._release_after_grace(now_ms))
-        if self.phase not in (Phase.ARMED, Phase.COOLDOWN):
+        events.extend(self._release_after_grace(now_ms, distance, hand_visible))
+        # A hold that is inside its dropout grace is still held. Moving the phase
+        # to ARMED here is what made `_release` believe dictation had already
+        # ended: the gap is tolerated by `_release_after_grace` but the phase had
+        # been clobbered in the same frame, so the eventual release found
+        # `was_listening` false and never emitted `dictation.stop`.
+        if not self._active_hold() and self.phase not in (Phase.ARMED, Phase.COOLDOWN):
             self.phase = Phase.ARMED
         return events
 
-    def _release_after_grace(self, now_ms: int) -> list[GestureEvent]:
+    def _release_after_grace(
+        self, now_ms: int, distance: float, hand_visible: bool = True
+    ) -> list[GestureEvent]:
         """Release a fist grab only after the gesture has been missing briefly.
 
         A single frame of MediaPipe noise used to end a grab instantly, and
@@ -645,6 +914,45 @@ class MouthGestureMachine:
         """
         if self._mouth_since is not None:
             self._release_since = None
+            # The cup is held through a dropout shorter than `mouth_gap_ms`.
+            #
+            # MediaPipe drops the hand or the face for a frame or two exactly
+            # when the fist is against the mouth, so releasing on the first miss
+            # reset the hold from zero and, once dictation was running, switched
+            # the microphone off under the user. A hand that has really gone
+            # releases once the gap outlasts this - see `mouth_gap_ms`.
+            if self._mouth_gap_since is None:
+                self._mouth_gap_since = now_ms
+                return []
+            # A running dictation gets the longer grace, but only while the hand
+            # is still *near* the mouth: this is for landmark jitter, not for a
+            # hand the user has visibly lowered. A hand that has been seen away
+            # from the face keeps the ordinary release, so putting it down still
+            # stops promptly. See `dictation_gap_ms` / `dictation_near_distance`.
+            # The measured distance can be `inf` on a frame where the fist hides
+            # the mouth, which is exactly the frame this grace exists for. Fall
+            # back to the last good reading, within `mouth_distance_memory_ms`,
+            # so a hidden face is not read as a lowered hand. A hand that has
+            # genuinely moved away is measured away, so a real release is quick.
+            known = distance
+            if known == float("inf") and self._mouth_distance is not None:
+                if now_ms - self._mouth_distance_ms <= self.config.mouth_distance_memory_ms:
+                    known = self._mouth_distance
+            near = hand_visible and known <= self.config.dictation_near_distance
+            # The long grace covers the approach as well, but only while the hand
+            # has actually been measured inside the mouth band. A hand moving on
+            # to the grab pose is beyond 0.95 and keeps the short gap, so a grab
+            # is never delayed by a mouth hold that is already over.
+            long_gap = near and (
+                self.phase is Phase.LISTENING
+                or known <= self.config.dictation_approach_distance
+            )
+            gap_ms = (
+                self.config.dictation_gap_ms if long_gap else self.config.mouth_gap_ms
+            )
+            if now_ms - self._mouth_gap_since < gap_ms:
+                return []
+            self._mouth_gap_since = None
             return self._release(now_ms)
         if self._front_since is None:
             self._release_since = None
@@ -721,7 +1029,38 @@ class MouthGestureMachine:
             # pressing here would click at the end of every scroll.
             return events
 
+        # The release is decided before the pose is branched on, so the duration
+        # of a real opening is honoured whichever frame it is noticed on.
+        #
+        # Reported: "double clicks still don't register. I have to single click
+        # twice... I need it to register pinches in rapid succession." A second
+        # pinch commonly opens for a single frame and is already closed again by
+        # the next, so the old code - which only released while the fingers were
+        # still apart - cancelled the pending release and merged both pinches
+        # into one long press. There was no second click, so no pair. The
+        # debounce is about the *length* of the opening, not about catching a
+        # frame mid-open: a one-frame noise blob cannot also make
+        # `pinch_release_ms` of wall-clock time pass.
+        if (
+            self._pressed
+            and self._pinch_open_since is not None
+            and now_ms - self._pinch_open_since >= self.config.pinch_release_ms
+        ):
+            events.extend(self._release_pointer(now_ms, "Pinch released."))
+            self.pinching = False
+            self._pinch_since = None
+            self._pinch_open_since = None
+            # If the fingers are already together again, this frame *is* the
+            # start of the next pinch - re-base the settle onto it rather than
+            # pressing with the completed pinch's age.
+            if pinching:
+                self.pinching = True
+                self._pinch_since = now_ms
+                return events
+
         if pinching:
+            # The fingers are together: any opening in progress is over.
+            self._pinch_open_since = None
             if not self.pinching:
                 self.pinching = True
                 self._pinch_since = now_ms
@@ -743,9 +1082,21 @@ class MouthGestureMachine:
                     )
                 )
         else:
-            events.extend(self._release_pointer(now_ms, "Pinch released."))
-            self.pinching = False
-            self._pinch_since = None
+            if not self.pinching:
+                return events
+            if not self._pressed:
+                # The pinch ended before it settled into a press: nothing is held,
+                # so the state can drop at once. Waiting here would let the next
+                # pinch inherit this one's `_pinch_since` and press immediately.
+                self.pinching = False
+                self._pinch_since = None
+                self._pinch_open_since = None
+                return events
+            # The release itself is handled above, before this branch, so it
+            # fires on the re-closing frame too. Here we only record that the
+            # fingers are apart; the open timer starts on the first such frame.
+            if self._pinch_open_since is None:
+                self._pinch_open_since = now_ms
 
         return events
 
@@ -806,6 +1157,7 @@ class MouthGestureMachine:
                 self._scroll_anchor_y = None
                 self._scroll_pose_since = None
                 self._scroll_still_since = None
+                self._scroll_smooth_y = None
                 self._scroll_accum = 0.0
                 self._scroll_armed_ms = None
             return
@@ -849,6 +1201,7 @@ class MouthGestureMachine:
         believable = speed <= self.config.scroll_max_speed
         self._scroll_last_y = self._scroll_anchor_y if believable else y
         self._scroll_last_ms = self._scroll_pose_since if believable else now_ms
+        self._scroll_smooth_y = None
         self._scroll_accum = 0.0
 
     @property
@@ -885,6 +1238,17 @@ class MouthGestureMachine:
     def grab_active(self) -> bool:
         """True while a window is physically held, so the fist owns the frame."""
         return self._grab_phase is not None
+
+    @property
+    def mouth_active(self) -> bool:
+        """True while a dictation cup is running or being held.
+
+        The service uses this to keep a running cup on the looser exit depth:
+        the entry gate is what a hand must reach, but once the cup exists a
+        small chair lean must not cancel it. See `detect_fist`'s
+        `mouth_exit_depth`.
+        """
+        return self._mouth_since is not None
 
     def _update_window_switch(
         self,
@@ -1350,6 +1714,7 @@ class MouthGestureMachine:
             self.scrolling = True
             self._scroll_last_y = y
             self._scroll_last_ms = now_ms
+            self._scroll_smooth_y = y
             self._scroll_accum = 0.0
             return []
 
@@ -1363,11 +1728,45 @@ class MouthGestureMachine:
         # scroll. Test the *speed*: a fixed distance per frame rejects ordinary
         # sweeps whenever the service is running slowly.
         if abs(delta) / dt > self.config.scroll_max_speed:
+            # A rejected jump is a break in the sweep, not a small movement:
+            # leave the filter where it was so the next believable frame does
+            # not inherit a phantom velocity.
             return []
+
+        # Smooth the hand position before measuring travel.
+        #
+        # This is the "silky, like the cursor" part, and it is deliberately the
+        # same shape as `PointerSmoother`: a low-pass on the *position*, not on
+        # the per-frame delta. Raw landmark y wobbles by a few thousandths even
+        # while the hand is still, and accumulating that noise produced notches
+        # that twitched back and forth. Filtering the position keeps a
+        # deliberate sweep tracking the hand while averaging the noise away.
+        #
+        # Filtering the position (rather than the delta) also conserves travel:
+        # the smoothed y always eases toward the real y, so over a whole sweep
+        # the steps add up to how far the hand actually went. A filtered delta
+        # leaves a decaying tail that overshoots, and freezing the filter while
+        # still loses the tail entirely.
+        previous = self._scroll_smooth_y
+        if previous is None:
+            # Arming hands the wheel the travel it saw; seed the filter at the y
+            # that travel started from so the first smoothed step is that whole
+            # travel, not a jump from nowhere.
+            previous = y - delta
+            self._scroll_smooth_y = previous
+        tau = max(self.config.scroll_smoothing_ms, 1) / 1000.0
+        alpha = dt / (tau + dt)  # 0..1, frame-rate independent
+        self._scroll_smooth_y += (y - self._scroll_smooth_y) * alpha
+        smoothed = self._scroll_smooth_y - previous
+        # Residual wobble on a held hand is smaller than a unit of wheel travel,
+        # but sent every frame it still twitches the page. Judge it as speed, so
+        # the threshold means the same thing at 8 fps and at 30 fps.
+        if abs(smoothed) / dt < self.config.scroll_deadband:
+            smoothed = 0.0
 
         # Travel is accumulated in detents, then paid out in Windows units so the
         # page can move by less than a detent. See `scroll_send_units`.
-        self._scroll_accum += delta / max(self.config.scroll_step, 1e-6) * WHEEL_UNITS
+        self._scroll_accum += smoothed / max(self.config.scroll_step, 1e-6) * WHEEL_UNITS
 
         # int() truncates toward zero, which is correct for both directions.
         units = int(self._scroll_accum)
@@ -1414,6 +1813,7 @@ class MouthGestureMachine:
         self.scrolling = False
         self._scroll_last_y = None
         self._scroll_last_ms = None
+        self._scroll_smooth_y = None
         self._scroll_accum = 0.0
         self._scroll_grace_until = 0
         self._scroll_armed = False
@@ -1438,6 +1838,7 @@ class MouthGestureMachine:
         events = self._release_pointer(now_ms, message)
         self.pinching = False
         self._pinch_since = None
+        self._pinch_open_since = None
         self._end_scroll()
         return events
 
@@ -1447,6 +1848,14 @@ class MouthGestureMachine:
         # Starting dictation cancels a pending grab hold, and vice versa, so the
         # user never gets both from one continuous movement.
         self._front_since = None
+        # The hand is back at the mouth, whatever it was doing a frame ago.
+        self._mouth_gap_since = None
+        # A real measurement of the hand near the mouth: remember it, so that a
+        # frame where the fist hides the mouth cannot be mistaken for the hand
+        # being lowered. See `mouth_distance_memory_ms`.
+        if distance != float("inf"):
+            self._mouth_distance = distance
+            self._mouth_distance_ms = now_ms
 
         if self._mouth_since is None:
             self._mouth_since = now_ms
@@ -1468,7 +1877,7 @@ class MouthGestureMachine:
                 GestureEvent(
                     "dictation.start",
                     self.phase,
-                    "Dictation activated by gesture. (Listening is simulated.)",
+                    "Dictation activated by gesture — hold to keep recording.",
                     now_ms,
                     {"distance": round(distance, 3), "curl": round(curl, 3)},
                 )
@@ -1523,15 +1932,22 @@ class MouthGestureMachine:
         if self._mouth_since is not None:
             held_ms = now_ms - self._mouth_since
             self._mouth_since = None
+            self._mouth_gap_since = None
+            # The remembered distance belongs to this cup, not the next one: a
+            # stale reading must not make a fresh start look "near".
+            self._mouth_distance = None
+            self._mouth_distance_ms = 0
             if was_listening:
-                self._cooldown_until = now_ms + self.config.cooldown_ms
+                # The short dictation cooldown: see `dictation_cooldown_ms`. A
+                # 1.5 s silence after every cup made the next one feel ignored.
+                self._cooldown_until = now_ms + self.config.dictation_cooldown_ms
                 self.phase = Phase.COOLDOWN
                 self._last_active = False
                 events.append(
                     GestureEvent(
                         "dictation.stop",
                         self.phase,
-                        "Hand lowered — dictation ended. (Simulated.)",
+                        "Hand lowered — dictation ended.",
                         now_ms,
                         {"held_ms": held_ms},
                     )
@@ -1544,6 +1960,27 @@ class MouthGestureMachine:
                         "Released before the hold completed.",
                         now_ms,
                         {"held_ms": held_ms},
+                    )
+                )
+            else:
+                # The hold completed but dictation never started *and* the cup is
+                # being let go now.
+                #
+                # A cup can sit in the gap between "held long enough" and
+                # "dictation.start" for a frame or two: the start needs the hand
+                # to still be at the mouth on a frame where it can be seen, and
+                # the release can arrive first when a frame is dropped exactly
+                # there. Nothing used to be reported, so a deliberate hold simply
+                # vanished - reported as dictation being "stuck" and never
+                # starting. Emit the cancel so the gap is visible in the log
+                # instead of looking like a gesture that never happened.
+                events.append(
+                    GestureEvent(
+                        "gesture.cancel",
+                        self.phase,
+                        "Released after the hold completed but before dictation started.",
+                        now_ms,
+                        {"held_ms": held_ms, "reason": "released before start"},
                     )
                 )
 
@@ -1594,6 +2031,7 @@ class MouthGestureMachine:
 
     def _clear_holds(self) -> None:
         self._mouth_since = None
+        self._mouth_gap_since = None
         self._front_since = None
         self._grab_phase = None
         self._release_since = None

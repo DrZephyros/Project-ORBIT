@@ -1,4 +1,5 @@
-import { BrowserWindow, screen } from 'electron';
+import { BrowserWindow } from 'electron';
+import { carryBounds, CARRY_PAD, type CarryRect } from './carry-bounds.js';
 import { log } from './log.js';
 
 /**
@@ -20,7 +21,7 @@ import { log } from './log.js';
  */
 
 /** Space around the grabbed window for the glow to spill into, in DIP. */
-const PAD = 22;
+const PAD = CARRY_PAD;
 /** Time the "sent" flash gets before the overlay goes away. */
 const SENT_MS = 950;
 /** Fade-out duration, matched by the CSS transition. */
@@ -28,12 +29,7 @@ const FADE_MS = 200;
 
 export type CarryState = 'hold' | 'aim' | 'sent' | 'dropped';
 
-export interface CarryRect {
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-}
+export type { CarryRect };
 
 /**
  * The overlay page.
@@ -229,11 +225,21 @@ class CarryIndicator {
   /** Put the overlay on a window. Safe to call again while one is showing. */
   show(rect: CarryRect): void {
     this.rect = rect;
+    // A fast second grab can land inside the previous carry's "sent" or
+    // "dropped" fade-out. That fade owns a destroy timer, and leaving it armed
+    // destroyed the new overlay a moment after it appeared, which read as the
+    // ring not tracking the window at all. A new carry always cancels it.
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.pendingState = 'hold';
     if (!this.win || this.win.isDestroyed()) {
       this.create();
       return;
     }
     this.place();
+    this.send('hold');
   }
 
   /**
@@ -246,6 +252,32 @@ class CarryIndicator {
     if (!this.rect) return;
     if (Math.abs(this.rect.left - left) < 1 && Math.abs(this.rect.top - top) < 1) return;
     this.rect = { ...this.rect, left, top };
+    if (this.win && !this.win.isDestroyed()) this.place();
+  }
+
+  /**
+   * Re-fit the ring to a window whose size changed under us.
+   *
+   * The size is measured when the grab starts, and a maximised window is
+   * restored at that same moment: some apps lay themselves out a frame later, so
+   * the grabbed size can describe the window as it *was*. The ring is then a box
+   * around a shape the window no longer has. Position is left alone - that is
+   * owned by the drag, which would otherwise apply the hand's movement twice.
+   */
+  resize(width: number, height: number): void {
+    if (!this.rect) return;
+    if (Math.abs(this.rect.width - width) < 1 && Math.abs(this.rect.height - height) < 1) return;
+    this.rect = { ...this.rect, width, height };
+    if (this.win && !this.win.isDestroyed()) this.place();
+  }
+
+  /**
+   * Fit the overlay to a window whose rect changed in one step, such as a
+   * maximise. Unlike `move`, the size may change as well as the position.
+   */
+  follow(rect: CarryRect): void {
+    if (!this.rect) return;
+    this.rect = rect;
     if (this.win && !this.win.isDestroyed()) this.place();
   }
 
@@ -347,24 +379,7 @@ class CarryIndicator {
 
   /** Window bounds for a carried rect: the rect plus the glow padding. */
   private boundsFor(rect: CarryRect): { x: number; y: number; width: number; height: number } {
-    const display = screen.getDisplayMatching({
-      x: Math.round(rect.left),
-      y: Math.round(rect.top),
-      width: Math.max(1, Math.round(rect.width)),
-      height: Math.max(1, Math.round(rect.height)),
-    });
-    const b = display.bounds;
-    // A glow that spills off the screen is simply clipped; a window placed off
-    // the screen entirely would not be composited at all on Windows, so the
-    // frame is kept on-screen even for a window hanging over the edge.
-    const x = Math.max(b.x - PAD * 2, Math.round(rect.left) - PAD);
-    const y = Math.max(b.y - PAD * 2, Math.round(rect.top) - PAD);
-    return {
-      x,
-      y,
-      width: Math.max(80, Math.round(rect.width) + PAD * 2),
-      height: Math.max(80, Math.round(rect.height) + PAD * 2),
-    };
+    return carryBounds(rect);
   }
 
   private place(): void {

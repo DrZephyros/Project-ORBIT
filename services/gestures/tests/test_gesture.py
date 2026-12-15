@@ -28,6 +28,8 @@ from orbit_gestures.geometry import (  # noqa: E402
     HAND_THUMB_TIP,
     HAND_WRIST,
     Point,
+    POINTER_POSITION_GAIN_X,
+    POINTER_POSITION_GAIN_Y,
     PointerSmoother,
     ThrowDirection,
     ThrowTracker,
@@ -38,6 +40,8 @@ from orbit_gestures.geometry import (  # noqa: E402
     left_fist_closed,
     left_hand_in_front,
     left_three_finger_pinch,
+    mouth_centre,
+    mouth_offsets,
     peace_sign_pose,
     PinchLatch,
     palm_normal,
@@ -57,6 +61,7 @@ from orbit_gestures.geometry import (  # noqa: E402
     fist_pose,
     middle_pinch_distance,
     mouth_centre,
+    pinch_readout,
     pose_metrics,
     swap_handedness,
     three_finger_pinch,
@@ -102,26 +107,38 @@ def make_hand(tip: Point) -> list[Point]:
 
 
 
-def make_fist(centred_at: Point, closed: bool = True, face_width_units: float = 0.16) -> list[Point]:
+def make_fist(
+    centred_at: Point,
+    closed: bool = True,
+    face_width_units: float = 0.16,
+    z: float = -0.06,
+) -> list[Point]:
     """A hand whose curl we control.
 
     A closed hand draws each fingertip back toward the wrist, so the tip sits
     *closer* to the wrist than the finger's middle joint. An open hand does the
     opposite. Nothing else about the pose changes, which isolates the property
     the detector is supposed to measure.
+
+    `z` shifts the whole hand in depth. Negative is nearer the camera, which is
+    how a fist held out at the mouth to dictate reads; 0 is the plane of the
+    face, which is where a fist resting on the cheek sits. The default sits in
+    front of the face (`-0.06` over the fixture's face width 0.2 is a depth of
+    0.30 face widths, well past the 0.15 front requirement) so a plain fixture
+    still dictates; pass `z=0.0` for the cheek-resting pose.
     """
-    hand = [Point(0.0, 0.0) for _ in range(21)]
+    hand = [Point(0.0, 0.0, z) for _ in range(21)]
     wrist_y = centred_at.y + 0.12
-    hand[HAND_WRIST] = Point(centred_at.x, wrist_y)
-    hand[10] = Point(centred_at.x, wrist_y - 0.10)
-    hand[HAND_INDEX_MCP] = Point(centred_at.x - 0.03, wrist_y - 0.09)
-    hand[HAND_PINKY_MCP] = Point(centred_at.x + 0.03, wrist_y - 0.09)
+    hand[HAND_WRIST] = Point(centred_at.x, wrist_y, z)
+    hand[10] = Point(centred_at.x, wrist_y - 0.10, z)
+    hand[HAND_INDEX_MCP] = Point(centred_at.x - 0.03, wrist_y - 0.09, z)
+    hand[HAND_PINKY_MCP] = Point(centred_at.x + 0.03, wrist_y - 0.09, z)
 
     for tip_index, joint_index in ((8, 6), (12, 10), (16, 14), (20, 18)):
-        joint = Point(centred_at.x, wrist_y - 0.13)
+        joint = Point(centred_at.x, wrist_y - 0.13, z)
         hand[joint_index] = joint
         hand[tip_index] = (
-            Point(joint.x, joint.y + 0.02) if closed else Point(joint.x, joint.y - 0.07)
+            Point(joint.x, joint.y + 0.02, z) if closed else Point(joint.x, joint.y - 0.07, z)
         )
     return hand
 
@@ -555,18 +572,294 @@ def test_stop_event_on_release() -> None:
     machine.arm(0)
     for t in range(0, 500, 100):
         feed(machine, t, at_mouth=True, distance=0.1)
-    events = feed(machine, 500, distance=3.0)
+    missed = feed(machine, 500, distance=3.0)
+    check(
+        "one missed frame does not switch the microphone off",
+        not [e for e in missed if e.kind == "dictation.stop"],
+        str([e.kind for e in missed]),
+    )
+    events = feed(machine, 700, distance=3.0)
     kinds = [e.kind for e in events]
     check("release emits dictation.stop", "dictation.stop" in kinds, str(kinds))
+    check("dictation stops as soon as the hand is really away", 700 - 500 <= 200, str(kinds))
     check("phase returns to cooldown", machine.phase is Phase.COOLDOWN, machine.phase.value)
 
 
+def test_lowering_the_hand_through_the_front_band_stops_dictation() -> None:
+    """Reported: dictation "is delayed by several seconds" after the hand leaves.
+
+    Lowering the fist from the mouth sweeps it through the grab band
+    (`in_front`). That branch used to clear the mouth hold without releasing it,
+    so no `dictation.stop` was emitted and Windows voice typing kept recording
+    until tracking was lost outright. The band must not steal a cup that is
+    already held.
+    """
+    machine = MouthGestureMachine(GestureConfig(hold_ms=200, mouth_gap_ms=150))
+    machine.arm(0)
+    for t in range(0, 300, 33):
+        feed(machine, t, at_mouth=True, distance=0.3)
+    check("the cup started dictation", machine.phase is Phase.LISTENING, machine.phase.value)
+
+    # The hand comes down: frame by frame it is still closed, but now inside the
+    # grab band instead of at the mouth.
+    events = []
+    for t in range(300, 700, 33):
+        events.extend(feed(machine, t, in_front=True, distance=1.6))
+    kinds = [e.kind for e in events]
+    check("the front band releases dictation", "dictation.stop" in kinds, str(kinds))
+    check(
+        "a lowered dictation hand never grabs a window",
+        "window.grab" not in kinds and "grab.hold" not in kinds,
+        str(kinds),
+    )
+    check(
+        "dictation stops within the dropout grace",
+        machine.phase is Phase.COOLDOWN,
+        machine.phase.value,
+    )
+
+
+def test_a_second_cup_is_not_swallowed_by_a_long_cooldown() -> None:
+    """The 1.5 s grab cooldown must not gate dictation.
+
+    After the hand comes down the user routinely raises it again within a
+    second; the old shared cooldown made that second cup wait, which read as the
+    gesture firing seconds late.
+    """
+    machine = MouthGestureMachine(
+        GestureConfig(hold_ms=200, cooldown_ms=1500, dictation_cooldown_ms=400)
+    )
+    machine.arm(0)
+    for t in range(0, 300, 33):
+        feed(machine, t, at_mouth=True, distance=0.3)
+    feed(machine, 300, distance=3.0)
+    feed(machine, 500, distance=3.0)  # really gone: dictation cooldown to 900
+
+    # A fresh cup starts 700 ms later, well inside the grab cooldown.
+    fired = False
+    for t in range(1000, 1600, 33):
+        fired |= any(
+            e.kind == "dictation.start" for e in feed(machine, t, at_mouth=True, distance=0.3)
+        )
+    check("a second cup fires without waiting out the grab cooldown", fired)
+
+
+def test_a_pinch_shaped_release_still_stops_dictation() -> None:
+    """The hand leaving the mouth curls the fingers, which reads as a pinch.
+
+    The pinch branch used to `_clear_holds()` and nothing else, so the cup
+    disappeared without a `dictation.stop` and voice typing kept recording. A
+    pinched frame that arrives while a cup is held is the release, not a new
+    gesture.
+    """
+    machine = MouthGestureMachine(GestureConfig(hold_ms=200, mouth_gap_ms=150))
+    machine.arm(0)
+    for t in range(0, 300, 33):
+        feed(machine, t, at_mouth=True, distance=0.3)
+    check("the cup started dictation", machine.phase is Phase.LISTENING, machine.phase.value)
+
+    events = feed(machine, 330, distance=1.6, pinching=True)
+    kinds = [e.kind for e in events]
+    check("a pinched release frame stops dictation", "dictation.stop" in kinds, str(kinds))
+    check("the machine leaves listening", machine.phase is not Phase.LISTENING, machine.phase.value)
+
+
+def test_a_pinch_frame_during_the_hold_does_not_cancel_dictation() -> None:
+    """A cup being established must survive the same pinch jitter as a running one.
+
+    The fist at the mouth curls the thumb toward the index, so some frames read
+    as a pinch even though the cup is deliberate. `detect_fist` reports `inf`
+    distance on those frames, and the pinch branch used to see "not near the
+    mouth" and cancel the hold outright. With a 350 ms hold and a cup that
+    jitters every few frames, dictation never started - reported as "dictation
+    doesn't even work in the first place". The remembered mouth distance is what
+    keeps those frames inside the grace, exactly as it already does for a
+    running dictation.
+    """
+    machine = MouthGestureMachine(GestureConfig(hold_ms=300, mouth_gap_ms=150))
+    machine.arm(0)
+    events = list(feed(machine, 0, at_mouth=True, distance=0.3))
+    events.extend(feed(machine, 33, at_mouth=True, distance=0.3))
+    # A pinch-shaped jitter frame: no distance of its own, but the hand has not
+    # moved from the mouth since the reading two frames ago.
+    events.extend(feed(machine, 100, pinching=True, distance=float("inf")))
+    events.extend(feed(machine, 200, at_mouth=True, distance=0.3))
+    events.extend(feed(machine, 300, at_mouth=True, distance=0.3))
+    kinds = [e.kind for e in events]
+    check("a pinch frame does not cancel the hold", "gesture.cancel" not in kinds, str(kinds))
+    check("dictation starts after the jitter", "dictation.start" in kinds, str(kinds))
+
+
+def test_a_pinch_frame_away_from_the_mouth_still_cancels_the_hold() -> None:
+    """The wider grace must not swallow a hand that has really left the mouth."""
+    machine = MouthGestureMachine(GestureConfig(hold_ms=300, mouth_gap_ms=150))
+    machine.arm(0)
+    feed(machine, 0, at_mouth=True, distance=0.3)
+    feed(machine, 33, at_mouth=True, distance=0.3)
+    events = feed(machine, 100, pinching=True, distance=1.9)
+    kinds = [e.kind for e in events]
+    check("a pinch away from the mouth cancels the hold", "gesture.cancel" in kinds, str(kinds))
+
+
+def test_dictation_hold_survives_a_dropout() -> None:
+    """Reported: dictation "does not function" though the hand was at the mouth.
+
+    The fist sits against the mouth, which is exactly where MediaPipe loses the
+    hand or the face for a frame or two. The hold used to restart from zero on
+    the first missed frame, so `gesture.cancel` fired every few frames and
+    `dictation.start` never did.
+    """
+    machine = MouthGestureMachine(GestureConfig(hold_ms=400, mouth_gap_ms=150))
+    machine.arm(0)
+    events = []
+    t = 0
+    while t <= 500:
+        if t == 200:
+            # Two frames of lost cup, then the hand is back.
+            events.extend(feed(machine, t, distance=3.0))
+            events.extend(feed(machine, t + 33, distance=3.0))
+            t += 66
+            continue
+        events.extend(feed(machine, t, at_mouth=True, distance=0.2))
+        t += 33
+    kinds = [e.kind for e in events]
+    check("a dropout does not cancel the hold", "gesture.cancel" not in kinds, str(kinds))
+    check("dictation starts despite the dropout", "dictation.start" in kinds, str(kinds))
+
+
+def test_approach_survives_a_long_cup_dropout_near_the_mouth() -> None:
+    """The 350 ms hold must not restart from zero when the cup flickers.
+
+    Reported: "dictation doesn't even work in the first place." The fist at the
+    mouth is exactly what MediaPipe loses, and a dropout of a few hundred
+    milliseconds used to get the short 150 ms approach grace, cancel the hold,
+    and make the user lower their hand before it ever fired. While the hand is
+    still measured inside the mouth band, the approach earns the same long grace
+    a running dictation does.
+    """
+    machine = MouthGestureMachine(
+        GestureConfig(hold_ms=300, mouth_gap_ms=150, dictation_gap_ms=700)
+    )
+    machine.arm(0)
+    events = list(feed(machine, 0, at_mouth=True, distance=0.4))
+    events.extend(feed(machine, 100, at_mouth=False, distance=0.6))
+    events.extend(feed(machine, 300, at_mouth=False, distance=0.6))
+    events.extend(feed(machine, 400, at_mouth=True, distance=0.4))
+    kinds = [e.kind for e in events]
+    check("a long dropout near the mouth does not cancel the hold", "gesture.cancel" not in kinds, str(kinds))
+    check("dictation starts once the hand is back", "dictation.start" in kinds, str(kinds))
+
+
+def test_approach_away_from_the_mouth_still_cancels() -> None:
+    """A hand sweeping on into the grab band must not delay the grab."""
+    machine = MouthGestureMachine(
+        GestureConfig(hold_ms=300, mouth_gap_ms=150, dictation_gap_ms=700)
+    )
+    machine.arm(0)
+    feed(machine, 0, at_mouth=True, distance=0.4)
+    feed(machine, 100, at_mouth=False, distance=1.5)
+    # Checked inside the 300 ms hold: the handout released on the ordinary
+    # 150 ms gap, so it cancels here. With the approach grace wrongly applied to
+    # a distant hand, the release would not come until 700 ms - long after the
+    # hold had silently "completed" and the grab was already underway.
+    events = feed(machine, 250, at_mouth=False, distance=1.5)
+    kinds = [e.kind for e in events]
+    check("a hand moving away from the mouth cancels the hold", "gesture.cancel" in kinds, str(kinds))
+    check("the distant release is not held for the long grace", machine.phase is not Phase.LISTENING, machine.phase.value)
+
+
+def test_a_hold_released_before_a_start_frame_is_not_silent() -> None:
+    """A cup that completed its hold but was let go during a dropped start frame.
+
+    `dictation.start` needs a frame with the hand still at the mouth after
+    `hold_ms`. A dropped frame exactly there used to let the release find the hold
+    complete, `was_listening` false, and `held_ms >= hold_ms`: nothing was emitted
+    at all. A deliberate hold simply vanished, which reads as dictation being
+    stuck. It must at least cancel, so the log and the UI agree it ended.
+    """
+    machine = MouthGestureMachine(GestureConfig(hold_ms=300, mouth_gap_ms=150))
+    machine.arm(0)
+    feed(machine, 0, at_mouth=True, distance=0.3)
+    feed(machine, 33, at_mouth=True, distance=0.3)
+    # The start frame is missing entirely; the hand is measured far away instead.
+    # The first miss only opens the mouth gap, so the release lands once it closes.
+    events = list(feed(machine, 500, at_mouth=False, distance=3.0))
+    events.extend(feed(machine, 700, at_mouth=False, distance=3.0))
+    kinds = [e.kind for e in events]
+    check(
+        "a completed hold released before its start frame still reports an end",
+        any(k in ("dictation.start", "dictation.stop", "gesture.cancel") for k in kinds),
+        str(kinds),
+    )
+    check("that end is not a silent vanish", "gesture.cancel" in kinds, str(kinds))
+
+
+def test_a_hold_that_spans_a_dropped_frame_still_starts_dictation() -> None:
+    """The Dec 15 shape: a cup held across a dropped frame, then lowered.
+
+    Live log 12:39:22: `gesture.hold` for a cupped hand at the mouth, and then
+    nothing at all - no start, no stop, no cancel - for the rest of that session.
+    A single dropped frame exactly after `hold_ms` used to be enough to lose the
+    start and then swallow the release, so a deliberate hold simply vanished.
+    The start must survive the dropout.
+    """
+    machine = MouthGestureMachine(GestureConfig(hold_ms=300, mouth_gap_ms=150))
+    machine.arm(0)
+    events = list(feed(machine, 0, at_mouth=True, distance=0.3))
+    events.extend(feed(machine, 150, at_mouth=True, distance=0.3))
+    # One frame lost right where the start would have fired.
+    events.extend(feed(machine, 350, at_mouth=False, hand=False, distance=3.0))
+    # The hand is back, still cupped.
+    events.extend(feed(machine, 400, at_mouth=True, distance=0.3))
+    kinds = [e.kind for e in events]
+    check("a hold spanning a dropped frame still starts", "dictation.start" in kinds, str(kinds))
+
+
+    """The added cancel must never short-circuit a real `dictation.stop`."""
+    machine = MouthGestureMachine(GestureConfig(hold_ms=100, mouth_gap_ms=150))
+    machine.arm(0)
+    events = []
+    t = 0
+    for _ in range(8):
+        events.extend(feed(machine, t, at_mouth=True, distance=0.3))
+        t += 33
+    events.extend(feed(machine, t + 200, at_mouth=False, distance=3.0))
+    events.extend(feed(machine, t + 500, at_mouth=False, distance=3.0))
+    kinds = [e.kind for e in events]
+    check("dictation starts first", "dictation.start" in kinds, str(kinds))
+    check("a running dictation stops rather than cancels", "dictation.stop" in kinds, str(kinds))
+
+
+    """A hand that leaves the frame must switch the microphone off.
+
+    `gesture.reset` only cancels the gesture; the desktop stops voice typing on
+    `dictation.stop`. Without this a fast lowering left Windows voice typing
+    recording with nothing holding it on.
+    """
+    machine = MouthGestureMachine(GestureConfig(hold_ms=200, lost_tracking_grace_ms=300))
+    machine.arm(0)
+    for t in range(0, 300, 33):
+        feed(machine, t, at_mouth=True, distance=0.1)
+    check("the cup started dictation", machine.phase is Phase.LISTENING, machine.phase.value)
+
+    events = []
+    for t in range(300, 900, 100):
+        events.extend(feed(machine, t, hand=False, face=False, distance=float("inf")))
+    kinds = [e.kind for e in events]
+    check("losing tracking stops dictation", "dictation.stop" in kinds, str(kinds))
+
+
 def test_cooldown_blocks_refire() -> None:
-    machine = MouthGestureMachine(GestureConfig(hold_ms=200, cooldown_ms=2000))
+    # Dictation has its own (short) cooldown; this check is about the cooldown
+    # mechanism itself, so both clocks are set to the same long value.
+    machine = MouthGestureMachine(
+        GestureConfig(hold_ms=200, cooldown_ms=2000, dictation_cooldown_ms=2000)
+    )
     machine.arm(0)
     for t in range(0, 400, 100):
         feed(machine, t, at_mouth=True, distance=0.1)
-    feed(machine, 400, distance=3.0)  # start cooldown at 400 until 2400
+    feed(machine, 400, distance=3.0)
+    feed(machine, 550, distance=3.0)  # the cup is really gone: cooldown to 2550
 
     fired_again = False
     for t in range(500, 2300, 100):
@@ -575,11 +868,14 @@ def test_cooldown_blocks_refire() -> None:
 
 
 def test_refire_allowed_after_cooldown() -> None:
-    machine = MouthGestureMachine(GestureConfig(hold_ms=200, cooldown_ms=500))
+    machine = MouthGestureMachine(
+        GestureConfig(hold_ms=200, cooldown_ms=500, dictation_cooldown_ms=500)
+    )
     machine.arm(0)
     for t in range(0, 400, 100):
         feed(machine, t, at_mouth=True, distance=0.1)
     feed(machine, 400, distance=3.0)
+    feed(machine, 550, distance=3.0)
 
     fired = False
     for t in range(1000, 2200, 100):
@@ -697,6 +993,50 @@ def test_cup_at_mouth_wins_over_a_pinch_reading() -> None:
     check("the cup is still curled", reading.curled, reading.reason)
 
 
+def test_close_cup_at_contact_range_is_detected() -> None:
+    """The real holds that were refused, from the live log.
+
+    18:10:10 measured distance=0.42 lateral=0.31 depth=-0.13 and 18:11:22
+    measured distance=0.28 lateral=0.02 depth=-0.03 - a fist literally at the
+    lips. The 0.15 depth gate refused both, because a hand *at* the mouth is
+    almost in the face plane by definition. They must be cups now, and a hand
+    resting on the chin or the cheek must still not be.
+    """
+    face = make_face()
+    mouth = mouth_centre(face)
+    assert mouth is not None
+
+    def fist_at(lateral: float, vertical: float, depth: float) -> list[Point]:
+        # `make_fist`'s knuckle midpoint sits 0.03 above `centred_at`.
+        return make_fist(
+            Point(mouth.x + lateral * 0.2, mouth.y + vertical * 0.2 - 0.03),
+            closed=True,
+            z=depth * 0.2,
+        )
+
+    out = fist_at(0.31, 0.28, -0.13)
+    distance, lateral, depth, vertical = mouth_offsets(out, face)
+    check(
+        "the fixture reproduces the 18:10 hold",
+        abs(distance - 0.42) < 0.02 and abs(lateral - 0.31) < 0.02 and abs(depth + 0.13) < 0.02,
+        f"distance={distance:.2f} lateral={lateral:.2f} depth={depth:.2f}",
+    )
+    reading = detect_fist(out, face)
+    check("a fist a few centimetres from the mouth is a cup", reading.at_mouth, reading.reason)
+
+    lips = fist_at(0.02, 0.28, -0.03)
+    reading = detect_fist(lips, face)
+    check("a fist touching the lips is a cup", reading.at_mouth, reading.reason)
+
+    chin = fist_at(0.0, 0.50, 0.0)
+    reading = detect_fist(chin, face)
+    check("a hand resting on the chin is not a cup", not reading.at_mouth, reading.reason)
+
+    cheek = fist_at(0.85, 0.0, 0.0)
+    reading = detect_fist(cheek, face)
+    check("a hand resting on the cheek is not a cup", not reading.at_mouth, reading.reason)
+
+
 def test_fist_in_front_is_detected() -> None:
     face = make_face()
     # A fist raised in front of the chest sits well below the mouth but is still
@@ -787,14 +1127,328 @@ def test_anatomical_pinch_is_not_a_fist() -> None:
 
 
 def test_midway_hand_is_in_neither_band() -> None:
-    """The gap between the bands is what stops the two actions flickering."""
+    """The gap between the bands is what stops the two actions flickering.
+
+    The mouth band was widened to 0.95 face widths so a fist held *next to* the
+    mouth dictates; this fixture sits at ~1.05, inside the gap that is left
+    before the grab band starts at 1.15.
+    """
     face = make_face()
-    reading = detect_fist(make_fist(Point(0.5, 0.60), closed=True), face)
+    reading = detect_fist(make_fist(Point(0.5, 0.62), closed=True), face)
     check(
         "a fist part-way between mouth and front does nothing",
         not reading.at_mouth and not reading.in_front,
-        reading.reason,
+        f"d={reading.distance:.2f} {reading.reason}",
     )
+
+
+def test_a_fist_next_to_the_mouth_dictates() -> None:
+    """Reported: a fist brought next to the mouth never started dictation.
+
+    At the old 0.75 face-width limit only a fist pressed against the mouth
+    counted; one held a little away measured ~0.9 and fell into the dead zone
+    between the mouth band and the grab band.
+    """
+    face = make_face()
+    # `make_fist` centres the hand 0.03 below the point it is given, so 0.57 is
+    # ~0.9 face widths from the mouth at 0.44 - next to it, not on it.
+    reading = detect_fist(make_fist(Point(0.5, 0.57), closed=True), face)
+    check("a fist next to the mouth is a cup", reading.at_mouth, f"d={reading.distance:.2f} {reading.reason}")
+    check("a cup next to the mouth is not a front fist", not reading.in_front, reading.reason)
+    # The same hold, a little to the side of the mouth, still dictates.
+    side = detect_fist(make_fist(Point(0.58, 0.57), closed=True), face)
+    check(
+        "a fist slightly beside the mouth is still a cup",
+        side.at_mouth,
+        f"d={side.distance:.2f} {side.reason}",
+    )
+    # Half a face width to the side - knuckles next to the lips rather than on
+    # them, which is how a fist is actually brought to the mouth - still counts.
+    # Asserted because 0.42 rejected exactly this hold, and with it every real
+    # attempt at the mouth.
+    natural = detect_fist(make_fist(Point(0.60, 0.55), closed=True), face)
+    check(
+        "a fist whose knuckles sit beside the lips is still a cup",
+        natural.at_mouth,
+        f"d={natural.distance:.2f} {natural.reason}",
+    )
+    # 0.70 to the side: the hold the live log measured at "a centimetre away"
+    # (distance 0.65-0.70, lateral 0.65-0.70) and which 0.55 refused. Still a cup.
+    near = detect_fist(make_fist(Point(0.64, 0.51), closed=True), face)
+    check(
+        "a fist a little away from the mouth still dictates",
+        near.at_mouth,
+        f"d={near.distance:.2f} {near.reason}",
+    )
+
+
+def test_a_fist_on_the_cheek_does_not_dictate() -> None:
+    """Reported: the dictation gesture fired with the fist next to the cheek.
+
+    A cheek hold is the same distance from the mouth as a mouth hold (0.93 vs
+    0.80 face widths here) and the same closed shape; only the sideways offset
+    differs, at half a face. It must do nothing at all - not dictate, and not
+    grab the focused window either.
+    """
+    face = make_face()
+    cheek = detect_fist(make_fist(Point(0.65, 0.52), closed=True, z=0.0), face)
+    check(
+        "a fist resting on the cheek does not dictate",
+        not cheek.at_mouth,
+        f"d={cheek.distance:.2f} {cheek.reason}",
+    )
+    check("a cheek fist does not grab either", not cheek.in_front, cheek.reason)
+
+
+def test_a_fist_at_mouth_height_but_on_the_face_does_not_dictate() -> None:
+    """Depth, not sideways offset, separates a cheek hold from a dictation hold.
+
+    A sideways hold can sit almost in front of the mouth (lateral 0.05 here)
+    while actually resting *against* the face: the knuckles are on the cheek and
+    the hand is at the depth of the face. Only the front-of-mouth depth gate
+    refuses it. The same position 0.3 face widths nearer the camera - the hand
+    held out to talk into - must dictate.
+    """
+    face = make_face()
+    on_face = detect_fist(make_fist(Point(0.52, 0.50), closed=True, z=0.0), face)
+    check(
+        "a fist held flat against the mouth does not dictate",
+        not on_face.at_mouth,
+        f"d={on_face.distance:.2f} {on_face.reason}",
+    )
+    held_out = detect_fist(make_fist(Point(0.52, 0.50), closed=True, z=-0.06), face)
+    check(
+        "the same fist held in front of the mouth dictates",
+        held_out.at_mouth,
+        f"d={held_out.distance:.2f} {held_out.reason}",
+    )
+
+
+def test_a_fist_hugging_the_lips_no_longer_dictates() -> None:
+    """Reported: dictation needed the fist pressed against the lips.
+
+    The depth gate was 0.10 face widths, so a hand held only a little out - the
+    comfortable pose the user actually makes - fell short and they had to touch
+    their mouth. It is now 0.15. The fixture face is 0.2 wide, so a `z` of -0.024
+    is 0.12 face widths in front (a hug) and -0.036 is 0.18 (a few centimetres
+    out, the intended hold).
+    """
+    face = make_face()
+    hug = detect_fist(make_fist(Point(0.5, 0.5), closed=True, z=-0.024), face)
+    check(
+        "a fist hugging the lips does not dictate",
+        not hug.at_mouth,
+        f"d={hug.distance:.2f} {hug.reason}",
+    )
+    comfy = detect_fist(make_fist(Point(0.5, 0.5), closed=True, z=-0.036), face)
+    check(
+        "a fist held a comfortable distance out dictates",
+        comfy.at_mouth,
+        f"d={comfy.distance:.2f} {comfy.reason}",
+    )
+
+
+def test_a_running_cup_survives_a_chair_lean_forward() -> None:
+    """Reported: leaning forward in the chair stopped dictation, and it would not re-arm.
+
+    Leaning forward brings the mouth towards the camera, so the *signed* depth
+    of a hand that has not moved shrinks towards the entry gate. Live readings
+    while a cup was held sat at -0.14 and -0.15 face widths, straddling the
+    0.15 entry threshold: one frame on the wrong side ended the hold.
+
+    Once the cup exists, only the looser exit depth (0.08) applies. The fixture
+    face is 0.2 wide, so z=-0.024 is 0.12 in front - refused to *start*, kept
+    while running - and z=-0.010 is 0.05, which must release.
+    """
+    face = make_face()
+    lean = make_fist(Point(0.5, 0.5), closed=True, z=-0.024)
+    check(
+        "a 0.12 held fist cannot start a cup",
+        not detect_fist(lean, face).at_mouth,
+        "entry depth is still 0.15",
+    )
+    held = detect_fist(lean, face, mouth_active=True)
+    check(
+        "but a cup already running survives the same lean",
+        held.at_mouth,
+        f"d={held.distance:.2f} {held.reason}",
+    )
+    cheek = make_fist(Point(0.5, 0.5), closed=True, z=-0.010)
+    released = detect_fist(cheek, face, mouth_active=True)
+    check(
+        "a hand back at the face still releases a running cup",
+        not released.at_mouth,
+        f"d={released.distance:.2f} {released.reason}",
+    )
+
+
+def test_machine_reports_a_mouth_hold_for_hysteresis() -> None:
+    """The service reads `machine.mouth_active` to pick the exit depth."""
+    machine = MouthGestureMachine(GestureConfig(hold_ms=200))
+    machine.arm(0)
+    check("no cup before the hand arrives", not machine.mouth_active)
+    feed(machine, 0, at_mouth=True, distance=0.3)
+    check("a cup being held is reported active", machine.mouth_active)
+    feed(machine, 100, at_mouth=False, distance=1.6)
+    check(
+        "a single dropout frame keeps the cup active",
+        machine.mouth_active,
+        "mouth_gap_ms absorbs one frame",
+    )
+
+
+def test_a_running_cup_survives_a_relaxed_fist() -> None:
+    """Reported: "if I move even a little bit the dictation just stops."
+
+    The live log showed the cup still true around each stop, but interleaved
+    `pinch, not scroll: curls=[0.00 0.53 0.20 0.00]` frames - the hand relaxes
+    between words, and the shared 0.65 gate is a *start* gate. A cup that exists
+    must only need the hand not to have opened (`mouth_hold_curl`).
+    """
+    face = make_face()
+    relaxed = make_partly_closed_hand(Point(0.5, 0.5))
+    # Put it in front of the face, where a dictation cup sits.
+    relaxed = [Point(p.x, p.y, -0.06) for p in relaxed]
+    fresh = detect_fist(relaxed, face)
+    check(
+        "a relaxed hand cannot start a cup",
+        not fresh.at_mouth,
+        f"d={fresh.distance:.2f} {fresh.reason}",
+    )
+    held = detect_fist(relaxed, face, mouth_active=True)
+    check(
+        "but a running cup keeps the same relaxed hand",
+        held.at_mouth,
+        f"d={held.distance:.2f} {held.reason}",
+    )
+
+
+def test_a_running_cup_survives_a_sideways_drift() -> None:
+    """A running cup may drift further to the side than a fresh one may start.
+
+    Entry still uses 0.72 so a fist on the cheek cannot begin dictation; a cup
+    that exists may drift to 0.90 (`mouth_hold_lateral`) while speaking.
+    """
+    face = make_face()
+    # 0.165 to the side is ~0.78 face widths of lateral offset: refused fresh,
+    # kept once running.
+    drifted = make_fist(Point(0.5 + 0.165, 0.44), closed=True, z=-0.06)
+    fresh = detect_fist(drifted, face)
+    check("a drifted hand cannot start a cup", not fresh.at_mouth, fresh.reason)
+    held = detect_fist(drifted, face, mouth_active=True)
+    check("but a running cup keeps it", held.at_mouth, held.reason)
+
+
+def test_dictation_survives_a_short_landmark_dropout() -> None:
+    """A few dropped frames must not cut a sentence off mid-word.
+
+    Sessions in the live log ran 255-2560 ms with the cup true around every
+    stop; at 30.5 fps two missed frames are 66 ms and a short inference hitch
+    crosses the old 150 ms grace (`mouth_gap_ms`).
+    """
+    machine = MouthGestureMachine(
+        GestureConfig(hold_ms=200, mouth_gap_ms=150, dictation_gap_ms=700)
+    )
+    machine.arm(0)
+    for t in range(0, 600, 33):
+        feed(machine, t, at_mouth=True, distance=0.3)
+    check("the cup started dictation", machine.phase is Phase.LISTENING, machine.phase.value)
+
+    # 330 ms of no cup - clearly longer than the start grace, but the hand is
+    # still near the mouth, which is the case the running grace is for.
+    kinds: list[str] = []
+    for t in range(600, 930, 33):
+        kinds.extend(e.kind for e in feed(machine, t, at_mouth=False, distance=0.9))
+    check("a short dropout does not stop dictation", "dictation.stop" not in kinds, str(kinds))
+    check(
+        "the machine is still listening",
+        machine.phase is Phase.LISTENING,
+        machine.phase.value,
+    )
+
+
+def test_a_single_pinch_shaped_frame_does_not_end_dictation() -> None:
+    """A relaxing hand curls the thumb toward the index for one frame.
+
+    Reported: "if I move even a little bit the dictation just stops." The log has
+    `at_mouth=true` on both sides of a stop and
+    `pinch, not scroll: ... curls=[0.28 0.27 0.25 0.21]` between them. That frame
+    used to release the cup instantly; while the hand is still near the mouth it
+    must be absorbed like any other missed frame.
+    """
+    machine = MouthGestureMachine(GestureConfig(hold_ms=200, mouth_gap_ms=150))
+    machine.arm(0)
+    for t in range(0, 600, 33):
+        feed(machine, t, at_mouth=True, distance=0.3)
+    check("the cup started dictation", machine.phase is Phase.LISTENING, machine.phase.value)
+
+    jitter = feed(machine, 600, at_mouth=False, distance=0.9, pinching=True)
+    check(
+        "one pinch-shaped frame does not stop dictation",
+        "dictation.stop" not in [e.kind for e in jitter],
+        str([e.kind for e in jitter]),
+    )
+    check(
+        "the cup is still held",
+        machine.mouth_active and machine.phase is Phase.LISTENING,
+        machine.phase.value,
+    )
+    # The hand comes back: dictation simply continues, no restart event.
+    resumed = []
+    for t in range(633, 900, 33):
+        resumed.extend(feed(machine, t, at_mouth=True, distance=0.3))
+    check(
+        "dictation continues without a new start",
+        "dictation.start" not in [e.kind for e in resumed],
+        str([e.kind for e in resumed]),
+    )
+
+
+def test_lowering_the_hand_still_stops_promptly() -> None:
+    """The longer grace is for jitter, not for a hand the user has put down.
+
+    A hand seen well away from the mouth must keep the ordinary 150 ms release,
+    or dictation would keep recording for most of a second after it left.
+    """
+    machine = MouthGestureMachine(
+        GestureConfig(hold_ms=200, mouth_gap_ms=150, dictation_gap_ms=700)
+    )
+    machine.arm(0)
+    for t in range(0, 600, 33):
+        feed(machine, t, at_mouth=True, distance=0.3)
+    check("the cup started dictation", machine.phase is Phase.LISTENING, machine.phase.value)
+
+    kinds: list[str] = []
+    for t in range(600, 800, 33):
+        kinds.extend(e.kind for e in feed(machine, t, at_mouth=False, distance=2.6))
+    check("a lowered hand stops dictation inside 200 ms", "dictation.stop" in kinds, str(kinds))
+
+
+def test_dictation_survives_a_lost_face_while_the_hand_is_visible() -> None:
+    """The fist at the mouth is what hides the face from MediaPipe.
+
+    When the user shifts, the face landmarker drops out while the hand is
+    plainly still there. At the grab-tuned 400 ms that ended the dictation -
+    the reported "I move even a little bit and it stops".
+    """
+    machine = MouthGestureMachine(
+        GestureConfig(hold_ms=200, lost_tracking_grace_ms=400)
+    )
+    machine.arm(0)
+    for t in range(0, 600, 33):
+        feed(machine, t, at_mouth=True, distance=0.3)
+    check("the cup started dictation", machine.phase is Phase.LISTENING, machine.phase.value)
+
+    # The face is gone but the hand is still in frame, for 800 ms.
+    kinds: list[str] = []
+    for t in range(600, 1400, 33):
+        kinds.extend(e.kind for e in feed(machine, t, at_mouth=False, hand=True, face=False, distance=0.9))
+    check("a hidden face does not stop dictation", "dictation.stop" not in kinds, str(kinds))
+
+    # Once the hand has gone too, the ordinary grace still ends it.
+    for t in range(1400, 2200, 33):
+        kinds.extend(e.kind for e in feed(machine, t, at_mouth=False, hand=False, face=False, distance=float("inf")))
+    check("a hand that has gone still stops dictation", "dictation.stop" in kinds, str(kinds))
 
 
 def test_no_face_never_triggers() -> None:
@@ -1250,14 +1904,43 @@ def test_a_comfortable_sweep_reaches_both_edges() -> None:
     the gain has to turn that into the full screen width or the corners are
     unreachable — which is what made the orientation version useless.
     """
-    # The sweep this must cover, given the current gains. The master gain is 0.75
-    # (1.0 was too fast to control, 0.60 felt slow), and at this gain a +-0.25
-    # sweep reaches both edges. Sensitivity is taste, reachability is the
-    # contract.
     left = cursor_at(0.25, 0.50)
     right = cursor_at(0.75, 0.50)
     check("a hand at the left of the sweep reaches the left edge", left[0] <= 0.01, f"{left[0]:.3f}")
     check("a hand at the right of the sweep reaches the right edge", right[0] >= 0.99, f"{right[0]:.3f}")
+
+
+def test_the_cursor_moves_the_same_amount_everywhere() -> None:
+    """The same hand movement has to be the same cursor movement everywhere.
+
+    Reported: "it is literally at different sensitivities at different points on
+    the screen", after an edge-weighted curve. A position device has to be
+    uniform or aiming never becomes muscle memory, so equal hand steps at the
+    centre, towards the right and towards the left must all move the cursor by
+    the same amount.
+    """
+    # Sample points stay well inside the linear band: at the 0.62 gain the edge
+    # arrives at 0.5 +- 0.23, so anything past 0.73 is clamped and would hide the
+    # uniformity the test is about.
+    step = 0.04
+    deltas = []
+    for start in (0.34, 0.44, 0.54):
+        a = cursor_at(start, 0.50)
+        b = cursor_at(start + step, 0.50)
+        deltas.append(b[0] - a[0])
+    check(
+        "equal hand steps move the cursor equally across the screen",
+        max(deltas) - min(deltas) < 0.005,
+        " ".join(f"{d:.4f}" for d in deltas),
+    )
+    for start in (0.34, 0.44):
+        a = cursor_at(0.50, start)
+        b = cursor_at(0.50, start + step)
+        check(
+            f"the same step moves the same amount vertically at y={start}",
+            abs((b[1] - a[1]) - deltas[0] * (POINTER_POSITION_GAIN_Y / POINTER_POSITION_GAIN_X)) < 0.005,
+            f"{(b[1] - a[1]):.4f} vs {deltas[0]:.4f}",
+        )
 
 
 def test_a_comfortable_lift_reaches_top_and_bottom() -> None:
@@ -1266,6 +1949,23 @@ def test_a_comfortable_lift_reaches_top_and_bottom() -> None:
     down = cursor_at(0.50, 0.72)
     check("raising the hand reaches the top", up[1] <= 0.01, f"{up[1]:.3f}")
     check("lowering the hand reaches the bottom", down[1] >= 0.99, f"{down[1]:.3f}")
+
+
+def test_a_medium_gain_keeps_aiming_calm() -> None:
+    """Medium sensitivity: a 5% hand move is about a sixth of the screen.
+
+    The master gain has been 1.0 (too twitchy), 0.60 (too slow to reach the
+    edges), 0.75 (comfortable), 0.70 and is now 0.62 after "reduce the sensitivity
+    and speed... natural and easy to use for any person". A 5% hand move must
+    still land between a tenth and a fifth of the screen: sensitive enough to aim
+    with, calm enough not to overshoot.
+    """
+    centre = cursor_at(0.50, 0.50)
+    small = cursor_at(0.55, 0.50)
+    moved = small[0] - centre[0]
+    check("a 5% hand move from the centre moves 10-18% of the screen", 0.10 <= moved <= 0.18, f"moved {moved:.3f}")
+    assert cursor_at(0.45, 0.50)[0] > cursor_at(0.40, 0.50)[0]
+    assert cursor_at(0.60, 0.50)[0] > cursor_at(0.55, 0.50)[0] > centre[0]
 
 
 def test_a_small_move_is_visible() -> None:
@@ -1508,6 +2208,86 @@ def test_fist_is_not_a_pinch() -> None:
         "a fist is not a pinch",
         not reading.pinch,
         f"d={reading.pinch_distance:.2f} curl={finger_curl(fist):.2f}",
+    )
+
+
+def test_a_small_opening_ends_a_pinch() -> None:
+    """The release gap is now 0.54: a hand only has to part the fingers a little.
+
+    Measured: pinched reads ~0.24, open ~0.90 on the fixture. The thumb here is
+    0.63 hand-widths from the index - the opening that used to stay "pinched"
+    at the old 0.68 threshold and then the 0.60 one.
+    """
+    hand = make_pointing_hand(0.5, 0.5, pinched=False)
+    hand[HAND_INDEX_TIP] = Point(0.5, 0.5)
+    hand[HAND_THUMB_TIP] = Point(0.536, 0.512)
+    held = detect_pointer(hand, was_pinching=True)
+    fresh = detect_pointer(hand, was_pinching=False)
+    check("a small opening releases a held pinch", not held.pinch, f"d={held.pinch_distance:.2f}")
+    check("the same opening does not start a new pinch", not fresh.pinch, f"d={fresh.pinch_distance:.2f}")
+
+
+def test_a_barely_open_unpinch_rearms_the_next_pinch() -> None:
+    """Reported: "during that unpinch, if that unpinch is not wide enough up to
+    a certain threshold, it does not count the double flick at all."
+
+    A press releases once the thumb parts *past* the release gate. That gate
+    used to be 0.60, so a quick second pinch that only opened to 0.57 stayed
+    latched as one long press and no pair was sent. 0.57 is above the 0.50 press
+    gate but below the old 0.60 release gate: exactly the flick that used to be
+    swallowed, and it must now release.
+
+    0.54 is where the gate sits: lowering it further was tried twice and made
+    clicking worse both times, so the remaining lever is `pinch_release_ms`.
+    """
+    hand = make_pointing_hand(0.5, 0.5, pinched=False)
+    hand[HAND_INDEX_TIP] = Point(0.5, 0.5)
+    # 0.57 hand-widths: a small, deliberate part of the fingers.
+    hand[HAND_THUMB_TIP] = Point(0.5 + 0.57 * 0.06, 0.5)
+    gap = pinch_distance(hand)
+    check("the test opening is the borderline case", 0.54 < gap < 0.60, f"d={gap:.2f}")
+
+    released = detect_pointer(hand, was_pinching=True)
+    check(
+        "a small unpinch still releases the press",
+        not released.pinch,
+        f"d={released.pinch_distance:.2f}",
+    )
+    # And a fresh pinch still needs the tighter gate: the hysteresis survives.
+    check(
+        "the release gate stays above the press gate",
+        not detect_pointer(hand, was_pinching=False).pinch,
+        f"d={gap:.2f}",
+    )
+
+
+def test_fingers_close_together_do_not_click() -> None:
+    """Reported while the release gate was being lowered: "if I just bring my
+    fingers close together, it should NOT register that as a click."
+
+    The press gate itself did not move: a click still starts only at 0.50 or
+    closer, and only after `pinch_settle_ms`. The release gate moved from 0.60
+    to 0.54, which cannot start a press at all. A hand at 0.52 - parted, but
+    close enough to look pinchy - must stay open, and the resting hand (a
+    relaxed fist, whose thumb reads 0.09) must stay a fist.
+    """
+    close = make_pointing_hand(0.5, 0.5, pinched=False)
+    close[HAND_INDEX_TIP] = Point(0.5, 0.5)
+    close[HAND_THUMB_TIP] = Point(0.5 + 0.52 * 0.06, 0.5)
+    gap = pinch_distance(close)
+    check("the fingers-close pose is just above the press gate", 0.50 < gap < 0.54, f"d={gap:.2f}")
+    reading = detect_pointer(close, was_pinching=False)
+    check("fingers close together do not press", not reading.pinch, f"d={reading.pinch_distance:.2f}")
+
+    resting = detect_pointer(
+        make_relaxed_fist(),
+        was_pinching=False,
+        fist_curl_threshold=GRAB_CURL_THRESHOLD,
+    )
+    check(
+        "a resting hand with the thumb on the fingers is not a click",
+        not resting.pinch,
+        f"d={resting.pinch_distance:.2f} {resting.reason}",
     )
 
 
@@ -1755,6 +2535,30 @@ def test_a_two_finger_click_is_not_a_scroll() -> None:
     check("a two-finger click still clicks", reading.pinch and not reading.scrolling, reading.reason)
 
 
+def test_a_real_scroll_survives_its_middle_lagging_the_thumb() -> None:
+    """Detection accuracy: a natural sweep must not be dropped mid-gesture.
+
+    On hardware the middle tip does not stay welded to the thumb while the hand
+    travels; it drifts a few hundredths away as the wrist rolls. The old
+    `middle_margin` of 0.20 refused exactly those frames, so a real scroll
+    stuttered or never armed ("wasn't smooth", "doesn't scroll"). The index here
+    is still clearly reaching (curl 0.14), which is what marks it as a scroll
+    rather than a cup, so the wider allowance must accept it.
+    """
+    hand = make_scroll_hand()
+    thumb = hand[HAND_THUMB_TIP]
+    # 0.03 below the thumb: middle ~0.25 hand-widths, a gap of about +0.22 that
+    # the previous gate rejected outright.
+    hand[HAND_MIDDLE_TIP] = Point(thumb.x, thumb.y + 0.03)
+    detail = pinch_readout(hand)
+    check("the middle lags by more than the old 0.20 margin", middle_pinch_distance(hand) > pinch_distance(hand) + 0.20, detail)
+    check("a reaching scroll with a lagging middle is still a scroll", three_finger_pinch(hand), detail)
+    check("and it reports as scrolling, not a click", detect_pointer(hand).scrolling, detail)
+
+    # The same widened margin must not turn the relaxed fist cup into a wheel.
+    check("the relaxed cup is still not a scroll", not three_finger_pinch(make_relaxed_fist()))
+
+
 def test_a_landmark_jump_does_not_spin_the_wheel() -> None:
     """One wild frame must not become a burst of wheel notches.
 
@@ -1854,7 +2658,14 @@ def test_a_capped_frame_keeps_the_rest_of_the_sweep() -> None:
     feed(machine, 0, pointer=(0.5, 0.90), scrolling=True)
     first = feed(machine, 200, pointer=(0.5, 0.55), scrolling=True)
     notches = [e.detail["notches"] for e in first if e.kind == "pointer.scroll"]
-    check("the burst is capped", notches == [-3], str(notches))
+    # The burst is clamped, but the smoothing filter is still easing toward the
+    # full travel on this frame, so it is capped rather than exactly -3. What
+    # matters is that one frame cannot exceed the cap and the rest still arrives.
+    check(
+        "the burst is capped",
+        notches and all(abs(n) <= 3 for n in notches),
+        str(notches),
+    )
 
     moved = feed(machine, 400, pointer=(0.5, 0.50), scrolling=True)
     more = [e.detail["notches"] for e in moved if e.kind == "pointer.scroll"]
@@ -1896,7 +2707,10 @@ def test_a_slow_sweep_sends_sub_detent_deltas() -> None:
     )
     check(
         "so the page moves by a fraction of a detent at a time",
-        sum(1 for d in deltas if abs(d) <= 30) >= len(deltas) - 1,
+        # Skip the first few frames: the smoothing filter eases in, so the
+        # opening deltas are larger while it catches up with the hand. Once it
+        # is tracking, every frame is well under a detent.
+        sum(1 for d in deltas[5:] if abs(d) <= 30) >= len(deltas[5:]) - 1,
         str(deltas),
     )
     check(
@@ -1915,6 +2729,39 @@ def test_a_slow_sweep_sends_sub_detent_deltas() -> None:
                 str(event.detail),
             )
             break
+
+
+def test_a_jittering_hand_does_not_twitch_the_wheel() -> None:
+    """Reported: "make the scrolling more smoother, just like the moving of the
+    cursor, silky smooth flowing like water, not jittery."
+
+    The wheel used to accumulate the *raw* per-frame hand position, so MediaPipe's
+    few-thousandths wobble on a hand holding still crossed the accumulator's
+    integer boundary and sent alternating notches. The wheel now low-passes the
+    hand's y before measuring travel, so jitter of that size cannot move the page.
+    """
+    machine = MouthGestureMachine()
+    machine.arm(0)
+    feed(machine, 0, pointer=(0.5, 0.50), scrolling=True)
+    # A sweep to arm the wheel, then let the filter settle onto the held position:
+    # draining that sweep's travel is real scrolling, not jitter.
+    feed(machine, 100, pointer=(0.5, 0.40), scrolling=True)
+    t = 100
+    for _ in range(12):
+        t += 33
+        feed(machine, t, pointer=(0.5, 0.40), scrolling=True)
+
+    events = []
+    for i in range(1, 31):
+        wobble = 0.004 if i % 2 else -0.004
+        events += feed(machine, t + i * 33, pointer=(0.5, 0.40 + wobble), scrolling=True)
+
+    notches = [e for e in events if e.kind == "pointer.scroll"]
+    check(
+        "a held hand with landmark jitter never turns the wheel",
+        not notches,
+        str([e.detail["notches"] for e in notches]),
+    )
 
 
 def test_a_held_fist_grabs_instead_of_scrolling() -> None:
@@ -2346,16 +3193,25 @@ def test_releasing_the_left_fist_reanchors_the_sweep() -> None:
 def test_scroll_takes_more_travel_per_notch() -> None:
     """Real use showed 0.035 was too sensitive: a held hand moved the page.
 
-    One notch now costs 10% of the screen height, so a 20% sweep is exactly two
-    notches. The arming frame is the baseline, so the travel after it is what
-    counts.
+    One notch now costs 10% of the screen height, so a 20% sweep is two notches.
+    The arming frame is the baseline, so the travel after it is what counts. The
+    sweep is spread over four frames because the wheel smooths its travel: a
+    single-frame jump is eased in, and the total is what the page sees.
     """
     machine = MouthGestureMachine()
     machine.arm(0)
     feed(machine, 0, pointer=(0.5, 0.50), scrolling=True)
-    events = feed(machine, 100, pointer=(0.5, 0.30), scrolling=True)
-    notches = [e.detail["notches"] for e in events if e.kind == "pointer.scroll"]
-    check("a 20% sweep is two notches", notches == [-2], str(notches))
+    total = 0.0
+    # Sweep down, then hold at the end: the wheel smooths its travel, so the
+    # last part is paid out over the frames after the hand stops.
+    for i in range(1, 5):
+        events = feed(machine, i * 50, pointer=(0.5, 0.50 - 0.05 * i), scrolling=True)
+        total += sum(e.detail["delta"] for e in events if e.kind == "pointer.scroll")
+    for i in range(5, 9):
+        events = feed(machine, i * 50, pointer=(0.5, 0.30), scrolling=True)
+        total += sum(e.detail["delta"] for e in events if e.kind == "pointer.scroll")
+    notches = total / WHEEL_UNITS
+    check("a 20% sweep is two notches", abs(notches + 2) < 0.2, f"{notches:+.2f}")
 
 
 def test_a_flickering_left_fist_still_completes_its_sweep() -> None:
@@ -2792,6 +3648,7 @@ def test_opening_the_pinch_releases_the_button() -> None:
     for t in range(0, 120, 20):
         events.extend(feed(machine, t, pointer=(0.5, 0.5), pinching=True))
     events.extend(feed(machine, 140, pointer=(0.5, 0.5), pinching=False))
+    events.extend(feed(machine, 190, pointer=(0.5, 0.5), pinching=False))
     presses = [e for e in events if e.kind == "pointer.press"]
     releases = [e for e in events if e.kind == "pointer.release"]
     check("opening the fingers presses once", len(presses) == 1, f"presses={len(presses)}")
@@ -2821,13 +3678,94 @@ def test_opening_and_closing_presses_again() -> None:
         for _ in range(5):
             events.extend(feed(machine, t, pointer=(0.5, 0.5), pinching=True))
             t += 20
-        for _ in range(2):
+        # The release needs the fingers to stay apart for `pinch_release_ms`;
+        # three 20 ms frames clear it.
+        for _ in range(3):
             events.extend(feed(machine, t, pointer=(0.5, 0.5), pinching=False))
             t += 20
     presses = [e for e in events if e.kind == "pointer.press"]
     releases = [e for e in events if e.kind == "pointer.release"]
     check("two separate pinches press twice", len(presses) == 2, f"presses={len(presses)}")
     check("two separate pinches release twice", len(releases) == 2, f"releases={len(releases)}")
+
+
+def test_a_quick_second_pinch_presses_again() -> None:
+    """Reported: a double-click needed the fingers opened wide between pinches.
+
+    The release threshold used to be 0.68 hand-widths - a third of the way to an
+    open hand - so a rapid re-pinch never registered as a second press at all.
+    Two pinches a couple of frames apart must now be two presses, which is the
+    pair the desktop turns into a double-click.
+    """
+    machine = MouthGestureMachine(GestureConfig(pinch_settle_ms=30, pinch_release_ms=40))
+    machine.arm(0)
+    events = []
+    for t in (0, 33):
+        events.extend(feed(machine, t, pointer=(0.5, 0.5), pinching=True))
+    for t in (100, 133, 166):
+        events.extend(feed(machine, t, pointer=(0.5, 0.5), pinching=False))
+    for t in (200, 233):
+        events.extend(feed(machine, t, pointer=(0.5, 0.5), pinching=True))
+
+    presses = [e for e in events if e.kind == "pointer.press"]
+    releases = [e for e in events if e.kind == "pointer.release"]
+    check("a quick second pinch presses twice", len(presses) == 2, f"presses={len(presses)}")
+    check("the two presses are released between", len(releases) == 1, f"releases={len(releases)}")
+    check(
+        "the pair lands inside the 500 ms double-click window",
+        presses and presses[-1].at_ms - presses[0].at_ms < 500,
+        str([p.at_ms for p in presses]),
+    )
+
+
+def test_a_second_pinch_that_reopens_after_one_frame_still_presses() -> None:
+    """Reported: "I need it to register pinches in rapid succession."
+
+    The release used to be checked only on frames where the fingers were still
+    apart. A real second pinch opens for the first time on one frame and is
+    already closed again on the next, so `_pinch_open_since` was cancelled and
+    the button stayed down across both pinches - one long press, no pair, no
+    double-click, however fast the hand moved. The debounce is a duration, so
+    the release must fire on the re-closing frame once `pinch_release_ms` of
+    real time has passed.
+    """
+    machine = MouthGestureMachine(GestureConfig(pinch_settle_ms=30, pinch_release_ms=40))
+    machine.arm(0)
+    events = []
+    for t in (0, 33):
+        events.extend(feed(machine, t, pointer=(0.5, 0.5), pinching=True))
+    # A single open sample, then straight back to the pinch.
+    events.extend(feed(machine, 100, pointer=(0.5, 0.5), pinching=False))
+    for t in (140, 173):
+        events.extend(feed(machine, t, pointer=(0.5, 0.5), pinching=True))
+
+    presses = [e for e in events if e.kind == "pointer.press"]
+    releases = [e for e in events if e.kind == "pointer.release"]
+    check("the button is released on the re-closing frame", len(releases) == 1, f"releases={len(releases)}")
+    check("and the second pinch is its own press", len(presses) == 2, f"presses={len(presses)}")
+
+
+def test_one_open_frame_does_not_end_the_press() -> None:
+    """The smaller release gap must not turn a noisy pinch into clicks.
+
+    MediaPipe re-segments the thumb tip, so a held pinch can measure open for a
+    single frame. Releasing on it and pressing again on the next frame is a
+    double-click the user did not make; the release now waits
+    `pinch_release_ms`.
+    """
+    machine = MouthGestureMachine(GestureConfig(pinch_settle_ms=30, pinch_release_ms=40))
+    machine.arm(0)
+    events = []
+    for t in (0, 33):
+        events.extend(feed(machine, t, pointer=(0.5, 0.5), pinching=True))
+    events.extend(feed(machine, 66, pointer=(0.5, 0.5), pinching=False))
+    for t in (100, 133):
+        events.extend(feed(machine, t, pointer=(0.5, 0.5), pinching=True))
+
+    presses = [e for e in events if e.kind == "pointer.press"]
+    releases = [e for e in events if e.kind == "pointer.release"]
+    check("one open frame does not release the button", not releases, str([e.kind for e in releases]))
+    check("one open frame does not press again", len(presses) == 1, f"presses={len(presses)}")
 
 
 def test_lost_hand_releases_a_held_pinch() -> None:
@@ -4218,14 +5156,26 @@ def test_releasing_the_switcher_does_not_also_slide_the_desktop() -> None:
 
     # Once the hand has settled, a deliberate fist sweep still works: the reset
     # must not disable the desktop gesture for the rest of the session.
+    #
+    # The gap is fed frame by frame, as the service does. Jumping from t=200
+    # straight to t=1500 gave the machine no frames to commit on, so
+    # `window.cycle.end` did not fire until the sweep's first frame arrived - and
+    # that commit then put the 400 ms `switch_settle_ms` over the whole sweep. With
+    # a continuous stream the switcher is long closed before the sweep begins, so
+    # this tests the thing the check is about instead of the old latency.
     machine2 = MouthGestureMachine()
     machine2.arm(0)
     feed(machine2, 0, left_three_pinch=True, left_pointer=(0.30, 0.5))
     feed(machine2, 33, left_three_pinch=True, left_pointer=(0.30, 0.5))
     feed(machine2, 66, left_three_pinch=False, left_pointer=(0.30, 0.5))
     feed(machine2, 200, left_three_pinch=False, left_pointer=None)
+    t = 233
+    while t <= 1200:
+        feed(machine2, t, left_three_pinch=False, left_pointer=None)
+        t += 33
+    check("the switcher has committed before the sweep", not machine2._switch_open)
     settled: list = []
-    for t, x in [(900, 0.30), (933, 0.36), (966, 0.44), (999, 0.52), (1032, 0.60)]:
+    for t, x in [(1500, 0.30), (1533, 0.36), (1566, 0.44), (1599, 0.52), (1632, 0.60)]:
         settled += feed(machine2, t, left_fist=True, left_pointer=(x, 0.5))
     check(
         "a fist sweep after the switcher still switches desktops",

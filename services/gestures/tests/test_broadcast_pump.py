@@ -139,6 +139,92 @@ def test_a_click_does_not_hold_up_the_next_frame() -> None:
     assert elapsed < 0.3, f"a click burst cost the loop {elapsed:.2f}s"
 
 
+def test_a_late_client_is_handed_the_latest_status() -> None:
+    """Reported: "the starting camera animation still plays even after it is
+    started."
+
+    A client that connects after the first frame used to be sent a placeholder
+    `{"type": "status", "initial": true}` and nothing else - `_last_state` was
+    read in `handler` but never assigned. The desktop waits for a real status, so
+    it kept "starting" until the next throttled frame; anything showing a boot
+    animation from the placeholder had no way to learn the camera was live.
+
+    Now the newest status snapshot is kept and handed over on connect, so a
+    late joiner is immediately told where things stand.
+    """
+
+    class FakeSocket:
+        def __init__(self) -> None:
+            self.sent: list[str] = []
+
+        async def send(self, data: str) -> None:
+            self.sent.append(data)
+
+        def __aiter__(self):
+            async def empty():
+                if False:  # pragma: no cover - never yields
+                    yield ""
+                return
+
+            return empty()
+
+    async def scenario() -> tuple[str, str]:
+        service = serve.GestureService()
+        # Before any frame: the placeholder, and it is marked as such.
+        early = FakeSocket()
+        await service.handler(early)
+        # Once frames flow the status is remembered...
+        service.clients.add(CountingClient())
+        await service.broadcast({"type": "status", "frames": 12}, key="status")
+        await _drain(service)
+        # ...and a client connecting later is given it immediately.
+        late = FakeSocket()
+        await service.handler(late)
+        service.running = False
+        await asyncio.sleep(0.05)
+        return early.sent[0], late.sent[0]
+
+    early, late = asyncio.run(scenario())
+    assert '"initial": true' in early, early
+    assert '"initial"' not in late, f"a running service sent the placeholder: {late}"
+    assert '"frames": 12' in late, f"the late client did not get the real status: {late}"
+
+
+def test_reopening_the_camera_forgets_the_old_status() -> None:
+    """A cached status must not outlive the tracker that produced it.
+
+    After the camera is lost and reopened, the first status is a frame away. If the
+    previous status were still cached, a client connecting in that gap would be
+    told the camera is running with numbers from a tracker that no longer exists.
+    """
+
+    async def scenario() -> dict[str, object]:
+        service = serve.GestureService()
+        service.clients.add(CountingClient())
+        await service.broadcast({"type": "status", "frames": 99}, key="status")
+        cached = dict(service._last_state)
+
+        # `_open_tracker` builds the tracker in a worker thread, so this is a
+        # plain callable and not a coroutine.
+        def fake_tracker(*_args, **_kwargs):
+            return object()
+
+        original = serve.Tracker
+        serve.Tracker = fake_tracker  # type: ignore[assignment]
+        try:
+            opened = await service._open_tracker()
+        finally:
+            serve.Tracker = original  # type: ignore[assignment]
+        assert opened
+        service.running = False
+        await asyncio.sleep(0.05)
+        return {"cached": cached, "after": dict(service._last_state)}
+
+    state = asyncio.run(scenario())
+    assert state["cached"].get("frames") == 99
+    assert state["after"] == {}, "a stale status survived the camera reopening"
+
+
 def test_the_service_asks_not_to_be_throttled_in_the_background() -> None:
     """Reported: "the frame rate drops instantly when I exit the app."
 

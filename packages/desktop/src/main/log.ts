@@ -169,6 +169,24 @@ export const log = {
 };
 
 /**
+ * The last operation the main thread started.
+ *
+ * A freeze is a blocking call on the one thread that also runs this timer, so
+ * the operation that was entered just before the timer went quiet is the one
+ * that blocked. Each suspect marks itself before it does its work; the freeze
+ * line then names it instead of leaving the next investigation to guesswork.
+ * The mark itself is two assignments - safe to call at frame rate.
+ */
+let lastPhase = 'startup';
+let phaseAt = performance.now();
+
+/** Record what the main thread is about to do. See `lastPhase`. */
+export function markPhase(phase: string): void {
+  lastPhase = phase;
+  phaseAt = performance.now();
+}
+
+/**
  * Start the freeze detector.
  *
  * A Node timer only runs when the event loop is free. Recording how late it
@@ -187,6 +205,12 @@ export function startFreezeWatchdog(intervalMs = 250, thresholdMs = 300): NodeJS
     const late = now - expected;
     if (late >= thresholdMs) {
       write('warn', 'freeze', `main process event loop was blocked for ${Math.round(late)} ms`, {
+        // Which operation was running when the timer could not fire. Without
+        // this the line proves a freeze happened but never which call caused
+        // it; the 2.6 s stall during a drag could only be guessed at. See
+        // `markPhase`.
+        phase: lastPhase,
+        phase_ms: Math.round(now - phaseAt),
         uptime_s: Math.round((Date.now() - startedAt) / 1000),
         rss_mb: Math.round(process.memoryUsage().rss / 1024 / 1024),
       });

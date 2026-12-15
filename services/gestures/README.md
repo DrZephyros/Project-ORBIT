@@ -27,7 +27,7 @@ Environment:
 |---|---|---|
 | `ORBIT_GESTURE_PORT` | `8790` | WebSocket port |
 | `ORBIT_CAMERA_INDEX` | `0` | Which camera to open |
-| `ORBIT_POINTER_GAIN` | `0.75` | Cursor sensitivity; higher is faster (e.g. `0.9`) |
+| `ORBIT_POINTER_GAIN` | `0.70` | Cursor sensitivity; higher is faster (e.g. `0.9`) |
 | `ORBIT_GESTURE_DEBUG` | unset | `1` prints every event to stderr |
 
 Normally you do not run this by hand: the Electron app starts and stops it from
@@ -42,7 +42,7 @@ Two gestures, both requiring a **closed hand**. Proximity alone is never enough.
 
 | Gesture | Condition | Holds for | Fires |
 |---|---|---|---|
-| Cup at mouth | closed hand within 0.75 face widths of the mouth | 600 ms | `dictation.start` |
+| Cup at mouth | closed hand within 0.95 face widths of the mouth, at most 0.72 to its side and at least 0.15 *in front* of the mouth plane | 350 ms | `dictation.start` |
 | Fist in front | **right** closed hand 1.15 – 3.5 face widths away, held still | 450 ms | `window.grab` |
 | Pointer | **right** palm only; its position in the frame maps to the screen | — | status only |
 | Pinch to click | thumb–index within 0.50 hand-widths | 30 ms | `pointer.press`, then `pointer.release` |
@@ -66,19 +66,103 @@ How the decision is made:
    hand from acting stays at **0.70**. A pinch cannot reach that bar, so it keeps
    the click path. A loose cup with a partly extended index is therefore still a
    grab, not an open hand.
-2. **Then position.** A closed hand is a cup or a fist depending only on how far it
-   is from the mouth. The two bands **do not touch**: 0.75 to 1.15 face widths is a
-   deliberate dead zone, so the actions cannot flicker into each other.
+2. **Then position.** A closed hand is a cup or a fist depending on where it is
+   relative to the mouth. The two distance bands **do not touch**: 0.95 to 1.15
+   face widths is a deliberate dead zone, so the actions cannot flicker into each
+   other. The cup band covers a fist held *next to* the mouth, not only one pressed
+   against it — but only in front of the mouth: a fist resting on the **cheek** is
+   the same distance away and the same shape, and is told apart by its sideways
+   offset. Cups are capped at **0.72 to the side**, set from measurements rather
+   than from anatomy: the live log put holds the user calls "touching my lips" at
+   0.02–0.39, holds they call "a centimetre away" at 0.55–0.70, and a fist resting
+   on the cheek at 0.78–0.92. A cheek hold therefore does nothing at all — it does
+   not grab either.
+
+   Being sideways is not the whole story: a hand turned flat against the cheek can
+   sit almost in front of the mouth and pass the sideways cap while still resting
+   *on* the face. The gate is therefore also **in front of the mouth**: the fist
+   centre must be at least **0.15 face widths nearer the camera** than the mouth
+   (MediaPipe z is negative nearer the camera). A hand held out to talk into reads
+   0.2–0.5; one resting on the cheek reads about 0. It was 0.10 until a real hold
+   that felt comfortable — a few centimetres out, not touching the lips — fell
+   short, so the bar was raised to the edge of the measured in-front range.
+
+   Both earlier caps were wrong because they were guessed: 0.42 refused the real
+   gesture, and 0.55 refused it the moment the fist was near the lips instead of
+   on them, because pulling the hand back swings the knuckle midpoint sideways.
+
+   The cap stays calibrated from a **log line**, not a guess: while a closed fist
+   is near the face the service prints
+   `fist near face: distance=… lateral=… depth=… at_mouth=…` once a second, so the
+   numbers can be compared for a real mouth hold and a real cheek hold.
+
+   **A cup that already exists is judged more loosely than one that is starting**
+   — every gate, not just depth. Starting needs the full bar; staying only needs
+   the hand not to have opened:
+
+   | Gate | Starting | Running |
+   |---|---|---|
+   | Curl | 0.65 (shared gate) | 0.30 (`mouth_hold_curl`) |
+   | Sideways | 0.72 face widths | 0.90 (`mouth_hold_lateral`) |
+   | Depth | 0.15 (`front_min_depth`) | 0.08 (`mouth_exit_depth`) |
+
+   Reported: "if I move even a little bit the dictation just stops." The live log
+   showed the cup true on both sides of every stop, with frames like
+   `pinch, not scroll: ... curls=[0.28 0.27 0.25 0.21]` between them: a hand held
+   in front of the face relaxes between words, so one frame fell under the 0.65
+   start gate and the hold ended. The depth gate is the same idea — leaning forward
+   moves the mouth towards the camera and shrinks the measured depth, so a running
+   cup uses the looser exit depth. A hand that returns to the cheek (depth ~0) is
+   still refused, so loosening these cannot let a resting hand *start* a cup.
 3. Distances are normalised by face width, so sitting further back does not change
    sensitivity.
-4. Releasing emits a stop event and starts a cooldown: **1.5 s** after dictation,
-   **400 ms** after a grabbed window is dropped, so a second window can be picked
-   up promptly. Holding a fist up grabs once, not repeatedly.
+4. Releasing emits a stop event and starts a cooldown: **400 ms** after dictation
+   (the cup's own hold is what stops a passing hand), **1.5 s** for the other
+   gestures, and **400 ms** after a grabbed window is dropped, so a second window
+   can be picked up promptly. Holding a fist up grabs once, not repeatedly.
+
+   A cup that has started is always **ended** by whatever the hand does next —
+   lowered through the grab band, curled into a pinch, or lost from frame. Those
+   paths used to clear the hold silently and leave Windows voice typing recording;
+   they now emit `dictation.stop`.
 5. If the hand or face is lost mid-hold for more than **400 ms**, the gesture is
    **cancelled**, never fired. A held grab also survives **300 ms** of missing
-   `in_front` frames, because a real fist flickers at the edge of the band.
-6. The pinch is **hysteretic**: press at 0.50 hand-widths, release at 0.68, so a
-   click cannot chatter on the boundary. The button stays down while the pinch is
+   `in_front` frames, because a real fist flickers at the edge of the band. A cup
+   survives **150 ms** of missing `at_mouth` frames while the hold is counting
+   down: the fist is against the face, so one of the two is re-segmented
+   regularly, and dictation that ended on a single frame never started at all.
+
+   Once dictation is actually **running**, two longer graces apply, because the
+   user is mid-sentence and cutting a word off is worse than stopping a moment
+   late:
+
+   * **700 ms** of missing cup frames (`dictation_gap_ms`) instead of 150 ms,
+     used only while the hand is still near the mouth (`dictation_near_distance`,
+     1.2 face widths). A hand seen well away from the face releases on the
+     ordinary 150 ms, so putting it down is still prompt.
+   * **1200 ms** of lost tracking (`dictation_tracking_grace_ms`) instead of
+     400 ms, and only while the hand is still visible — the fist at the mouth is
+     what hides the face from the landmarker, so losing the *face* is not the
+     user leaving.
+
+   Because the fist hides the mouth, the frame where the cup is missed often has
+   no measurable distance at all. The last good distance is therefore remembered
+   for **800 ms** (`mouth_distance_memory_ms`) and used for the near-mouth test,
+   so a hidden face is not misread as a lowered hand. A single pinch-shaped frame
+   near the mouth is absorbed by the same grace rather than ending the sentence.
+6. The pinch is **hysteretic**: press at 0.50 hand-widths, release at 0.54, so a
+   click cannot chatter on the boundary. The release also has to *persist* for
+   **40 ms**, which lets the two thresholds sit close together: a single frame of
+   thumb re-segmentation is not a release, but a deliberate opening is - which is
+   what makes a rapid second pinch a double-click instead of requiring the fingers
+   to be opened right off the index. The release gate is only 0.04 above the press
+   gate, so a second pinch re-arms after the thumb merely stops squeezing. The release is decided from the **duration**
+   of the opening, not from catching a frame while the fingers are still apart: at
+   the landmarker's 10-27 fps the next frame already shows the second pinch
+   closed, and reading the pose again there cancelled the pending release and
+   merged both pinches into one long press. The check now runs before the pose
+   branch, so a one-frame open followed by a re-close still releases and re-arms.
+   The button stays down while the pinch is
    held (that is what makes a drag), and one pinch presses once. While a window is
    being dragged the fist owns the hand: a frame misread as a pinch cannot click,
    scroll, or silently cancel the grab.

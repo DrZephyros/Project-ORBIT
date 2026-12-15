@@ -5,7 +5,7 @@ import { registerIpc } from './ipc.js';
 import { OrbitClient } from './client.js';
 import { Settings } from './settings.js';
 import { GestureBridge } from './gestures.js';
-import { SystemPointer } from './system-pointer.js';
+import { SystemPointer, setScreenSizeProvider } from './system-pointer.js';
 import { initLogging, log, logFile, startFreezeWatchdog } from './log.js';
 import { carryIndicator } from './carry-indicator.js';
 import { gestureHud } from './gesture-hud.js';
@@ -226,6 +226,13 @@ app.whenReady().then(() => {
   client = new OrbitClient(settings);
   gestures = new GestureBridge(repoRoot, app.getPath('userData'));
   const pointer = new SystemPointer(join(app.getPath('userData'), 'orbit', 'pointer-agent.ps1'));
+  // The double-click snap is sized against the screen: a hit-test rectangle that
+  // covers most of it is the window, not the target. This module already has
+  // Electron's `screen`; system-pointer.ts is ESM and cannot `require` it.
+  setScreenSizeProvider(() => {
+    const bounds = screen.getPrimaryDisplay().bounds;
+    return { width: bounds.width, height: bounds.height };
+  });
   systemPointer = pointer;
 
   registerIpc({ client, settings, getWindow: () => mainWindow, desktopCapturer, gestures, systemPointer: pointer });

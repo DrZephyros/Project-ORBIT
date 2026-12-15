@@ -8,6 +8,1263 @@ Newest entries first.
 
 ---
 
+## 2026-12-15 — Gesture latency: removing debounces that stacked
+
+Reported: "there is a delay when I three pinch to shift windows and I leave it,
+it takes a while for it to register that I left it. Increase responsiveness and
+decrease latency. Ensure it is the case for everything."
+
+### The measurement, not the constants
+
+The delay was not one number. Each gesture ends through two or three layers, and
+tuning one constant in isolation says nothing about the wait the user feels. So
+`tests/probe_all_latency.py` times each path end to end through the real machine
+and enforces a ceiling per path. It is the thing that made this fixable: two of my
+first attempts were reasoned from a wrong assumption, and the probe disproved both.
+
+| path | before | after |
+| --- | --- | --- |
+| window switcher, pinch to open | 33 ms | 33 ms (unchanged) |
+| window switcher, hand opens in frame | 627 ms | 231 ms |
+| window switcher, hand out of frame | 825 ms | 462 ms |
+| pinch to click press | 33 ms | 33 ms (unchanged) |
+| grab release | 330 ms | 132 ms |
+| dictation stop | 165 ms | 165 ms (unchanged) |
+
+### What was stacked
+
+* **Switcher, hand opens in frame.** `PinchLatch.off_ms` (280 ms) decided the pose
+  was gone, then `switch_release_ms` (260 ms) waited again before committing Alt.
+  Both were debouncing an already-debounced signal. Before either window starts,
+  the smoothed distances have to travel from ~0.25 across `pinch_off` (1.10), which
+  the median-of-three plus 50 ms smoothing already makes cost ~90 ms of sustained
+  open pose. The 280 ms was guarding a *single* misread frame, and a single frame
+  cannot move a median at all. Now `off_ms` 80 ms (two frames at 25 fps) and
+  `switch_release_ms` 60 ms.
+
+* **Grab release.** `grab_release_grace_ms` was 300 ms, written for "a frame or two"
+  of `in_front` flicker. At the 17-30 fps this service actually runs, two frames are
+  66-118 ms, so 300 ms was five to nine frames — far more than the defect it was
+  written for. Now 120 ms, which still covers two consecutive misses at the slowest
+  observed rate.
+
+* **Switcher, hand out of frame.** This one took two wrong turns. The first was
+  cutting `switch_missing_ms` 800 → 250 ms on the belief that the latch's own
+  450 ms `hold_missing_ms` stacked underneath it. The trace showed it does not:
+  when the left hand leaves the camera the service passes `left_visible=False` on
+  the first missing frame, so the latch's hold never reaches the machine and
+  `switch_missing_ms` is the *only* guard. 250 ms would have reintroduced the
+  reported "the switcher closed after two windows" (the left hand drops for
+  300-400 ms at a time mid-slide on this hardware). Settled at 450 ms: still clears
+  the measured dropout by 50-150 ms, and halves the wait when a hand is genuinely
+  put down.
+
+### Deliberately not changed
+
+* `pinch_settle_ms` (30 ms) and the two-frame switch confirmation are already one
+  frame. A click should not feel like it is waiting for permission.
+* `switch_missing_ms` stays well above `switch_release_ms`. The two releases are
+  asymmetric on purpose: opening the hand is a commit, a hand vanishing is a
+  tracker dropout.
+* The absolute hand-to-screen mapping, cursor gain, scroll smoothing, and the
+  press pin are untouched — none of them are in the release path.
+
+### One test changed, and why
+
+`test_releasing_the_switcher_does_not_also_slide_the_desktop` jumped from t=200 to
+t=1500 with no frames between. With the old slow release the switcher was still
+open when the sweep arrived, so the sweep's frames were swallowed by the switcher;
+with the faster release the commit landed on the sweep's first frame and its 400 ms
+settle suppressed the sweep. The test was passing because of the latency. It now
+feeds the gap frame by frame, as the service does, and asserts the switcher has
+committed *before* the sweep starts — which is the behaviour the check is about.
+
+### Verified
+
+* `python -m pytest services/gestures/tests -q` → **276 passed**.
+* `python services/gestures/tests/probe_all_latency.py` → PASS, every path under
+  its ceiling.
+* Not yet verified on a live hand: the feel of a 231 ms switcher commit and a
+  132 ms grab release.
+
+---
+
+## 2026-12-15 — Clicks that stopped registering, and a hold that vanished
+
+One report, three symptoms: clicks "register not at all or intermittently",
+dictation "does not function", and the cursor "jumps" while the hand is still.
+
+### The pinch was thrown away before it could click
+
+The Python files were byte-identical to the working 12-13 session, so this was not
+code drift. The log showed the shape: hours of `pinch, not scroll:` lines -
+detected pinches - and almost no presses. Presses landed only while the palm
+happened to be inside the gesture zone.
+
+The intent gate (added so a resting open hand cannot move the cursor) replaced the
+whole reading out of zone: `pinch` was cleared and `hand_visible` set false. To the
+machine that is "the hand left the frame", so `_update_pointer` released the button
+instead of pressing one. Aiming with a mouse grip rolls the wrist, so the palm sits
+just outside the zone exactly when the fingers close.
+
+The gate now freezes only the *position*, at the last in-zone point, and forwards
+the real `pinch` and `hand_visible`. A pinch that closed outside the zone presses
+exactly where the cursor already is. A press also holds the gate open
+(`pointer.pinch or machine.pinching`), because a pinch that lands still has to be
+able to become a drag - without that, every following frame reported the same
+frozen position and the hand could not move what it had picked up.
+
+A throttled `cursor frozen: … (pinch forwarded|no pinch)` line now says whether a
+non-clicking pinch reached the gate at all, so the next report of this kind is
+readable from the log instead of guessed at.
+
+### A completed hold released in the gap before its start
+
+`dictation.start` needs a frame where the hand is still at the mouth *after*
+`hold_ms`. A dropped frame exactly there let the release find the hold complete,
+`was_listening` false, and `held_ms >= hold_ms` - and the old code emitted nothing
+at all. Live log 12:39:22 had `gesture.hold` and then silence: a deliberate hold
+that simply vanished, which reads as dictation being stuck. That branch now emits
+`gesture.cancel` with `reason: "released before start"`.
+
+### A press one row below the display
+
+Every press in the 15 Dec live session logged `y: 864` on a 1536x864 display. A
+point is addressed by its top-left, so that display owns rows `0..863`; `864` is
+off the bottom. Windows clamped the cursor back to 863, so the click landed a row
+below where the hand asked - and the taskbar test (`y >= work.y + work.height`)
+then treated those ordinary presses as taskbar presses, which disables
+double-click pairing for them.
+
+The mapping arithmetic moved to `main/hand-mapping.ts` (`screenPointForHand`) with
+`test/hand-mapping.test.mjs` covering the last row and column, a display that does
+not start at the origin, out-of-frame and non-finite samples, and the ordinary
+aiming range. `ipc.ts` now calls it, so the clamp cannot drift out of the
+hand-to-screen code where it is impossible to test.
+
+### What the press log showed working
+
+Presses now fire on nearly every detected pinch: fifteen presses in three minutes
+where the pre-fix session had none in two hours. Grab, fullscreen refusal, the
+window switcher and the peace overlay all appear in the same log, so the gate fix
+did not cost any of them.
+
+### What was checked
+
+Python suite 276 passed, desktop suite 29/29, `build:main` clean, pointer helper
+probe PASS.
+
+The cursor loop was simulated rather than changed: a 30 Hz sample stream with
+jitter, drawn at 16 ms, steps at most 30 px per tick on a 600 px/s sweep - the
+sample interval's own 20 px plus a 10 px floor from `SEGMENT_MIN_MS`. No restart
+jump was found, so nothing in the cursor loop was altered without evidence.
+
+---
+
+## 2026-12-13 — Dragging out of maximized, and a fullscreen window that will not move
+
+Two reports from the same session: dragging ORBIT down from its maximized
+caption "freezes and then just goes back to being at maximum size", and grabbing
+a fullscreen YouTube window "draws the box but the window does not move".
+
+### ORBIT's own maximized caption drag
+
+The drag started from the maximized rectangle (`-8,-8` plus the frame, as large
+as the display) and kept that origin after the window was restored. Its first
+downward sample still computed a target at or above the display top, so the
+push-up maximize rule fired again, ended the drag, and re-maximized the window -
+the freeze followed by the snap back.
+
+`ownCaptionDrag` now records whether the press landed maximized. The first real
+movement past the drag slop restores the window once, then re-anchors the drag on
+Electron's `getNormalBounds()`: origin, size, cursor offset, segment, and the
+display used by the clamp all move to the restored rectangle before any target is
+computed. The cursor is carried to the same fraction of the restored caption, and
+the next sample drags from there. A stale `top = -8` can no longer re-maximize.
+
+Push-up maximize is untouched for a normal window; after a restore it works from
+the restored top like any other deliberate push.
+
+### An application fullscreen window
+
+Chrome's F11 (and most video players and borderless games) is not
+`WS_MAXIMIZE`. The app keeps an ordinary window, removes the caption frame and
+stretches it over the monitor; `IsZoomed` is false, and while it believes it is
+fullscreen Chrome ignores `SetWindowPos`. The helper moved the shell cursor and
+the carry ring while the window stayed put.
+
+The helper now recognises that state (no `WS_CAPTION` and covering the monitor),
+posts F11 the way the app's own fullscreen key would, waits up to 320 ms for it
+to leave, and measures the restored rectangle. If the window refuses, it answers
+`FULLSCREEN` instead of `W`: the desktop then flashes **STILL FULLSCREEN** and
+starts no carry at all, so there is never a ring around a window that cannot
+move. A maximized window still takes the old `ShowWindow(SW_RESTORE)` path.
+
+One more state had to be handled: Chrome returns from F11 to whatever it was
+before fullscreen, and that is often a *maximized* window. The maximized flag
+read before F11 was stale there, so the helper would have measured the maximized
+rectangle and dragged it around while it stayed maximized - the same bug in
+another form. After leaving fullscreen the helper now re-reads `IsZoomed`, and
+restores a maximized window exactly like a grab of an already-maximized one
+before measuring.
+
+### Verified
+
+- `npm run build:main` clean; `npm run test:main` **27 passed** (including the
+  new re-anchor assertions); `pytest services/gestures/tests` **274 passed**.
+- Real helper probe, borderless fullscreen test window at `0,0 1536x864`:
+  `G` posted F11, returned `W` at `100,100 1000x700` in 113 ms, 30 `P` moves
+  landed exactly `+240,+90`, `B` answered in 5 ms.
+- The same window with F11 ignored: `G -> FULLSCREEN` in 426 ms, no window
+  returned, so no carry is started.
+- Fullscreen-return probe (a form that leaves F11 into a maximized captioned
+  window, measured maximized within 20 ms): before the extra check, `G` returned
+  the maximized rectangle and the window stayed maximized while being moved.
+  After it, `G` restored it to its normal rectangle and 30 moves landed exactly
+  `+240,+90`, ending normal.
+- Maximized-window regression probe (ordinary caption, `-8,-8 1552x832`):
+  restored to `200,150 700x500`, 30 moves landed exactly `+240,+90`, `B` in
+  5 ms. No freeze.
+- ORBIT relaunched through `npm run dev`: renderer loaded, gesture service
+  connected, camera open, helper space matches the display.
+- Not verified live: the actual hand pinch on ORBIT's maximized caption. The
+  re-anchor is covered by the unit test and the helper probes, but the feel of
+  the first sample after the restore needs a camera test.
+
+---
+
+## 2026-12-13 — The title bar is aimed with the cursor, not the raw hand
+
+Reported: *"Clicks don't work on the top bar of the window... Everything else is
+completely fine, don't disturb everything else."*
+
+The log showed the presses meant for the title bar at `y = 50` and `y = 24`,
+while ORBIT's window starts at `y = 57`: the raw hand sample was **above** the
+window. The cursor is smoothed, so when the hand travels up to the narrow ~30 px
+caption the hand sample leads the drawn cursor; the press was hit-tested at the
+sample and missed the window entirely. Larger targets still worked, which is why
+only the top bar felt dead.
+
+The own-frame hit test now uses the visible cursor point
+(`screen.getCursorScreenPoint()`) when it falls on ORBIT's frame. The press is
+still passed to `handleOwnFramePress` with the hand position, which is what the
+caption drag and resize measure their deltas from. Every other press keeps the
+old hand-sample path: no pointer gain, smoothing, pinch gate or general click
+behaviour was touched.
+
+Verified: `npm run build:main` clean; `npm run test:main` **27 passed**. Live
+camera check pending.
+
+---
+
+## 2026-12-13 — Reverted the press snap and the top-border resize
+
+Reported after the previous entry: *"Right now the clicks don't work, the cursor
+is going haywire and even the app window does not maximize when I push it up.
+Revert it back to the old version and try again."*
+
+Reverted. The press snap was the wrong tool. It assumed the drawn cursor is
+always the point the user means, but a pinch that starts while the hand is still
+travelling reaches `press()` before the 60 Hz interpolator has drawn the trip.
+The press then landed on the *old* cursor pixel and pinned the press point there,
+so the following hand samples were measured against a point the hand had already
+left: wrong target, and a cursor that looked pulled around. The 16 px guard was
+not enough. The simulation only covered a stationary hand, which is why it
+missed this.
+
+What was removed:
+
+* `pressPoint()` / `PRESS_SNAP_PX` / `lastCursorAt`, and every freshness stamp
+  in `system-pointer.ts` (`move`, `press`, `click`, `place`,
+  `completeDoubleClick`). `press()` is back to following the hand sample, as it
+  was before the previous entry.
+* `own-frame.ts`, its top-band hit test and the resize display clamp;
+  `ownFrameZone` and `beginOwnResize` are back inline in `ipc.ts` with the
+  original caption-first order.
+* The matching tests, leaving the desktop suite at **27 passed** (the Electron
+  stub and its `npm run test:main` script are kept - they are test-only).
+
+Kept: all of the earlier cursor gain/smoothing, scroll smoothing, the 0.50/0.54
+pinch gates and the double-click work. The click path is exactly the one that
+was working before the regression.
+
+### The window now maximizes when the caption is pushed to the top
+
+The top-border resize was the wrong reading of *"drag the app window up and
+just have it enlarged"*. The requested behaviour is Aero Snap: push the window
+to the top of the screen and it maximizes.
+
+`stepOwnCaptionDrag` now checks its **unclamped** target against the display
+top. Once the hand pushes the caption past it, the in-process drag ends and
+`win.maximize()` is called. It is done in-process for the same reason the drag
+is: forwarding the press to Windows enters a modal move loop that freezes the
+app. Pushing a window that is already maximized does nothing.
+
+### Verified
+
+* `npm run build:main` clean.
+* `npm run test:main`: **27 passed**.
+* `pytest services/gestures/tests`: **274 passed**.
+* ORBIT relaunched on the reverted bundle.
+* Not measured: the live feel. The maximize rule is in-process code, not a
+  hardware trace; it needs a camera test.
+
+---
+
+## 2026-12-13 — Pinches land on the visible cursor; the top border resizes
+
+> **Reverted later the same day** — see the entry above. Neither the press snap
+> nor the top-border resize is in the tree.
+
+### A rapid pinch moved the cursor 5 px right / 2 px up
+
+Reported: *"if I just keep on pinching rapidly sometimes ... the cursor just
+teleports a five pixels towards the right or two towards up."*
+
+Closing the fingers shifts the palm by 10-15 px, and that shift reaches the
+landmarker **before** the press is classified (`pinch_settle_ms` later). The
+press used the raw hand sample for that frame, so it moved the cursor onto the
+shifted palm and sent an `M` there: a visible step even though the hand had not
+travelled.
+
+A 60 Hz simulation of the real `move`/`press`/`release` state machine with a
+3 px palm shift and landmark jitter reproduced **11 presses with a 4-8 px step**
+(5-8 px right, 1-4 px up) — the reported direction and size. With the fix the
+same run has **zero steps**.
+
+The fix is in `system-pointer.ts` / `click-hold.ts`:
+
+* `move()` records when the cursor was last confirmed (`lastCursorAt`), even on
+  a redundant sample.
+* `press()` asks the new pure `pressPoint()` where to land. If the cursor was
+  confirmed within 120 ms **and** the hand sample is within `PRESS_SNAP_PX` =
+  16 px of it, the press lands on that pixel and sends no move; a stale cursor
+  (a stopped loop, a hand that just reappeared) falls back to the requested point
+  exactly as before.
+* The 16 px guard matters in the other direction: a press arriving just after a
+  real hand relocation must follow the hand. Snapping every fresh press would
+  have clicked the icon the user had just left. The pure tests pin the radius at
+  its edge (16 px snaps, 17 px does not) and at 45 px.
+* `place()` and `completeDoubleClick()` record their explicit positions too, so
+  a press that follows them does not step either.
+
+The click still lands where the user is looking: the drawn cursor *is* the
+pointer. `pressPoint()` is unit-tested for fresh, stale, missing and non-finite
+cursors; the double-click suite has integration cases where a press arrives
+5 px from the cursor and must not move, and 200 px away and must move.
+
+### The top border could not resize, only move
+
+Reported: *"I'm not able to drag the app window up and just have it enlarged."*
+
+On a native window the top sizing border lives **inside** the caption
+rectangle. `ownFrameZone` tested the caption first, so every pixel above the
+client area was a move and the top edge of the resize branch was unreachable.
+This is the top-border **resize**; it is not the drag-to-top maximize that was
+rolled back earlier.
+
+`own-frame.ts` now owns the hit test (pure, so it can be tested without
+Electron) and claims the top `TOP_RESIZE_BAND` = 10 px as `resize` before the
+caption. The border selection is pure too (`ownResizeEdges`): the top band moves
+the top edge alone, and a side border beside the title bar moves only that side -
+the old `frameTop + grasp` rule also set `top` there, so a sideways resize
+twitched vertically. A maximised window is excluded - Windows does not resize
+one either - and the resized rectangle is clamped to its display so the top edge
+cannot be dragged above the screen and take the caption with it.
+`own-frame.test.mjs` covers the band boundary, corners, the client area, side
+borders beside the caption, the maximised case and a frameless window.
+
+### Click accuracy was preserved, not traded away
+
+The press gate is **unchanged at 0.50**, and the release gate stays at
+**0.54**. This matters: the log's real left-hand pinches read 0.39-0.51, and
+earlier attempts at 0.48/0.52 and at an entry gate of 0.35 both stopped clicks
+completely. No threshold was touched here.
+
+What *was* added is proof that "fingers close together" does not click:
+
+* A hand at 0.52 (parted, but just above the gate) stays open from an open hand
+  - exactly the borderline the release change could not affect.
+* The real resting pose - a relaxed fist whose thumb lies across the curled
+  fingertips and reads 0.09 hand-widths - is still vetoed as a fist, not read as
+  a pinch.
+* The 0.57 unpinch release and the rapid-second-pinch tests are untouched, so
+  the double-click path is not changed.
+
+### Verified
+
+* **274 pytest pass.**
+* `npm run test:main`: **30 passed**, including `double-click-press.test.mjs`
+  for the first time. That suite imports the built main bundle, and `log.ts`
+  imports Electron, so it had never run under plain Node. `test/electron-stub.mjs`
+  and `test/register-electron-stub.mjs` now supply the single `app.getPath` call
+  it makes; the real helper is still never spawned.
+* `npm run build:main` clean; ORBIT relaunched with the new main bundle.
+* Not measured: the live feel on the camera. The press-step and frame-band
+  numbers above are simulation/geometry, not a hardware trace.
+
+---
+
+## 2026-12-12 — Pinch gates back to 0.50 / 0.54: lowering them made it worse
+
+Reported, after each of two attempts to lower the release gate: *"nothing is
+clicking now"*, then *"it is even worse"*. Both attempts are reverted. The pinch
+reads **press at 0.50, release at 0.54** again, exactly as before either try.
+
+A later version (entry gate 0.35 plus an in-process top-edge maximize) was also
+rolled back at the user's request, so neither the tighter entry gate nor the
+maximize is in the tree.
+
+### The two attempts
+
+1. `pinch_on` **0.50 → 0.48** and `pinch_off` **0.54 → 0.52**, keeping the 0.04
+   band. Clicks stopped completely. If this user's pinch measures just under
+   0.50, a 0.48 press gate excludes it, and nothing presses at all.
+2. `pinch_off` **0.54 → 0.52** alone, `pinch_on` untouched at 0.50. Worse still.
+
+### What that rules out
+
+The distance between the fingers is **not** the knob for this problem. Both of the
+values that a rapid double pinch actually passed through moved in the wrong
+direction, so the report is not "the gap is too wide to re-arm" — it is that the
+smaller band itself destabilises the press. The band is what keeps a hand held
+between the two numbers from releasing and re-pressing on alternating frames, and
+0.04 of it is evidently being spent on real hand tremor, not slack.
+
+### Next lever
+
+`Machine.pinch_release_ms` in `orbit_gestures/machine.py`, the **time** the thumb
+must stay open before the press ends (currently 40 ms). A rapid second pinch can
+close again before a one-frame opening has lasted long enough to count — at 30 fps
+one open frame is 33 ms, so a single-frame unpinch can never satisfy 40 ms. That
+is a plausible reason a fast flick works only half the time. It is not changed
+here: it also decides whether one noisy open frame ends a held drag, which is an
+explicitly tested behaviour (`test_one_open_frame_does_not_end_the_press`).
+
+### Verified
+
+* **273 pytest, 521 standalone checks pass** at 0.50 / 0.54.
+* Nothing was measured on hardware; the two attempts above were reported by the
+  user, not reproduced here.
+
+---
+
+## 2026-12-12 — Double-click no longer needs a wide unpinch
+
+Reported: *"when I pinch the first time and then unpinch, if that unpinch is not
+wide enough up to a certain threshold, it does not count the double flick at
+all. I want you to reduce that threshold."*
+
+### What was wrong
+
+`detect_pointer` uses two pinch gates: a press needs the thumb within
+`pinch_on` (0.50), and a release needs the thumb to part past `pinch_off`. The
+release gate was **0.60**, so a quick second pinch that only parted the thumb a
+little never counted as a release — the two pinches merged into one long press
+and no second click was sent, so no double-click.
+
+### The fix
+
+`geometry.py`, `detect_pointer`: `pinch_off` **0.60 → 0.54**. The gap above the
+press gate is now 0.04 instead of 0.10, so a deliberately small unpinch re-arms
+the next pinch. The tiny hysteresis is still enough because the release is
+debounced in *time* (`Machine.pinch_release_ms`, 40 ms), not trusted on a single
+frame — one noisy frame still cannot click twice.
+
+### Verified
+
+* New test `test_a_barely_open_unpinch_rearms_the_next_pinch` uses a 0.57 gap —
+  above the 0.50 press gate, below the old 0.60 release gate — and asserts it
+  now releases while a fresh pinch still needs the tighter gate.
+* The small-opening and rapid-second-pinch tests still pass. **273 tests pass.**
+
+---
+
+## 2026-12-12 — Scroll smoothed like the cursor
+
+Reported: *"make the scrolling more smoother, just like the moving of the
+cursor, silky smooth flowing like water, not jittery."*
+
+### What was wrong
+
+The wheel was accumulated from the **raw** per-frame hand y. MediaPipe's y
+wobbles by a few thousandths even while the hand holds still, and every wobble
+that crossed the accumulator's integer boundary became a wheel notch — so the
+page twitched back and forth in the scroll pose. The cursor never had this
+because it passes through `PointerSmoother`; the wheel had no filter at all.
+
+### The fix
+
+`machine.py`, `MouthGestureMachine._update_scroll`:
+
+* The hand's y is now low-passed with a 60 ms time constant (`scroll_smoothing_ms`),
+  the same shape as the cursor filter. Travel is measured between *filtered*
+  positions, so a wobble can only shift the output by the wobble's own size and
+  cannot accumulate into a drift.
+* A position filter — rather than a filter on the per-frame delta — conserves
+  travel: the smoothed y always eases onto the real y, so a full sweep still
+  moves the page by the distance the hand actually travelled. A first attempt
+  filtering the *delta* overshot (a decaying tail added ~30% extra travel); that
+  is why the filter is on the position.
+* A `scroll_deadband` (0.05 frame-heights/s) drops the residual sub-unit wobble
+  left after filtering. It is judged as speed, so the threshold means the same
+  at 8 fps and at 30 fps. A deliberate sweep is several times this speed, so no
+  real travel is lost.
+* The filter is seeded from the arming y so the travel that armed the wheel is
+  paid out, and reset at every re-baseline (`_arm_scroll`, the settle-back-to-fist
+  path, `_end_scroll`).
+
+### Verified
+
+* A 20-frame sweep with ±0.003 jitter produces **15 deltas, all negative, zero
+  sign changes**, totalling the right travel.
+* A hand held still with ±0.004 jitter produces **no deltas at all**.
+* New test `test_a_jittering_hand_does_not_twitch_the_wheel` pins the held-hand
+  case. Three existing scroll tests were re-expressed around cumulative travel
+  (the filter spreads a sweep over several frames instead of one) rather than
+  exact per-frame deltas. **272 tests pass.**
+
+---
+
+## 2026-12-12 — Cursor calmed a further notch, scroll pose gate widened
+
+Reported: *"still reduce the sensitivity and speed... should feel natural and
+easy to use for any person"*, plus *"increase the accuracy as much as possible
+for detection of scroll gesture"*.
+
+### Cursor feel
+
+Two knobs, both in `geometry.py`:
+
+| setting | from | to | effect |
+|---|---|---|---|
+| `POINTER_GAIN` | 0.70 | **0.62** | ~11% shorter cursor travel per hand move; edge now at ±0.23 frame widths, still one comfortable sweep |
+| `POINTER_SMOOTHING_SLOW` | 0.55 | **0.45** | calmer anchor while aiming at small targets |
+| `POINTER_SMOOTHING_FAST` | 0.78 | **0.72** | a fast sweep takes the last stretch over several frames, so it glides rather than snaps |
+
+The gain is still env-overridable (`ORBIT_POINTER_GAIN`). The medium-gain test
+was re-banded to 10–18% per 5% hand move and the uniformity test comment
+updated. All 270 pre-existing tests pass.
+
+### Scroll detection accuracy
+
+The pose gate (`three_finger_pinch`) was refusing real scrolls on hardware: as
+the hand sweeps, the middle tip drifts a few hundredths off the thumb and the
+old `middle_margin = 0.20` rejected exactly those frames, so a scroll stuttered
+or never armed.
+
+* `middle_margin` 0.20 → **0.30** — covers that natural lag.
+* Added `reach_middle_slack` (0.12) — when the index is *clearly reaching*
+  (curl < 0.6 × the fold gate) the middle may lag a little farther still,
+  because a deliberate scroll keeps the index nearly straight.
+* The straight-index and cup rules are untouched, so a relaxed fist/cup still
+  cannot become a wheel — confirmed on the relaxed-fist fixture (outer 0.47).
+
+New test `test_a_real_scroll_survives_its_middle_lagging_the_thumb` pins this:
+a reaching scroll whose middle sits 0.25 hand-widths from the thumb now reads as
+scrolling, while the relaxed cup is still refused. **271 passed.**
+
+ORBIT was restarted; the log shows `State: starting -> running` and
+`Pointer helper space matches the display`.
+
+---
+
+## 2026-12-12 — The invisible box was a pixel space, and a held mode had no exit
+
+The report was specific and it kept coming back: *"the bottom part and the
+right side are essentially boxed up and restricted to my mouse pointer, it
+cannot move there"*, and in the same breath *"even dictation stops working"*.
+It was not the pointer gain, and it was not a clamp in the mapping.
+
+### The helper was working in physical pixels; Electron works in DIP
+
+The pointer helper is a PowerShell process that drives `SetCursorPos`,
+`GetWindowRect` and `SetWindowPos`. Those calls use the coordinate space of
+whatever DPI-awareness context the process is in. Windows 10 1803+ gives a new
+process the context of the thread that created it, and Electron's main process
+is per-monitor DPI-aware. The helper therefore inherited **per-monitor v2** and
+worked in physical pixels, while every number the desktop sent it came from
+`Display.bounds` and `toScreenPoint`, which are **DIP**.
+
+Measured on this machine (125% scaling, 1920×1080 panel):
+
+| query | per-monitor v2 | virtualised (DIP) |
+| --- | --- | --- |
+| primary screen | 1920 × 1080 | 1536 × 864 |
+| ORBIT hwnd 1509544 | 205,195 – 1785,1078 (1580×883) | 164,156 – 1428,862 (1264×706) |
+
+The logged grab of that same window was **1575×878** — the physical rectangle.
+At 125%, `SetCursorPos(1536, 864)` puts the cursor at 80% of the physical
+screen: exactly the top-left 80% × 80% box the user could reach, with the
+right-hand 384 px and bottom 216 px unreachable. Every measured window was 25%
+too large, which also explains the drags that ran too far and the grab refit
+that made ORBIT grow.
+
+`MakeDpiAware()` existed in the helper but was never called. The intended
+invariant ("the helper is DPI-unaware, so its pixels are DIP") was true of the
+source and false of the running process.
+
+### The fix is one call, plus a way to prove it never regresses
+
+`PinVirtualisedSpace()` now runs as the first thing after the helper's C# is
+compiled and before anything touches the cursor: it calls
+`SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE)`, which virtualises
+`SetCursorPos`, `GetCursorPos`, `GetWindowRect`, `SetWindowPos` and absolute
+`SendInput` coordinates together. The process can stay PMv2; the thread does
+the work in DIP.
+
+A new `SP` command answers `SCREEN <w> <h>` from `GetSystemMetrics`. On READY
+the desktop sends it, compares the answer with
+`screen.getPrimaryDisplay().bounds`, and logs either
+`Pointer helper space matches the display.` or an error naming both sizes.
+`coordinate-space.ts` is the belt to that braces: if the two ever differ, every
+coordinate-bearing command (`M`, `P`, `U`, `DD`, `DC`, `G`, `OWN`) is scaled on the way
+out and every rectangle reply (`W`, `BOUNDS`, `TARGET`) on the way back, so the
+cursor still reaches the far edge instead of silently shrinking the desktop.
+
+`tools/probe-dpi-parent.ps1` proves the inheritance path end to end: it puts its
+own thread into PMv2, starts the helper from that thread, asks `SP`, and
+requires the answer to equal the virtualised screen. Current run:
+
+```text
+parent (per-monitor v2) sees: 1920x1080
+helper SP: SCREEN 1536 864
+virtualised space: 1536x864
+PASS (this display is scaled: physical 1920x1080 vs DIP 1536x864, so the pin was doing real work)
+```
+
+`tools/check-helper.ps1` runs it after the protocol checks, so a future change
+that drops the pin fails there rather than in a bug report.
+
+### A held caption/resize mode can no longer swallow the pointer forever
+
+The old "boxed up" episodes that survived a pinch had a second ingredient: the
+in-process caption drag or border resize took the frame stream (`return`, before
+`aimCursor`) and never let go. Every teardown path called `endOwnCaptionDrag()`
+but only some called `endOwnResize()`; a non-finite resize sample could leave
+`ownResize` non-null with no timer to clear it. The result was a cursor that
+never moved again and dictation that never started, because the gesture machine
+was still holding the grab.
+
+`endOwnResize()` is now called everywhere the caption drag is, the resize draw
+refuses a non-finite rectangle and ends the mode, and a 500 ms watchdog ends
+both modes if no pointer frame has arrived for 1.2 s. `gesture.reset` also
+releases the OS button now: a lost hand cannot leave a synthetic button down.
+
+### The freeze now names itself
+
+The 2.6 s stall in the live log happened after a press became a drag, but the
+freeze line only had a duration. `log.ts` gained `markPhase()`: suspect calls
+(`setBounds` for the own window, the resize, `desktopCapturer.getSources` for a
+grab or a window list, press and release) record what the main thread is about
+to do, and the freeze line includes `phase` and `phase_ms`. The next stall will
+say which call blocked instead of inviting another guess.
+
+### An unfocused ORBIT could still send its own caption to Windows
+
+The in-process caption drag only claimed a press when ORBIT was already focused.
+That is the common case while working in ORBIT, but not after clicking another
+app - and the next pinch on ORBIT's top bar was forwarded to Windows, entering
+the same modal move loop the focused path exists to avoid. The visible symptom
+was the old freeze returning exactly after a dictation target had been clicked.
+
+The window under the hand is now asked directly: the helper gained
+`OWN <id> <pid> <x> <y>`, answered as `OWN <id> YES|NO` from
+`WindowFromPoint`/`GetAncestor`/`GetWindowThreadProcessId`. The answer is cached
+for 400 ms (`own-point.ts`) and refreshed by the pointer stream every 200 ms or
+on a real move, so the press itself never waits on a round trip.
+
+Three outcomes, and the difference matters:
+
+* a fresh **YES** (or focus) claims the press for the in-process drag/resize and
+  focuses ORBIT in the same call;
+* a fresh **NO** means another window covers the point, so the press is
+  forwarded to that window;
+* **no answer** is not permission to risk a freeze. That press is dropped and
+  logged once (`Dropped a press on ORBIT's frame before the window under it was
+  known.`) instead of being sent into a modal loop blind.
+
+The denial radius is deliberately tighter than a positive one (8 px vs 24 px):
+a wrong yes drags the wrong window, but a wrong no can freeze the app.
+
+### Dictation was being cancelled before its hold completed
+
+The user cupped at the mouth twice while this was being investigated; the service
+logged `fist near face ... at_mouth=true (cupped at mouth)` and ORBIT logged no
+`Dictation started.` at all.
+
+The cup is a fist held against a moving face, and some frames read as a *pinch*
+instead. `detect_fist` reports `inf` distance on a pinch frame, so the machine's
+`near` test failed, the pinch branch skipped its dropout grace and called
+`_release()` immediately. During the 350 ms approach that cancelled the hold and
+restarted it from zero; with jitter every few frames, the hold could never
+complete. The pinch branch now uses the remembered mouth distance (the same
+`mouth_distance_memory_ms` rule `_release_after_grace` already used) and applies
+the grace to the approach as well as to a running dictation. A pinch frame
+measured genuinely away from the mouth still cancels at once, and a lowered cup
+still ends on the 150 ms gap.
+
+The service now prints one line per `gesture.hold`, `gesture.cancel` and
+`dictation.start|stop`, and `ipc.ts` logs why a start was ignored (iPad owns the
+gesture, hand control off). That makes "the cup was never recognised" and "the
+desktop dropped it" distinguishable in the live log without DEBUG.
+
+### Verified
+
+- `npm run build:main` clean.
+- Desktop tests: 10 files pass, including the new `own-point.test.mjs` (a fresh
+  yes claims, a fresh no denies, both TTLs and both radii fail closed) and
+  `coordinate-space.test.mjs` (1.25× mapping in both directions, optional `G`
+  point, `OWN` round trip, `NONE` targets, broken sizes degrade to no
+  conversion).
+- `python -m pytest services/gestures/tests -q` → **267 passed** (two new: a
+  pinch-shaped frame during the hold does not cancel, one away from the mouth
+  still does).
+- `tools/check-helper.ps1` → parse OK, `READY`, `DQ`, `U`/`TARGET` in DIP,
+  malformed-line recovery, `OWN` positive/negative/malformed/recovery, and the
+  PMv2-parent DPI probe all pass.
+- `tools/probe-cursor-reach.ps1` drives the real cursor to each corner in DIP and
+  reads it back from a physical-pixel thread:
+
+  ```text
+  DIP screen 1536x864, panel 1920x1080
+  top-left      DIP    0,0    -> physical    0,0
+  top-right     DIP 1535,0    -> physical 1919,0
+  bottom-left   DIP    0,863  -> physical    0,1079
+  bottom-right  DIP 1535,863  -> physical 1919,1079
+  PASS: all four DIP corners are reachable on the physical panel
+  ```
+
+- The running app logged `Pointer helper space matches the display.
+  {"width":1536,"height":864}` at 17:27 and again at 17:53 on the `OWN` build,
+  each time with `Gesture service state: running`.
+- Live, on the 17:27 build: pinches on ORBIT's own caption logged `Started
+  dragging ORBIT's own window from its caption.` (17:28) with no freeze line, and
+  the next gesture frames arrived one and two seconds later.
+- Live, on the 17:52 build while the user tested (17:58–17:59): five rapid pinch
+  pairs each became exactly one injected double-click, a left-hand three-finger
+  pinch opened, stepped and closed the window switcher, and presses landed at
+  y=797/799 of 864 DIP — past the old 80% (691 DIP) line. No `freeze` line and
+  no `Dropped a press` line appeared in either session.
+- Live `OWN` against the real desktop, not a synthetic owner: with Edge covering
+  ORBIT, the query at ORBIT's caption answered `NO` for ORBIT's pid and `YES`
+  for Edge's. That is the exact case the old code got wrong — a press there must
+  be forwarded to the covering window, never fed to Windows as a caption press.
+  While ORBIT is focused the press is claimed before the probe is consulted.
+
+Still to feel with the hardware on this build: a full border resize, an
+unfocused caption drag (the `OWN` query is proven; the pinch is not), and a
+dictation cup. The DPI, protocol, own-window and dictation-hold paths are
+proven; those interactions need a hand.
+
+---
+
+## 2026-12-12 — Three regressions: grow-on-grab, click drift, caption resize
+
+Three reports after the size-pin shipped, each traced to a specific line.
+
+### The window still grew — the refit was measured in the wrong units
+
+`pinnedOwnRect` pinned the size at every tick, so the growth had to be entering
+through the grab itself. The live log showed it did:
+
+```text
+{"before":{"width":1260,"height":702},"after":{"width":1276,"height":721}}
+```
+
+The grab rectangle is measured by the PowerShell helper, which is deliberately
+DPI-unaware (`Win32 SetCursorPos` interprets virtualised pixels). Electron's
+`getBounds`/`setBounds` take DIP. On a scaled display those differ by the scale
+factor, so the 220 ms "the grabbed window settled" refit adopted a rectangle a
+few percent larger than the real one, and `pinOwnWindow` then enforced it for
+the whole hold. The window grew at every grab.
+
+The own window now takes its grab rectangle from Electron, and the refit never
+measures or resizes it at all — it only re-reads `own.getBounds()` so the carry
+ring fits. Foreign windows keep the helper's rectangle, which is the same space
+the helper moves them in.
+
+### The cursor moved during ~10% of clicks
+
+`press()` pins the cursor with an `M`, then waits 24 ms of hover before sending
+`D` (the taskbar and the double-click pairing both need that gap). `move()` kept
+being called in that gap and ran `holdWhilePressed`, which *walks* the cursor
+from its current pixel toward the hand one sample at a time. When a sample
+landed in the 24 ms the cursor ended up a few pixels off the press point by the
+time the button went down — rare, because it needs a frame in that window, which
+is exactly the "10% of the time" report.
+
+A press that has not cleared the drag threshold now leaves the cursor *on* the
+press point instead of walking it. Only a hand that clears the threshold makes
+the press a drag, and only then does the cursor follow freely.
+
+### Drag-to-enlarge stopped working
+
+The border branch of `handleOwnFramePress` logged "Ignored a hand press on
+ORBIT's own window frame" and returned `true` for every resize hit. It is
+refused because forwarding the press to Windows enters the modal resize loop on
+the main thread — the same freeze the caption press caused. But refusing was the
+whole implementation, so the border did nothing at all.
+
+`beginOwnResize`/`stepOwnResize` now resize in-process: the pressed edge(s) are
+fixed at the press, the rectangle is computed from the hand's screen point and
+applied with `setBounds` at 60 Hz, clamped to the window's minimum size so a
+pinch near the top or left border cannot invert it. A release or a service stop
+ends it, like the caption drag.
+
+---
+
+## 2026-12-12 — The right-edge fix was a position clamp; the window was *growing*
+
+Reported again after the containment clamp shipped: *"The bug still exists and it
+keeps extending infinitely toward the right. I do not know why."* So the clamp
+was correct and still not enough, which meant the diagnosis in the entry below
+was only half the story.
+
+### Proving it from the log, not assuming
+
+Instrumenting `win.getBounds()` at the grab and on each drag tick showed the
+growth happens in two places, and neither is the position:
+
+```text
+1260x702  -> 1273x717   (one hold, +13px)
+1414x860  -> 1429x872   (next hold, +15px)
+```
+
+Each grab started ~140 px larger than the last, and the window also grew ~14 px
+*inside* a single hold. A correctly clamped origin therefore still produced a
+window whose right edge marched off the display: the size was the writer, not
+the x.
+
+An audit confirmed nothing in this process resizes it — no `setSize`,
+`setContentSize`, `resizeTo`, `setMinimumSize`, no renderer `app-region` drag, no
+`window.resize` handler — and the helper moves foreign windows with
+`SetWindowPos(..., SWP_NOSIZE)`. Whatever re-sizes ORBIT's own window, the only
+reliable defence is to stop asking it to be any size other than the one it had
+when it was picked up.
+
+### The fix
+
+`pinnedOwnRect` in `window-drag-bounds.ts` returns the grab-time rectangle at the
+hand's position, and both own-window paths (`stepWindowDrag` for a fist,
+`drawOwnCaptionDrag` for the caption) now apply it with `setBounds` instead of
+`setPosition`. A held fist can move ORBIT but can never change its width or
+height. A maximised window is un-maximised first, because it cannot take an
+arbitrary rectangle until it is restored, and a non-finite sample returns `null`
+rather than throwing out of the 60 Hz timer.
+
+Foreign windows are untouched: they still use the helper's `SWP_NOSIZE` move.
+
+### Also fixed: the cursor freezing after a sidebar click
+
+Reported as *"whenever I click on the app, especially the left bar, the cursor
+just freezes for a while."* The click that opens Workspace makes the page call
+`refreshSources(false)` on mount. In `requestSources`, an un-cached,
+non-`fresh` request fell through to `captureSources`, and
+`desktopCapturer.getSources` blocks the main thread — the same thread that draws
+the hand cursor — for 380–525 ms. `handIsIdle()` had just become true once the
+click committed, so the guard let it through at exactly that moment.
+
+`requestSources` now only captures inline for an explicit `fresh` ("Refresh
+windows"). Every other caller gets the cache (or an empty list) immediately and
+the capture happens in the background, announced on `orbit:ev-source-list`.
+
+### Verified
+
+* `node test/window-drag-bounds.test.mjs` — the size is re-applied unchanged at
+  every position, non-finite size and position return `null`, whole pixels.
+* Full desktop suite: `window-drag-bounds`, `caption-drag-guard`, `click-hold`,
+  `drag-segment`, `double-click` (10/10), `carry-bounds`, `carry-routing`,
+  `gaze-owner` — all pass.
+* `python -m pytest services/gestures/tests -q` — **265 passed**.
+* `npm run build:main` — clean.
+
+### Not verified
+
+* No hardware run yet. The size pin is proven by test and by construction; that
+  a real fist hold now leaves the window the same size has not been eyeballed.
+
+---
+
+## 2026-12-12 — ORBIT's own window stops escaping to the right
+
+Reported: *"I hold the app with my fist and as I'm holding it, it just extends
+infinitely toward the right ... it only happens on the app window."*
+
+Every other window was fine, and that was the clue. A grabbed foreign window is
+moved by the helper with `SetWindowPos(..., SWP_NOSIZE)`, so only its origin
+changes and Windows keeps the rectangle sane. ORBIT's own window can't use that
+path - a real non-client move enters the modal loop on the main thread and
+freezes the app - so it is moved in-process with `win.setPosition`.
+
+That in-process move had one clamp, and it was the *foreign-window* rule: keep
+72 px visible. For an 800 px app window on a 1536 px screen, that allows the
+left edge to reach `1536 - 72 = 1464`, which parks most of a normal-size window
+past the right edge. For ORBIT's own ~1260 px window it left more than a full
+screen width hanging off the right. The log shows exactly that:
+
+```
+Grabbed a window. {"hwnd":"526264","left":138,"top":57,"right":1398,"bottom":759}
+...
+Grabbed a window. {"hwnd":"526264","left":-166,"top":462,"right":1688,"bottom":1773}
+```
+
+Each grab started from a worse position, and the ring kept re-fitting a larger
+and larger rect. Holding the fist still didn't help: the clamp permitted a
+position that was already mostly off-screen, so the window sat there growing
+past the edge.
+
+### The fix
+
+The clamp now lives in `window-drag-bounds.ts` as a pure function and takes an
+`own` flag:
+
+* **ORBIT's own window** is clamped *fully* inside the display. The right edge
+  is a hard stop, so holding the fist cannot push it further right, and it
+  cannot lose its left edge either.
+* **Foreign windows** keep the old thin-strip rule, unchanged, so parking
+  another app partly off an edge still works.
+* A window larger than the display pins to the top-left instead of inverting
+  the range and jumping to the far corner.
+* Non-finite samples are pinned rather than passed to `setPosition`, which
+  throws and used to poison the drag interval.
+
+The in-process caption drag (`drawOwnCaptionDrag`) had its own inline copy of
+the same clamp and now shares this one, so the two paths cannot drift apart.
+
+### Verified
+
+* `node test/window-drag-bounds.test.mjs` — own-window containment (including
+  the reported hold-right case, an oversized window, and a second display),
+  the foreign thin-strip rule, and non-finite input.
+* `node test/drag-segment.test.mjs`, `caption-drag-guard`, `click-hold`,
+  `double-click` — all pass (10/10 on double-click).
+* `python -m pytest services/gestures/tests -q` — **265 passed**.
+
+### Not verified
+
+* No hardware run. The clamp is proven by arithmetic; the feel of holding
+  ORBIT at the right edge with a real fist has not been checked.
+
+---
+
+## 2026-12-12 — Dictation that does not stop when the user moves
+
+Reported, twice and specifically:
+
+> "Once I start dictating and then I move slightly forward in my chair, it just
+> stops dictating and then it does not recognize it anymore."
+
+> "If I move even a little bit the dictation just stops."
+
+The previous entry treated this as a *depth* problem and gave the depth gate
+hysteresis. Re-reading the live log for the whole hold showed that depth was only
+one of four ways a running cup was being ended, and that every one of them used a
+threshold tuned for *starting* a gesture.
+
+### Four separate leaks
+
+The log around each stop had `at_mouth=true` on both sides, so the cup was not
+actually lost - something between two cup frames ended it:
+
+1. **A relaxed hand.** `pinch, not scroll: ... curls=[0.28 0.27 0.25 0.21]`. The
+   hand relaxes between words and a single frame falls under the shared 0.65 curl
+   gate. A cup that already exists only needs the hand not to have opened:
+   `mouth_hold_curl = 0.30`.
+2. **A sideways drift.** `mouth_max_lateral = 0.72` was a start gate; drifting
+   past it while speaking ended the sentence. A running cup allows
+   `mouth_hold_lateral = 0.90`.
+3. **A pinch-shaped frame.** When the closed fingers read as thumb-to-index for
+   one frame, the pinch branch released the cup instantly. While the hand is
+   still near the mouth that frame now goes through the same dropout grace as a
+   missed cup.
+4. **A hidden face.** The fist at the mouth is what hides the mouth from the face
+   landmarker. The grab-tuned `lost_tracking_grace_ms = 400` treated a lost face
+   as the user leaving. A running cup gets `dictation_tracking_grace_ms = 1200`,
+   but **only while the hand is still visible** - a hand that has gone still
+   resets on 400 ms.
+
+Entry gates are unchanged. A hand resting on the cheek or hugging the lips still
+cannot *start* a cup; it can only keep one alive.
+
+### Stopping still has to be prompt
+
+A blanket long grace would leave the microphone recording for most of a second
+after the hand came down. Instead the long grace is conditional:
+
+* `dictation_gap_ms = 700` applies only while the hand is still near the mouth
+  (`dictation_near_distance = 1.2` face widths, just beyond the 0.95 cup band).
+  A hand seen well away releases on the ordinary 150 ms.
+* Different distance for a *start* (`mouth_gap_ms = 150`) and a *running* cup, so
+  the tuning that made starting snappy is untouched.
+
+The measured distance is `inf` on exactly the frames this grace exists for, so the
+last good reading is remembered for `mouth_distance_memory_ms = 800` and used for
+the near-mouth test. A hidden face is therefore not misread as a lowered hand. The
+memory is cleared in `_release`, so it can never make the *next* cup look near.
+
+### A duplicate start was stopping dictation
+
+`dictation.start` in `ipc.ts` had no already-active guard. Every repeat of the
+gesture re-sent the push-to-talk chord, and because the chord is a *hold*, the
+second press released it: the microphone went quiet mid-sentence while the
+machine still believed it was listening. The log had four `Dictation started.`
+lines for one hold. It now logs and returns if `dictationActive` is already true -
+only the hold's own release ends dictation.
+
+### Verified
+
+`npm run build:main` clean; `caption-drag-guard`, `drag-segment`, `double-click`
+(10/10) and `click-hold` desktop tests pass; `pytest services/gestures/tests -q`
+-> **265 passed**, including five new tests:
+
+* `test_a_running_cup_survives_a_relaxed_fist`
+* `test_a_running_cup_survives_a_sideways_drift`
+* `test_dictation_survives_a_short_landmark_dropout`
+* `test_a_single_pinch_shaped_frame_does_not_end_dictation`
+* `test_lowering_the_hand_still_stops_promptly`
+* `test_dictation_survives_a_lost_face_while_the_hand_is_visible`
+
+Not yet verified on the hardware: a few sentences dictated while shifting in the
+chair, and the cursor reaching every edge after a caption drag.
+
+---
+
+## 2026-12-12 — The invisible box, and dictation that survived the chair
+
+Two reports, and the first one was a crash we had caused ourselves.
+
+### "There is an invisible box around the cursor again"
+
+Reported after dictating, as a return of an old symptom: the cursor would not
+reach the right or the bottom edge. It was not the mapping. The live log had
+
+```
+08:36:40.911Z  Started dragging ORBIT's own window from its caption.
+08:36:41.819Z  ERROR crash: TypeError: Error processing argument at index 0, conversion failure from
+               at drawOwnCaptionDrag (dist/main/ipc.js:1301) / Timeout._onTimeout
+```
+
+`drawOwnCaptionDrag` runs on a 60 Hz interval and calls `win.setPosition`. One
+non-finite number in the interpolated segment threw out of the interval callback.
+The interval was never cleared, so it threw again on every tick; `ownCaptionDrag`
+stayed non-null; and the pointer-frame handler's "a caption drag owns the frame"
+early return kept firing - `stopCursorLoop()` plus `return`, frame after frame.
+The cursor froze wherever it was when the curtain fell. Starting dictation had
+nothing to do with it; the caption pinch just before it is what poisoned the
+loop, and the user only noticed when they tried to move afterwards.
+
+The fix is defensive at both ends. `stepOwnCaptionDrag` refuses to build a
+segment from a non-finite hand sample, and `drawOwnCaptionDrag` refuses to draw a
+segment or a window origin that is not finite, and wraps the whole body so any
+remaining failure **ends the drag** instead of throwing out of the timer. With
+`ownCaptionDrag` cleared, the very next pointer frame takes the normal
+`aimCursor` path, so the cursor cannot stay frozen. Sent coordinates are also no
+longer recorded before the move succeeds, so a rejected move is retried rather
+than being treated as already done.
+
+New test `test/caption-drag-guard.test.mjs` models the draw reduction and pins
+that any NaN/Infinity in the endpoints, clock or duration is detected before it
+reaches `setPosition`.
+
+### Dictation stopped when the user leaned forward
+
+Reported: "once I start dictating and then I move slightly forward in my chair,
+it just stops dictating and then it does not recognize it anymore."
+
+Leaning forward moves the **mouth** towards the camera as well as the hand, so
+the hand's signed depth shrinks even though it did not move relative to the face.
+Live readings for a held cup sat at `-0.14` and `-0.15` face widths, exactly
+straddling the 0.15 entry gate from the previous entry - see
+`08:50:33.356Z distance=0.52 lateral=0.06 depth=-0.14 at_mouth=false`. One frame
+on the wrong side ended the hold, and re-starting needed the 450 ms cup hold plus
+a comfortable margin again.
+
+The depth gate now has hysteresis: **enter at 0.15, exit at 0.08**
+(`mouth_exit_depth`). A cup that is already running (`detect_fist(mouth_active=)`,
+fed from the new `machine.mouth_active`) is judged against the looser exit depth,
+so a chair lean keeps it. A hand that has returned to the face (depth ~0) still
+releases, so a cheek hold is still refused. The service passes the machine's own
+hold state, so this is a hold property, not a pose threshold.
+
+New tests: `test_a_running_cup_survives_a_chair_lean_forward` (0.12 depth refused
+to start, kept while running, 0.05 releases) and
+`test_machine_reports_a_mouth_hold_for_hysteresis`.
+
+Verified: `npm run build:main` clean; `caption-drag-guard`, `drag-segment`,
+`double-click` (10/10) and `click-hold` desktop tests pass; `pytest
+services/gestures/tests -q` -> **259 passed**. Not yet verified on the hardware:
+whether 0.08 is loose enough for a real lean, and whether the caption drag now
+survives live.
+
+---
+
+## 2026-12-12 — Dictation at a comfortable distance
+
+Reported: "I don't have to hug my lips to get the dictation going" - or rather,
+the opposite: the fist had to be pressed against the mouth before dictation
+started.
+
+The cup-at-mouth decision has three gates, and only one of them is depth. A fist
+resting on the cheek is the same distance from the mouth and the same shape as
+one held out to talk into, so it is told apart by depth: the fist centre must
+be at least `front_min_depth` face widths **nearer the camera** than the mouth
+plane. That was 0.10, which meant a hand a few centimetres out - the pose people
+actually hold - fell short, and only one almost touching the lips passed.
+
+Raised to **0.15**. The live measurements that set the other gates put real
+"talking into the palm" holds at 0.2-0.5 face widths in front, so 0.15 is just
+inside the measured range: every real hold still passes, and a hand hugging the
+lips (depth ~0.12) is still refused. A closed fist flat against the mouth
+(depth ~0) is refused by a wide margin.
+
+The fixture face is 0.2 wide, so the new boundary is `z=-0.030` for a plain
+cubit - the new test straddles it at -0.024 (refused) and -0.036 (accepted),
+which is the difference the report was about.
+
+Verified: `pytest services/gestures/tests -q` -> 257 passed. Not yet verified on
+the hardware: whether 0.15 is the comfortable distance in live use, or needs one
+more notch.
+
+---
+
+## 2026-12-12 — Rapid pinches pair up, and ORBIT's own title bar drags
+
+Two reports, and one honest answer about the webcam.
+
+### A second pinch did not become a double-click
+
+The gesture machine held the button down until it saw a frame where the fingers
+were apart. At the hand landmarker's 10-27 fps that window is tiny: by the next
+frame a real second pinch has usually closed again, so the pending release was
+cancelled and both pinches were merged into one long press. That is exactly the
+"click, wait, click again" the report described. The release is now decided from
+the **duration** of the opening and the check runs before the pose branch, so a
+one-frame open followed by a re-close still releases and re-arms its own settle.
+This is not a MediaPipe limit - it is the frame rate of the model plus the hold
+and release costs we chose. When the hand moves, the landmarker runs nearer 27
+fps; it only sits near 10 fps when the hand is still and inference is quiet.
+
+The desktop half already replays the second click at the first click's pixel
+(`DC` inside Windows' own window, `DD` outside it), because Windows requires the
+two button-downs within 4 px and a hand never lands that close twice. The bug
+was upstream of that: the machine never emitted the second press.
+
+### ORBIT's own title bar could not be dragged
+
+A pinch on ORBIT's own caption was dropped outright. Forwarding it as a synthetic
+click enters Windows' modal move loop on Electron's main thread, which froze the
+whole app for the length of the hold - the 8.7 s stall in an earlier log. The fix
+is in-process: a caption press starts an `ownCaptionDrag`, the window is moved
+with `win.setPosition` at 60 Hz between hand samples, and the same click-vs-drag
+settle as the pointer keeps a pinch from nudging the window until the hand really
+moves. Other apps still use the Win32 path. The `own` flag on `windowDrag` does
+the same for a fist grab that happens to land on ORBIT itself.
+
+One more difference showed up immediately: only ORBIT's window left the cursor
+behind. A real caption drag is Windows moving both the window and the pointer;
+`setPosition` moves the window alone. The cursor's offset inside the window is
+recorded at the press and re-applied on every tick, so the pointer stays over
+the same spot on the caption exactly as it does on every other window.
+
+Every safety teardown now clears the caption drag too (service stop/error,
+disarm, restart, gesture reset, system-pointer off), so a drag cannot outlive the
+gesture that started it.
+
+Verified: `npm run build:main` clean; `double-click.test.mjs` 10/10;
+`click-hold.test.mjs` passes; gestures `pytest` 256 passed. Not yet verified on
+the hardware: a live rapid double-pinch and a live caption drag.
+
+---
+
+## 2026-12-11 — The invisible barrier again, and dictation only in front of the mouth
+
+Two reports, one cause each.
+
+### The cursor could not reach the right and bottom edges
+
+`POINTER_GAIN` defines where the screen edges are: the cursor hits x=1.0 when
+the palm is `0.5 / (3.5 * gain)` frame-widths from centre, so **the smaller the
+gain, the wider the hand sweep**. The gain had been walked down to 0.68 to calm
+aiming, which put the edge at ±0.21 frame widths; live use could not cover that
+at the right and bottom, so the cursor stopped short and read as an invisible
+barrier. It is now back to **0.75**, where the edge sits at ±0.19 — the last
+value that shipped and felt right. Nothing else clamps: `toScreenPoint` uses
+`SCREEN_EDGE_INSET = 0`, so the gain is the only reach limit.
+
+The uniformity test's sample points were chosen for 0.68 and lay inside the
+newly reached clamp, making their deltas unequal for the wrong reason. They now
+sample the linear band (0.34–0.58), which is what the test is actually about.
+
+### Dictation fired with the fist on the cheek
+
+The sideways cap (0.72 face widths) cannot separate the two holds on its own: a
+hand turned flat against the cheek sits almost in front of the mouth. What does
+separate them is **depth**. `mouth_offsets` now returns a signed `depth` (fist
+minus mouth, in face widths, negative = nearer the camera), and `at_mouth`
+requires `depth <= -0.10`. A hand held out to dictate reads 0.2-0.5 in front; a
+cheek rest reads about 0. The log line gained `depth=` so this can be tuned from
+real holds rather than guessed.
+
+Verified: 255 pytest tests pass, including a new case that holds the same fist
+at the same lateral offset twice — on the face (silent) and 0.3 face widths in
+front (dictates). Not verified with a real hand; the 0.10 depth margin and the
+0.75 gain both need a live pass.
+
+---
+
+## 2026-12-11 — Gestures keep working while the iPad is connected
+
+With an iPad paired, the pointer froze in bursts, window drags broke up, and the
+carry never completed. Three independent causes, all visible in the log:
+
+1. **The iPad outranked the laptop.** `arbitrateGaze` preferred the tablet's
+   opinion whenever it had one. The iPad sits on a stand and often sees a face
+   all session, so it answered for the laptop: `true`/`null`/`false` flipped
+   about once a second and every flip re-routed the cursor. The laptop's own
+   router is now the authority whenever it has an opinion; the iPad is a witness
+   only while the laptop camera has no face at all, which is the head-turn. The
+   iPad's gaze no longer overwrites `lastPointer.gaze`; the laptop keeps its own
+   `laptopOpinion`.
+
+2. **The carry was dropped on the turn.** `window.release` only kept the carry
+   when the gaze was exactly `tablet`, and `gesture.reset` cleared it whenever
+   the resolved gaze was not `tablet`. The laptop loses the face as the user
+   turns, so both paths could cancel the very transfer they were for. A release
+   or reset now keeps the window in hand while the laptop has no fresh `laptop`
+   opinion and the iPad is not clearly saying the user stayed. The wait is
+   bounded (12 s) and cancelled by a hand-off, a new grab, or a return to the
+   laptop; dropping it also tells the renderer, so the carry card does not
+   linger into the next gesture.
+
+3. **The iPad's open hand was gated on a live gaze.** The receiver returned
+   before reporting the fist when its gaze opinion was not `true`, and the
+   desktop accepted the open only while `tabletGazeFresh() && looking === true`.
+   Both died on the iPad's regular gaze dropouts. The fist transition is now
+   reported before the gaze gate; a closed-then-open hand seen by the iPad
+   completes the carry. A first "open" after ownership starts is still ignored
+   through `tabletSawFist`.
+
+Also:
+
+* The carry overlay is no longer clamped to `display.bounds`; it follows the
+  window exactly, even past the edge. The clamp left the ring behind at
+  `x = -44` for a window at `-1034`, which is the "outline outside the window"
+  report. A new grab also cancels the previous fade-out timer, which used to
+  destroy the new ring a moment after it appeared.
+* A grab clamps the drag against the display of the *grabbed* window, not
+  ORBIT's.
+* `resolveGrabSource` no longer falls back to "the first bright window". When the
+  grabbed handle is not enumerable it refuses to guess (or uses the single
+  unambiguous candidate) instead of sending `hwnd 329546` as `window:394942:0`
+  "Task Switching".
+
+Verified: typecheck, full build, 240 pytest, 441 gesture checks, 22 pairing tests,
+and the desktop checks (carry routing, carry bounds, gaze arbitration, click-hold,
+drag segment) pass. Not verified: the loop on hardware.
+
+---
+
 ## 2026-12-11 — Caption presses handled in-process
 
 A hand pinch on ORBIT's own title bar or resize border used to be forwarded to
@@ -7767,3 +9024,362 @@ budget. Next lever if more fps is wanted: run the detector on a 480x360 copy of 
 frame (landmarks are normalised, so nothing downstream changes) - measured cost at
 that size is the thing to confirm before adopting it.
 
+
+---
+
+## 2026-12-11 — A double-click you can actually make, and dictation that works
+
+Reported together: "to double click you need to pinch then widen a lot and THEN
+pinch again", "there is a brief freeze on the cursor when I try to double click",
+and "when I bring my right fist next to my mouth it should turn on dictation".
+
+### The second pinch needed the fingers opened wide
+
+`detect_pointer` released a pinch at 0.68 hand-widths and pressed again at 0.50.
+An open hand measures ~1.03 and a pinched one ~0.45, so 0.68 is a third of the way
+to open: a rapid re-pinch never crossed it, no `pointer.release` was emitted, and
+the second pinch was the same press. Widening properly was the only way to make
+the pair.
+
+The release is now **0.60**, close enough to the 0.50 press gate to be made with a
+quick squeeze. To keep that from turning a noisy pinch into a stream of clicks, a
+release must now *persist* for **40 ms** (`pinch_release_ms`): one re-segmented
+thumb frame is not a release, a deliberate opening is. The desktop still injects
+the pair itself (`DD`), so the 4 px Windows rectangle is not the issue and its
+`SNAP_DRIFT_PX` accuracy is untouched.
+
+### The freeze on the cursor
+
+It was `OrbitMouse.DoubleClickAt`, which runs synchronously in the helper's stdin
+loop: 25 ms hover wait + 30 + 55 + 30 + 30 ms, about 200 ms during which no `M`
+line was read and the cursor was pinned on the pair point. The samples the app had
+already sent were then applied all at once.
+
+The pair is written in **85 ms** now (25 ms per press, 35 ms between); the hover
+wait is skipped because the point is where the first, physical click just landed -
+hover is not something the shell still has to learn. Moves sent during the pair are
+*dropped* by a `moveHoldUntil` window (85 ms + 30 ms to drain the pipe) rather than
+queued, so the freeze no longer ends in a burst of stale positions. The cursor is
+pinned for about 115 ms, a little over half of what it was.
+
+### Dictation
+
+Three separate reasons it never fired, or never stopped:
+
+- **0.75 face widths was too tight.** That is the distance to a fist pressed
+  against the mouth; one held *next to* it measures ~0.9 and fell into the dead
+  zone before the grab band at 1.15. The cup band is **0.95** now, and the hold is
+  **450 ms** instead of 600.
+- **One missed frame reset the hold.** The fist is against the face, so MediaPipe
+  loses one or the other for a frame or two exactly then; every dropout emitted
+  `gesture.cancel` and restarted the hold, so `dictation.start` never arrived. A
+  cup now survives **150 ms** of missing `at_mouth` frames (`mouth_gap_ms`).
+- **The microphone was never switched off when tracking was lost.** The reset path
+  emitted `gesture.reset` - which the desktop handles for drags and carries, not
+  for dictation - and cleared the hold without a `dictation.stop`, so lowering the
+  hand quickly left Windows voice typing recording with nothing holding it on. The
+  reset now ends dictation explicitly.
+
+And on the desktop side, Win+H was toggled off unconditionally when the cup
+ended, whether or not this process had toggled it on. A cup refused at the start
+(the window switcher was open, the tablet owned the pointer) therefore switched
+Windows voice typing **on** as the hand came down, and nothing was left to switch
+it off. `dictationActive` now tracks what we started: a stop only toggles when we
+started one, and it is honoured regardless of gaze ownership or the hand-control
+preference, because a stuck microphone is the failure that cannot be taken back.
+A `gesture.reset` ends it too.
+
+Writing the gap grace exposed a fourth: `update` moved the phase to ARMED on the
+first missed frame even though the hold was still inside its grace, so the eventual
+release no longer believed it had been listening and emitted nothing. The phase is
+only cleared once no hold is active.
+
+### Verification
+
+- `pytest services/gestures/tests`: **248 passed** (up from 242). New checks cover
+  the quick second pinch pressing twice inside the double-click window, one open
+  frame not releasing, the 0.60 release gap, a fist next to the mouth, a dropout
+  during the hold, and tracking loss ending dictation.
+- `npm run typecheck`: clean.
+- `tools/check-helper.ps1`: parse OK, the embedded C# compiles, `DQ` and `U`
+  answer.
+- Not run: `test/double-click-press.test.mjs` cannot import the built main bundle
+  here (`log.js` imports Electron), which is unchanged by this pass.
+
+## 2026-12-11 — Sensible cursor speed, double-clicks that land, dictation that answers and stops
+
+Three things reported after the last pass, and the pill for each was in a
+different layer.
+
+**The cursor was too fast.** `POINTER_GAIN` 0.65 → 0.60, the master multiplier
+over both position gains. It stops there because the existing reachability test
+is right: a ±0.25-of-frame hand sweep has to span the screen, and 0.50 put the
+corners beyond a comfortable sweep. Reachability is the contract, so the cut is
+only as deep as that allows.
+
+**Double-clicking a file in Explorer did nothing.** The injected pair is written
+at one pixel, so the only way it can miss is the *time* window. It was 430 ms
+(`GetDoubleClickTime()` 500 minus a 70 ms latency reserve), and at the 10-27 fps
+the landmarker actually runs, a real double pinch spends its pinch settle, hold,
+40 ms release debounce and second settle — about 400 ms — before the second press
+is even reported. Genuine pairs kept falling outside. The reserve is now 15 ms:
+the injection skips the hover wait and the first real down is stamped ~25-50 ms
+after its press call, so almost the whole Windows window is usable and the pair
+still arrives in time.
+
+**Dictation was slow to start, slow to stop, and only sometimes accurate.** Two
+bugs, one of them embarrassing:
+
+- `serve.py` built the machine with `hold_ms=600`, overriding `GestureConfig`.
+  Every shortening of the cup hold in the machine was dead on arrival. The
+  override is gone (only the runtime values that genuinely differ remain), and
+  the hold is now **350 ms**.
+- A hand lowered from the mouth sweeps through the grab band (1.15-3.5 face
+  widths). That branch called `_update_grab`, which nulled `_mouth_since` without
+  releasing it — so no `dictation.stop` was emitted and Windows voice typing kept
+  recording until tracking was lost outright. The same silent clear happened in
+  the pinch branch, which is the shape the fingers make on the frame the hand
+  actually leaves the mouth. Both now release the cup properly.
+- Dictation used the shared 1.5 s cooldown, so the next cup within a second and a
+  half was ignored. It gets its own **400 ms** cooldown; the 350 ms hold is what
+  keeps a passing hand from firing it.
+
+### Verification
+
+- `pytest services/gestures/tests`: **251 passed** (up from 248). New checks cover
+  a hand lowered through the grab band ending dictation without grabbing, a
+  pinched release frame ending it, and a second cup firing inside the grab
+  cooldown.
+- `npm run build:main -w @orbit/desktop` + `node --test test/double-click.test.mjs`:
+  build clean, **9 passed**.
+- Not verified: the *feel* of 0.60 or the new dictation timings on a live camera.
+
+## 2026-12-11 — Double-clicks that a hand can actually make
+
+"Double clicks still don't work. Only if I spam [the pinch] it clicks after ten
+times of spamming." The app's own log said the same thing, and it said where:
+
+    18:03:56.224 Pointer press  18:03:56.767 press  18:03:57.486 press
+    18:03:58.144 press  18:03:58.863 press  18:03:59.231 press -> pair
+
+The injected pair had worked since the last pass (`tools/probe-doubleclick.ps1`:
+`DD` produces a real `WM_LBUTTONDBLCLK`; two physical clicks 7 px apart do not).
+What was rejecting the user's pinches was the *gate* in front of it. A pair was
+only formed inside `GetDoubleClickTime()` - 485 ms measured from the first
+button-down - but a hand-click is not a mouse-click: each pinch settles (30 ms),
+is held long enough to be a click (~200 ms) and is released (40 ms debounce)
+before the next one can begin. Measured on this laptop, real double pinches land
+**543, 658 and 719 ms** apart. The only way to get inside 485 ms was to pinch
+faster than a hand can, which is exactly what "spamming it" was.
+
+Two changes:
+
+1. **Intent window.** `PAIR_INTENT_MS` (1.2 s) is now what decides whether two
+   pinches are one double-click attempt. The radius still decides whether they
+   were aimed at the same thing - that was always the real question, and the
+   time limit only had to separate one attempt from a later, deliberate click.
+2. **Match the injection to the clock.** Inside Windows' own window the first
+   real down still counts, so only the second click needs writing: the new
+   `DC` command presses at the first click's exact pixel and Windows pairs it
+   itself, giving two clicks. A whole pair there (`DD`) is a *third* down - a
+   triple-click, which is what the probe shows (`DOWN UP DBLCLK UP DOWN UP`).
+   Beyond the window that down no longer counts, so `DD` is used and the pair is
+   self-contained. Both verified against a real window:
+
+       click, then DC inside 500 ms   DOUBLE-CLICK  [DOWN UP DBLCLK UP]
+       click, then DC after 500 ms    NOT           [DOWN UP DOWN UP]
+       click, then DD after 500 ms    DOUBLE-CLICK  [DOWN UP DOWN UP DBLCLK UP]
+
+A completed pair also forgets its point now, so a third pinch starts a fresh
+click instead of injecting another pair a moment later.
+
+Verification: `tools/probe-doubleclick.ps1` (output above, real Windows window),
+`node --test packages/desktop/test/` **23 passed**, `npm run typecheck` clean.
+`test/double-click-press.test.mjs` had never actually run (it imported
+`electron`), so its harness is fixed too (the `supported` getter cannot be
+assigned, and two assertions compared against a point 45 px away that the radius
+correctly rejects); it now runs with a stubbed `electron` and 8/8 pass.
+Not verified: the live feel on a camera.
+
+## 2026-12-11 — Reachable edges, and dictation through the app the user actually runs
+
+**The cursor could not reach the bottom or the right of the screen.** The mapping
+was linear, so a screen edge always sat the same distance from the frame centre
+(~0.24 frame widths at `POINTER_GAIN` 0.60) regardless of how the camera was
+aimed. Near the bottom-right of a webcam frame the hand runs out of room before
+the cursor runs out of screen, which is exactly where the user's arm already is.
+
+Raising the gain again would fix the reach and undo the "too twitchy" fix from
+the previous pass. Instead `pointer_position` now adds a cubic edge term
+(`POINTER_EDGE_GAIN`, 110 screen-fractions per frame-fraction cubed) on top of
+the linear one. A 5% hand move near the centre is unchanged within a couple of
+percent of screen, while a ±0.13 sweep - down from ±0.24 - reaches every edge.
+The term is independent of the master gain, so trimming sensitivity can no
+longer make a corner unreachable.
+
+**Dictation now drives Hex, not Windows voice typing.** The gesture used to tap
+Win+H, a toggle: on to start, on again to stop. The user's dictation app (Hex,
+`dictation_hotkey` = Ctrl+Space, `shortcut_mode: "hold"`) records while the
+chord is *held*, so the desktop now presses Ctrl+Space on `dictation.start` and
+releases Space then Ctrl on `dictation.stop`. There is no toggle to wait for,
+which is why release is immediate.
+
+The keys are held, so every path that can lose the service has to release them:
+the helper now sends the key-up pair when its input closes, and the desktop ends
+an active dictation when the gesture service stops or resets. A stuck Ctrl with
+the microphone still live is the failure mode that replacing a tap with a hold
+introduces, and it is handled at both ends.
+
+### Verification
+
+- `pytest services/gestures/tests`: **252 passed** (new: a ±0.13 sweep reaches
+  both horizontal edges, the wider sweep still does, and a 5% centre move stays
+  in its old 9-14% band).
+- `tools/check-helper.ps1`: parse OK, C# compiles, `DQ`/`U` answer, clean stderr.
+- Ran the extracted helper against the real system: `DS` leaves Ctrl down, `DE`
+  releases it, helper exits clean with empty stderr.
+- End to end against Hex itself: `DS`, 1.6 s, `DE` produced
+  `audio_ms=2093` in `%LOCALAPPDATA%/hex/logs/process.log` - the app opened the
+  microphone on the chord and stopped recording on release.
+- `npm run typecheck` clean; `node --test packages/desktop/test/` **23 passed**
+  (with the stubbed `electron`).
+- Not verified live: the feel of the new edge curve on a real camera, and the
+  dictation gesture end to end through ORBIT (the keys were verified, not the
+  cup).
+
+## 2026-12-11 — One cursor speed everywhere, and dictation that needs the mouth
+
+**The cursor was at different sensitivities in different places.** That was the
+cubic edge term added in the previous pass: it was there to make the corners
+reachable at 0.60, and it did, by steepening the response as the hand moved away
+from the centre. A position device cannot work that way - aiming never becomes
+muscle memory if the same hand movement means 10% of the screen in the middle and
+20% at the edge.
+
+The term is gone. `pointer_position` is linear again, with one master gain, and
+`POINTER_GAIN` is **0.68** - "keep a medium sensitivity", between 0.60 (too slow
+to reach the edges) and 0.75 (too twitchy to land on a target). A 5% hand move
+is 11.9% of the screen from corner to corner, the edge is at a +-0.21 sweep, and
+`test_the_cursor_moves_the_same_amount_everywhere` asserts that equal hand steps
+at the centre, to the left and to the right produce equal cursor steps.
+
+**Dictation started with the fist on the cheek.** The cup test was a radial
+distance from the mouth (0.95 face widths) with no sideways limit at all. A fist
+resting on the cheek is the same distance from the mouth (measured 0.93 against
+0.80 at the mouth) and the same closed shape - only its sideways offset differs,
+at half a face width against 0.3 or less in front of the mouth. That is why the
+two were indistinguishable.
+
+`detect_fist` now also requires the fist to be within **0.42 face widths to the
+side** of the mouth (`mouth_max_lateral`). A fist slightly beside the mouth still
+dictates; one parked on the cheek does nothing at all, and does not grab the
+focused window either (it lands in the dead zone before the grab band).
+
+### Verification
+
+- `pytest services/gestures/tests`: **254 passed**. New checks: equal hand steps
+  move the cursor equally at three points across the screen (and vertically,
+  allowing for the 3.8/3.5 axis ratio), the medium-gain aiming band is 10-15% of
+  the screen per 5% hand move, a fist slightly beside the mouth still starts a
+  cup, and a fist on the cheek neither dictates nor grabs.
+- Not verified live: the feel of 0.68 on a camera, and where the user's own cheek
+  and mouth holds measure. The lateral limit is the one number to tune if the
+  cup still fires on the cheek or stops firing beside the mouth.
+
+## 2026-12-11 — A fist at the mouth dictates again, and a click stops pushing the cursor
+
+Reported: "the dictation completely does not work ... when I put it next to my
+mouth it doesn't work, when I put it next to my cheek it does not work." The
+previous entry had just added a 0.42 face-width sideways cap to stop the cheek
+hold, so the cheek going quiet was the fix; the mouth going quiet was a
+regression. `fist_centre` is the middle of the knuckle line, and a fist brought
+to the mouth is held with the knuckles *beside* the lips, not on them, so the
+real gesture sat past 0.42 and was refused. The cap is now **0.55**, which still
+leaves a cheek rest (measured at ~0.75 in the fixtures) well outside.
+
+The number is no longer a guess. While a closed fist is near the face the
+service prints, once a second, `fist near face: distance=… lateral=…
+at_mouth=…` (`MOUTH_DIAG_FACE_WIDTHS`, `mouth_offsets`). One log line from a
+mouth hold and one from a cheek hold is all it takes to set the cap from real
+numbers. `detect_fist` decides on exactly those two values, so what is printed is
+what was judged. The desktop now also logs `Dictation started` / `Dictation
+stopped` when it holds the push-to-talk chord, so "nothing happened" can be told
+apart from "the cup was never recognised".
+
+Reported, the same session: "whenever I double click the cursor moves slightly to
+the right ... it's tracking my hand, right?" It is the knuckle midpoint, not a
+fingertip. But closing the fingers shifts where the palm reads by 10-15 px, the
+click clamp holds the cursor on the press point while the button is down, and the
+release then handed the cursor back to the hand - a small step sideways on every
+click, and the same step again after an injected double-click, which pins the
+cursor on the pair point for the whole pair.
+
+`SystemPointer` now absorbs that difference (`ClickDrift`, `absorbClickDrift`,
+`applyClickDrift`): the click point wins, the cursor stays on it, and the offset
+is faded out over the next 32 px of hand movement (after an 8 px dead band) or
+dropped at the next press - so it can never accumulate into a permanent
+sideways bias.
+
+### Verification
+
+- `pytest services/gestures/tests`: **254 passed**. The mouth test now also
+  asserts that a fist whose knuckles sit half a face width to the side - the
+  natural hold that 0.42 rejected - still starts a cup, while the cheek case
+  still dictates nothing and grabs nothing.
+- `node test/click-hold.test.mjs`: all assertions passed, including the new
+  click-drift cases (11 px absorbed, jitter passed through, offset released after
+  a real sweep, NaN and no-point inputs ignored).
+- Desktop suite with the electron stub: **23 passed**. `tsc` build: clean.
+- Not verified live: the user's own mouth and cheek measurements. The
+  `fist near face:` line is what will settle the cap if 0.55 is still wrong, and
+  the feel of the click fix needs a camera.
+
+## 2026-12-11 — Dictation without touching, and a carry ring that fits the window
+
+Reported: "for the dictation to work, my hand should literally be touching my
+lips ... it can be slightly away, one centimeter away, that's fine."
+
+The new `fist near face:` line answered it in one session. Every hold they tried
+came back with distance ≈ lateral, so the sideways cap was the only gate doing
+any work:
+
+    0.02 - 0.39   touching the lips            dictation
+    0.55 - 0.70   "a centimetre away"          refused by the 0.55 cap
+    0.78 - 0.92   resting on the cheek         must stay silent
+
+So `mouth_max_lateral` goes 0.55 -> **0.72**: every hold the user calls "next to
+the mouth" now starts a cup, and every hold they call "on the cheek" still does
+nothing. Both previous numbers (0.42, 0.55) were guesses; this one is the middle
+of a measured gap. Pulling the fist back from the lips swings the knuckle
+midpoint sideways, which is why a radial limit never expressed "one centimetre
+away" - the distance barely changed, the offset did.
+
+Also reported: "when I drag windows using my right fist, the box does not drop
+properly around the window. It's way off."
+
+The ring is placed and sized from the rectangle the helper measures *at the
+moment of the grab*, and the grab is also the moment a maximised window is
+restored. On this machine every window opens maximised, and a restored window
+lays itself out a frame later than `ShowWindow` returns - so the rectangle could
+still describe the maximised window while the one on screen was already restored.
+The ring was then a box around a size the window no longer had, and the drag
+clamp used the same stale width and height.
+
+Two fixes: the helper now waits one frame (`RESTORE_SETTLE_MS`, 45 ms) after
+restoring before it measures, and the drag re-measures the window 220 ms after
+the grab and re-fits the ring (and the drag geometry) if it settled to a
+different rectangle, logging both rectangles when it did. The re-measure is
+skipped when the rect already matches, so the ordinary case costs one bounds
+query and changes nothing.
+
+### Verification
+
+- `pytest services/gestures/tests`: **254 passed**, including a new fixture for
+  the 0.70 hold the log measured, while the cheek fixture (0.75 to the side) is
+  still refused.
+- `tools/carry-preview.mjs`: overlay `ALIGNED` on the mock window, hold / aim /
+  sent states correct.
+- Helper re-extracted: `parse: OK`, `READY`, `DQ` and `U` answered, stderr clean.
+- Desktop suite with the electron stub: **23 passed**. Main `tsc`: clean.
+- Not verified live: the ring on a real maximised window (the mock is a plain
+  window), and the new dictation cap against the user's actual holds.

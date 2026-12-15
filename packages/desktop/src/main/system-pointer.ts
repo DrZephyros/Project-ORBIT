@@ -7,15 +7,41 @@
  * life of the app: spawning PowerShell per frame would cost ~1 s and make the
  * cursor unusable.
  *
- * Everything here is deliberately dumb: the caller supplies physical screen
- * pixels. DPI and display selection stay in the Electron main process, where
- * `screen.dipToScreenPoint` knows the real layout.
+ * Everything here is deliberately dumb: the caller supplies DIP coordinates,
+ * the same space as Electron's `Display.bounds`. The helper itself is pinned to
+ * the virtualised (DPI-unaware) space before it touches the cursor, so those
+ * numbers are what user32 sees; `coordinate-space.ts` is the belt-and-braces
+ * conversion if a helper ever reports a different space. Display selection
+ * stays in the Electron main process.
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdirSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { holdWhilePressed } from './click-hold.js';
+import {
+  applyClickDrift,
+  absorbClickDrift,
+  type ClickDrift,
+} from './click-hold.js';
+import {
+  parseScreenReply,
+  scaleIncoming,
+  scaleOutgoing,
+  spaceScale,
+  UNIT_SCALE,
+  type SpaceScale,
+} from './coordinate-space.js';
+import {
+  DEFAULT_DOUBLE_CLICK,
+  type DoubleClickRules,
+  PAIR_LOOKAHEAD_MS,
+  pairWindowMs,
+  isSecondClick,
+  parseDoubleClick,
+  snapRadiusPx,
+  targetExtentFromWindow,
+  windowsPairsItself,
+} from './double-click.js';
 import { log } from './log.js';
 
 /**
@@ -54,6 +80,14 @@ public static class OrbitMouse {
     public int Right;
     public int Bottom;
     public bool Zoomed;
+    /**
+     * The window is in an application-drawn fullscreen and would not leave it.
+     *
+     * Distinct from a failed find: the grab did pick a window, but no drag can
+     * be started without drawing a carry ring around a window that will not
+     * move. The caller answers with a clear failure instead.
+     */
+    public bool Fullscreen;
   }
 
   [DllImport("user32.dll", SetLastError = true)]
@@ -93,6 +127,15 @@ public static class OrbitMouse {
   [DllImport("user32.dll")]
   public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
+  // The double-click rules as Windows itself holds them: the pair time in
+  // milliseconds and SM_CXDOUBLECLK, the width of the rectangle both clicks must
+  // fall in. Read rather than assumed, because both are per-user settings.
+  [DllImport("user32.dll")]
+  public static extern uint GetDoubleClickTime();
+
+  [DllImport("user32.dll")]
+  public static extern int GetSystemMetrics(int nIndex);
+
   [DllImport("user32.dll")]
   public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
@@ -101,6 +144,23 @@ public static class OrbitMouse {
 
   [DllImport("user32.dll")]
   public static extern bool IsZoomed(IntPtr hWnd);
+
+  [DllImport("user32.dll")]
+  public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+  [DllImport("user32.dll")]
+  public static extern IntPtr MonitorFromWindow(IntPtr hWnd, uint dwFlags);
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct MONITORINFO {
+    public int cbSize;
+    public RECT rcMonitor;
+    public RECT rcWork;
+    public uint dwFlags;
+  }
+
+  [DllImport("user32.dll")]
+  public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
 
   [DllImport("user32.dll")]
   public static extern bool IsIconic(IntPtr hWnd);
@@ -156,13 +216,28 @@ public static class OrbitMouse {
   public const byte VK_CONTROL = 0x11;
   public const byte VK_LEFT = 0x25;
   public const byte VK_RIGHT = 0x27;
-  public const byte VK_H = 0x48;
+  public const byte VK_SPACE = 0x20;
   public const byte VK_V = 0x56;
   public const byte VK_A = 0x41;
   public const uint SWP_NOSIZE = 0x0001;
   public const uint SWP_NOZORDER = 0x0004;
   public const uint SWP_NOACTIVATE = 0x0010;
+  // Posts the move to the target's thread instead of waiting for it. Without it
+  // SetWindowPos blocks until the window handles the move, so a slow or busy
+  // window (or one mid-minimize) stalls this serial loop and every command
+  // queued behind it: the drag stutters, and minimize/maximize lag.
+  public const uint SWP_ASYNCWINDOWPOS = 0x4000;
   public const int SW_RESTORE = 9;
+  /** One frame plus a little, for a window to finish laying itself out. */
+  public const int RESTORE_SETTLE_MS = 45;
+
+  public const int GWL_STYLE = -16;
+  public const int WS_CAPTION = 0x00C00000;
+  public const uint MONITOR_DEFAULTTONEAREST = 2;
+  /** How often a fullscreen window is re-checked after being asked to leave. */
+  public const int FULLSCREEN_POLL_MS = 40;
+  /** How long to wait for an app to leave fullscreen before failing the grab. */
+  public const int FULLSCREEN_WAIT_MS = 320;
 
   /**
    * Switch virtual desktop, exactly like the four-finger trackpad swipe.
@@ -236,15 +311,17 @@ public static class OrbitMouse {
   }
 
   /**
-   * Toggle Windows voice typing, the same thing Win+H does.
+   * Push-to-talk for the dictation app the user runs, as Ctrl+Space.
    *
-   * Dictation used to be a gesture with nothing behind it: the service emitted
-   * dictation.start and the desktop passed it to the renderer, which ignored
-   * it. Tapping Win+H is the honest implementation — it uses the dictation
-   * engine Windows already has, including its own microphone and language
-   * settings, instead of inventing a second one.
+   * Dictation used to tap Win+H and let Windows voice typing own the
+   * microphone. The user runs their own dictation app, whose push-to-talk key is
+   * Ctrl+Space, so the gesture has to *hold* the keys for as long as the cup is
+   * held: the app records while the shortcut is down and stops the moment it is
+   * released. That is also what makes release immediate - there is no toggle to
+   * wait on.
    *
-   * The key is tapped rather than held so it cannot stick.
+   * The keys are always released in the opposite order they were pressed, Ctrl
+   * last, so a stopped dictation can never leave a modifier stuck down.
    */
   /**
    * True when a control that accepts typing currently has keyboard focus.
@@ -288,14 +365,16 @@ public static class OrbitMouse {
     }
   }
 
-  public static void Dictation() {
-    keybd_event(VK_LWIN, 0, 0, UIntPtr.Zero);
-    try {
-      keybd_event(VK_H, 0, 0, UIntPtr.Zero);
-      keybd_event(VK_H, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-    } finally {
-      keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-    }
+  /** Ctrl+Space down: the dictation app starts recording while it is held. */
+  public static void DictationDown() {
+    keybd_event(VK_CONTROL, 0, 0, UIntPtr.Zero);
+    keybd_event(VK_SPACE, 0, 0, UIntPtr.Zero);
+  }
+
+  /** Release Space, then Ctrl: the dictation app stops on the key-up. */
+  public static void DictationUp() {
+    keybd_event(VK_SPACE, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+    keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
   }
 
   /**
@@ -458,20 +537,36 @@ public static class OrbitMouse {
   public const byte VK_DELETE = 0x2E;
   public const byte VK_SHIFT = 0x10;
 
-  // Deliberately NOT made DPI-aware.
-  //
-  // A DPI-unaware process accepts and reports cursor coordinates in the
-  // virtualised logical space (1536x864 on a 1920x1080 display at 125%).
-  // Electron's Display.bounds is in exactly that space, so the coordinates we
-  // compute need no conversion and agree 1:1 with SetCursorPos and
-  // GetWindowRect/SetWindowPos in this same helper.
-  //
-  // Calling SetThreadDpiAwarenessContext here was the bug: it succeeds, but then
-  // the same numbers are interpreted as *physical* pixels, so every click landed
-  // 1.25x further right and down than intended — usually off-screen, where it
-  // clicked nothing. See toScreenPoint in ipc.ts for the matching half.
-  public static bool MakeDpiAware() {
-    return SetThreadDpiAwarenessContext(new IntPtr(-4)) != IntPtr.Zero;
+  /**
+   * Pin this thread to the DPI-unaware (virtualised) coordinate space.
+   *
+   * This is what makes the helper agree with Electron, and it is not optional.
+   *
+   * Windows 10 1803+ gives a newly created process the DPI awareness context of
+   * the thread that spawned it. ORBIT's main process is per-monitor DPI-aware,
+   * so powershell.exe inherited that no matter what this file said, and every
+   * call here worked in *physical* pixels (1920x1080) while the desktop mapped
+   * the hand onto Display.bounds, which is 1536x864 of DIP. At 125% scaling
+   * SetCursorPos(1536, 864) is 80% across the physical screen, so the cursor
+   * could never reach the right-hand 384 px or the bottom 216 px: the reported
+   * "bottom part and the right side are boxed up, it cannot move there". The
+   * same mismatch made every measured window look 25% too large.
+   *
+   * DPI_AWARENESS_CONTEXT_UNAWARE is -1. Applied to a thread (not the process)
+   * it is allowed even from a per-monitor-v2 process, and it virtualises
+   * SetCursorPos, GetCursorPos, GetWindowRect, SetWindowPos and the absolute
+   * SendInput coordinates all at once.
+   *
+   * Returns the screen size this thread now sees, so the desktop can prove the
+   * two spaces agree instead of discovering it from a bug report.
+   */
+  public static string PinVirtualisedSpace() {
+    try {
+      SetThreadDpiAwarenessContext(new IntPtr(-1));
+    } catch {
+      // Older than 10 1607: nothing to pin and nothing to report.
+    }
+    return GetSystemMetrics(0).ToString() + " " + GetSystemMetrics(1).ToString();
   }
 
   // When the pointer last *changed* position, so the press below can tell a fresh
@@ -481,7 +576,19 @@ public static class OrbitMouse {
   static int lastMoveX = -1;
   static int lastMoveY = -1;
 
+  /** Cursor moves are ignored until this tick; set by DoubleClickAt. */
+  static int moveHoldUntil = 0;
+
   public static void Move(int x, int y) {
+    // An injected pair owns the cursor while it is being written; see
+    // DoubleClickAt.
+    //
+    // The samples the desktop sent during the injection are dropped here rather
+    // than applied afterwards. Replaying them at the end of the pair moved the
+    // cursor along a path the hand had already travelled, all at once - the
+    // visible jump after the freeze. Dropping them leaves the cursor on the pair
+    // point until the next fresh sample arrives.
+    if (Environment.TickCount < moveHoldUntil) return;
     SetCursorPos(x, y);
     if (x != lastMoveX || y != lastMoveY) {
       lastMoveX = x;
@@ -518,11 +625,172 @@ public static class OrbitMouse {
     if (Environment.TickCount - lastMoveTicks < 200) {
       System.Threading.Thread.Sleep(25);
     }
+    // The button must go down on the pixel the app asked for.
+    //
+    // Reported: "in some places the clicks don't register." The cursor is
+    // positioned by the M line and the press follows 25-50 ms later (the hover
+    // wait here plus the one in the desktop). In that gap the physical mouse, a
+    // stray sample, or another process can move the pointer, and the press then
+    // lands wherever it was left. Re-asserting the last requested position
+    // immediately before the down makes M+D atomic from the target's point of
+    // view, so a press can never miss the control the hand aimed at.
+    if (lastMoveX >= 0) SetCursorPos(lastMoveX, lastMoveY);
     mouse_event(LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
   }
 
   public static void Up() {
     mouse_event(LEFTUP, 0, 0, 0, UIntPtr.Zero);
+  }
+
+  /**
+   * The system's own double-click rules, so a hand-made pair is written to match
+   * them instead of to a guessed 500 ms / 4 px.
+   */
+  public static uint DoubleClickTime() {
+    return GetDoubleClickTime();
+  }
+
+  /** SM_CXDOUBLECLK, the width of the double-click rectangle. */
+  public static int DoubleClickWidth() {
+    return GetSystemMetrics(36);
+  }
+
+  /**
+   * A double-click, injected so that Windows pairs it itself.
+   *
+   * This is the whole fix for "double-clicking a file only single-clicks".
+   *
+   * Windows pairs two clicks only when the second *down* is within
+   * GetDoubleClickTime() and SM_CXDOUBLECLK of the first down. Both are tiny - 4 px
+   * on a stock system - and a hand cannot hit a 4 px rectangle twice: measured
+   * pairs land 7-25 px apart. Moving the cursor onto the first point and clicking
+   * there does not help either, because pairing is measured against where the
+   * previous *down* happened, not where the cursor is when the second one lands.
+   *
+   * So the pair is written down at one point: this lifts the button if it is not
+   * already up, puts the cursor exactly back on the point (the same pixel as the
+   * pixel, as the previous real click), and sends both halves of the pair from
+   * here. Windows then makes its own decision with its own constants, and the
+   * file opens on the first double pinch instead of after a few.
+   *
+   * The caller's first physical click has already happened at this point; this
+   * supplies only the second. Because the two downs are now identical, it is
+   * immune to hand drift entirely, which is why no radius guessing is needed.
+   */
+  public static void DoubleClickAt(int x, int y) {
+    // Pin the cursor for the whole pair, plus a moment to drain the pipe.
+    //
+    // The second down must land within SM_CXDOUBLECLK (4 px) of the first, so
+    // the interpolator's samples cannot be allowed to move the cursor between
+    // the halves. They are dropped by Move rather than queued, which is what
+    // keeps the freeze from ending in a burst of stale positions. The 30 ms on
+    // top is only enough to read and drop the lines that were already waiting,
+    // so the cursor resumes following the hand as soon as the pair is written.
+    moveHoldUntil = Environment.TickCount + DOUBLE_CLICK_HOLD_MS * 2 + DOUBLE_CLICK_GAP_MS + 30;
+    SetCursorPos(x, y);
+    // The hover is already established: this point is where the first, physical
+    // click of the pair just landed. So the halves are written without the
+    // hover wait in Down() - that wait was pure freeze, since the cursor is held
+    // still throughout and nothing can register a hover the shell already has.
+    Press();
+    System.Threading.Thread.Sleep(DOUBLE_CLICK_HOLD_MS);
+    Up();
+    System.Threading.Thread.Sleep(DOUBLE_CLICK_GAP_MS);
+    // The second down must land on the pixel of the first.
+    SetCursorPos(x, y);
+    Press();
+    System.Threading.Thread.Sleep(DOUBLE_CLICK_HOLD_MS);
+    Up();
+  }
+
+  /**
+   * The second click of a pair, when Windows will do the pairing itself.
+   *
+   * The first click was a real pinch, so its button-down is already on record;
+   * one more down at exactly that pixel, inside the double-click time, is a
+   * double-click as far as Windows is concerned. Writing a whole pair here (as
+   * DoubleClickAt does) would add a third down, and a third down is a
+   * triple-click - an extra event the target never asked for.
+   *
+   * The hover wait in Down() is skipped: the cursor is already resting on this
+   * exact pixel from the first click, so there is no hover left to establish.
+   */
+  public static void ClickAt(int x, int y) {
+    // Pin the cursor for the click, as DoubleClickAt does, so a sample in
+    // flight cannot slide the second click off the first one's pixel.
+    moveHoldUntil = Environment.TickCount + DOUBLE_CLICK_HOLD_MS + 30;
+    SetCursorPos(x, y);
+    Press();
+    System.Threading.Thread.Sleep(DOUBLE_CLICK_HOLD_MS);
+    Up();
+  }
+
+  /** A button-down without the hover wait in Down(). */
+  static void Press() {
+    mouse_event(LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+  }
+
+  /**
+   * How long each press of an injected pair is held, and the gap between them.
+   *
+   * Reported: "there is a brief freeze on the cursor when I try to double
+   * click." The pair used to take ~200 ms - two 30 ms presses, a 55 ms gap and
+   * the 25 ms hover wait in Down() - with the cursor pinned the whole time. Windows
+   * only requires the second down inside its double-click time and rectangle,
+   * and the pair is written at one pixel, so the halves need to be long enough
+   * to be a click and no longer. 25/35 cuts the freeze to about 85 ms, below
+   * what reads as a stall.
+   */
+  const int DOUBLE_CLICK_HOLD_MS = 25;
+  const int DOUBLE_CLICK_GAP_MS = 35;
+
+  /**
+   * The rectangle of the top-level window under a screen point, as
+   * "left top right bottom", or "NONE".
+   *
+   * Used to size the double-click snap: the second click of a double-click may
+   * land further off than landmark drift and still be the same target, and two
+   * clicks on neighbouring icons are exactly that far apart. The *child* under the
+   * pointer is what the click reaches, and the root ancestor is the window whose
+   * rectangle is available, which is why this returns the root's rather than the
+   * clicked control's - the caller decides whether that is specific enough.
+   */
+  public static string TargetRect(int x, int y) {
+    POINT p;
+    p.X = x;
+    p.Y = y;
+    IntPtr child = WindowFromPoint(p);
+    if (child == IntPtr.Zero) return "NONE";
+    IntPtr root = GetAncestor(child, 2);
+    if (root == IntPtr.Zero) return "NONE";
+    RECT r;
+    if (!GetWindowRect(root, out r)) return "NONE";
+    return r.Left + " " + r.Top + " " + r.Right + " " + r.Bottom;
+  }
+
+  /**
+   * Does the top-level window under this point belong to the given pid?
+   *
+   * The hand press handler needs this when ORBIT does not have focus: a press
+   * on ORBIT's own caption must be handled in-process, because forwarding it to
+   * Windows starts the modal move loop and freezes the pointer, but a press on
+   * another app that merely overlaps that point must reach that app. A pid
+   * match on the window at the point is exact; a rectangle guess is not.
+   *
+   * Runs in this helper's virtualised space, which is the same space as the
+   * point Electron supplied (see PinVirtualisedSpace).
+   */
+  public static bool OwnsPoint(uint ownPid, int x, int y) {
+    POINT p;
+    p.X = x;
+    p.Y = y;
+    IntPtr child = WindowFromPoint(p);
+    if (child == IntPtr.Zero) return false;
+    IntPtr root = GetAncestor(child, 2);
+    if (root == IntPtr.Zero) return false;
+    uint pid;
+    GetWindowThreadProcessId(root, out pid);
+    return pid != 0 && pid == ownPid;
   }
 
   /**
@@ -662,6 +930,54 @@ public static class OrbitMouse {
   }
 
   /**
+   * Is this window in an application-drawn fullscreen, rather than merely zoomed?
+   *
+   * Reported: "the box appears around the YouTube window but the window does
+   * not move". Chrome's F11 - and most video players and borderless games - is
+   * not WS_MAXIMIZE: the app keeps an ordinary window, strips the caption
+   * frame and stretches it over the whole monitor. IsZoomed is false, so the
+   * restore below did nothing, and while the app believes it is fullscreen it
+   * ignores SetWindowPos too. The shell answers every move with success and
+   * changes nothing.
+   *
+   * A missing caption is the reliable difference from a maximised window:
+   * Windows always keeps WS_CAPTION for those. Covering the monitor's whole
+   * rectangle separates a fullscreen app from a frameless utility window that is
+   * merely large. One pixel of slack absorbs the rounding already seen here
+   * (a 864 px monitor reporting an 863 px window).
+   */
+  public static bool IsAppFullscreen(IntPtr h) {
+    int style = GetWindowLong(h, GWL_STYLE);
+    if ((style & WS_CAPTION) != 0) return false;
+    RECT r;
+    if (!GetWindowRect(h, out r)) return false;
+    IntPtr monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+    if (monitor == IntPtr.Zero) return false;
+    MONITORINFO mi = new MONITORINFO();
+    mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+    if (!GetMonitorInfo(monitor, ref mi)) return false;
+    return r.Left <= mi.rcMonitor.Left + 1
+        && r.Top <= mi.rcMonitor.Top + 1
+        && r.Right >= mi.rcMonitor.Right - 1
+        && r.Bottom >= mi.rcMonitor.Bottom - 1;
+  }
+
+  /**
+   * Ask an application to leave its own fullscreen with F11.
+   *
+   * Posted, not sent: the app may be busy with video or an animation and must
+   * not hold up this serial loop. F11 is the one key browsers and most desktop
+   * video players agree on. Guessing at other keys is deliberately not done -
+   * posting a stray character into someone's app is worse than failing the grab
+   * clearly.
+   */
+  public static void LeaveFullscreen(IntPtr h) {
+    PostMessage(h, 0x0100, new IntPtr(0x7A), IntPtr.Zero); // WM_KEYDOWN, VK_F11
+    System.Threading.Thread.Sleep(20);
+    PostMessage(h, 0x0101, new IntPtr(0x7A), IntPtr.Zero); // WM_KEYUP
+  }
+
+  /**
    * Pick the window to move.
    *
    * The window **under the cursor** first, because the cursor is bound to the
@@ -710,7 +1026,59 @@ public static class OrbitMouse {
     if (h == IntPtr.Zero) return null;
 
     bool zoomed = IsZoomed(h);
-    if (zoomed) ShowWindow(h, SW_RESTORE);
+    if (zoomed) {
+      ShowWindow(h, SW_RESTORE);
+      // A restored window is not necessarily laid out again by the time
+      // ShowWindow returns: the app gets WM_WINDOWPOSCHANGING/WM_SIZE and may
+      // resize itself a frame later. Measuring immediately then reported the
+      // *maximised* rectangle while the window on screen was already the
+      // restored one, so the carry ring was drawn far larger than the window it
+      // was supposed to outline - "the box does not drop properly around the
+      // window. It's way off." Every window on this machine opens maximised, so
+      // this is the common path, not an edge case. Waiting one frame is not
+      // felt at pickup and gives the real rectangle.
+      System.Threading.Thread.Sleep(RESTORE_SETTLE_MS);
+      zoomed = IsZoomed(h);
+    }
+
+    // An application fullscreen window cannot be moved by the shell. Ask it to
+    // leave fullscreen first, exactly as its own fullscreen key would, and only
+    // then measure it. If it refuses, fail the grab: a ring around a window that
+    // cannot move is worse than no ring at all.
+    if (!zoomed && IsAppFullscreen(h)) {
+      LeaveFullscreen(h);
+      for (int waited = 0; waited < FULLSCREEN_WAIT_MS && IsAppFullscreen(h); waited += FULLSCREEN_POLL_MS) {
+        System.Threading.Thread.Sleep(FULLSCREEN_POLL_MS);
+      }
+      if (IsAppFullscreen(h)) {
+        Target = IntPtr.Zero;
+        WindowInfo refused = new WindowInfo();
+        refused.Handle = IntPtr.Zero;
+        refused.Fullscreen = true;
+        return refused;
+      }
+      // The app has just re-laid itself out; give it the same settle a restored
+      // maximised window gets before the rectangle is measured.
+      System.Threading.Thread.Sleep(RESTORE_SETTLE_MS);
+    }
+
+    // Leaving fullscreen can close or minimise the window (some players do).
+    // A rectangle for a window that is no longer usable is not a grab: return
+    // no target rather than drawing a ring at the minimised position.
+    if (!IsWindow(h) || !IsWindowVisible(h) || IsIconic(h)) return null;
+
+    // Exiting fullscreen returns the app to the state it had beforehand.
+    // Chrome comes back to a *maximized* window when fullscreen was entered
+    // from one, and a maximized window cannot be dragged either: SetWindowPos
+    // moves the maximized rectangle around while it stays maximized, which is
+    // the same "the box moves but the window does not" failure in another
+    // form. Restore it exactly as a grab of an already-maximized window is
+    // restored at entry, then measure.
+    if (IsZoomed(h)) {
+      ShowWindow(h, SW_RESTORE);
+      System.Threading.Thread.Sleep(RESTORE_SETTLE_MS);
+    }
+    zoomed = IsZoomed(h);
 
     RECT r;
     if (!GetWindowRect(h, out r)) return null;
@@ -743,7 +1111,7 @@ public static class OrbitMouse {
       Target = IntPtr.Zero;
       return;
     }
-    SetWindowPos(Target, IntPtr.Zero, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(Target, IntPtr.Zero, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
   }
 
   public static void ReleaseTarget() {
@@ -761,6 +1129,13 @@ public static class OrbitMouse {
   }
 }
 "@
+# Pin the coordinate space *before* anything touches the cursor or a window.
+#
+# The helper is spawned by a per-monitor DPI-aware process and inherits that
+# context, so without this every coordinate here is a physical pixel while the
+# desktop sends DIP. See OrbitMouse.PinVirtualisedSpace for the full account.
+[void][OrbitMouse]::PinVirtualisedSpace()
+
 # A wrong INPUT size means SendInput rejects every keystroke, silently. Checked
 # once at startup so a mistake in the struct shows up as a log line rather than
 # as "typing from the iPad does nothing".
@@ -790,12 +1165,77 @@ while ($true) {
     [Console]::Out.Flush()
     continue
   }
-  if ($line -eq 'V') { [OrbitMouse]::PasteKeys(); continue }
-  if ($line -eq 'H') {
+  if ($line -eq 'DQ') {
+    # The system's double-click rules. The desktop pairs two hand-drawn pinches
+    # itself (it snaps the second one onto the first, since a hand cannot hit a
+    # 4 px rectangle twice), and it has to agree with what Windows is about to
+    # decide - so the numbers come from here, not from a constant.
+    #
+    # Deliberately not "Q": that is the quit command, handled above, and a
+    # request spelled the same way would exit the helper instead of answering.
     try {
-      [OrbitMouse]::Dictation()
+      [Console]::Out.WriteLine('DOUBLECLICK ' + [OrbitMouse]::DoubleClickTime() + ' ' + [OrbitMouse]::DoubleClickWidth())
     } catch {
-      [Console]::Error.WriteLine('ORBIT pointer helper: dictation failed: ' + $_)
+      [Console]::Error.WriteLine('ORBIT pointer helper: double-click query failed: ' + $_)
+    }
+    [Console]::Out.Flush()
+    continue
+  }
+  if ($line -eq 'V') { [OrbitMouse]::PasteKeys(); continue }
+  # "SP": which screen size does this helper's coordinate space have?
+  #
+  # The desktop compares it with Display.bounds. Equal numbers mean DIP and the
+  # helper's pixels are the same space and every coordinate can pass through
+  # unconverted; a mismatch is converted by coordinate-space.ts so the cursor
+  # can still reach the far edges. Not "V": that is paste.
+  if ($line -eq 'SP') {
+    try {
+      [Console]::Out.WriteLine('SCREEN ' + [OrbitMouse]::PinVirtualisedSpace())
+    } catch {
+      [Console]::Out.WriteLine('SCREEN 0 0')
+    }
+    [Console]::Out.Flush()
+    continue
+  }
+  # "DD <x> <y>": inject a whole double-click at a point, for Windows to pair.
+  # See OrbitMouse.DoubleClickAt - this is what makes a double pinch open a file
+  # instead of selecting it twice, because Windows demands the two downs be
+  # within 4 px of each other and a hand never is.
+  if ($line.StartsWith('DD ')) {
+    try {
+      $d = $line.Substring(3).Trim().Split(' ')
+      if ($d.Length -ge 2) { [OrbitMouse]::DoubleClickAt([int]$d[0], [int]$d[1]) }
+    } catch {
+      [Console]::Error.WriteLine('ORBIT pointer helper: double-click failed: ' + $_)
+    }
+    continue
+  }
+  # "DC <x> <y>": the second click of a pair at the first click's pixel, for
+  # Windows to pair with the first. See OrbitMouse.ClickAt.
+  if ($line.StartsWith('DC ')) {
+    try {
+      $d = $line.Substring(3).Trim().Split(' ')
+      if ($d.Length -ge 2) { [OrbitMouse]::ClickAt([int]$d[0], [int]$d[1]) }
+    } catch {
+      [Console]::Error.WriteLine('ORBIT pointer helper: second click failed: ' + $_)
+    }
+    continue
+  }
+  # "DS" / "DE": press and release the dictation app's push-to-talk chord
+  # (Ctrl+Space). The cup that starts dictation holds it down until released.
+  if ($line -eq 'DS') {
+    try {
+      [OrbitMouse]::DictationDown()
+    } catch {
+      [Console]::Error.WriteLine('ORBIT pointer helper: dictation start failed: ' + $_)
+    }
+    continue
+  }
+  if ($line -eq 'DE') {
+    try {
+      [OrbitMouse]::DictationUp()
+    } catch {
+      [Console]::Error.WriteLine('ORBIT pointer helper: dictation stop failed: ' + $_)
     }
     continue
   }
@@ -870,6 +1310,63 @@ while ($true) {
       [Console]::Out.WriteLine('COUNT ' + $n)
     } catch {
       [Console]::Out.WriteLine('COUNT 0')
+    }
+    [Console]::Out.Flush()
+    continue
+  }
+  if ($line.StartsWith('OWN ')) {
+    # "OWN <id> <pid> <x> <y>": is the top-level window under this point
+    # ORBIT's own? Asked before a hand press on ORBIT's caption while ORBIT is
+    # unfocused. The id is echoed so a late answer cannot decide a later press.
+    #
+    # The helper runs with ErrorActionPreference Stop, so every failure is
+    # answered as NO rather than allowed to end the process.
+    try {
+      $parts = $line.Substring(4).Trim().Split(' ')
+      if ($parts.Length -ge 4) {
+        $id = $parts[0]
+        $owns = [OrbitMouse]::OwnsPoint([uint32]$parts[1], [int]$parts[2], [int]$parts[3])
+        $flag = 'NO'
+        if ($owns) { $flag = 'YES' }
+        [Console]::Out.WriteLine('OWN ' + $id + ' ' + $flag)
+      }
+    } catch {
+      [Console]::Error.WriteLine('ORBIT pointer helper: bad ownership query: ' + $_)
+    }
+    [Console]::Out.Flush()
+    continue
+  }
+  if ($line.StartsWith('U ')) {
+    # "U <id> <x> <y>": how large is the thing under the pointer?
+    #
+    # This exists to tell a double-click from two clicks on neighbouring targets.
+    # The window rectangle is the only size the shell can report without a UIA
+    # provider that may be elevated, hung or simply not answering; it is a coarse
+    # bound (a full-screen Explorer window) and the desktop side only trusts it
+    # when it is smaller than a full screen, so two folders in a maximised window
+    # are never paired. Asked before the button goes down: after the double-click
+    # opens the folder the icon is no longer there to measure.
+    #
+    # The id is echoed back so a late answer can be matched to the probe that
+    # asked for it instead of being handed to whichever probe is waiting now.
+    try {
+      $parts = $line.Substring(2).Trim().Split(' ')
+      # No throw for a short line: the helper runs with ErrorActionPreference
+      # Stop, so a throw here would end the whole process rather than this one
+      # command. A malformed request is simply not answered; the desktop's probe
+      # times out and falls back to its drift budget.
+      if ($parts.Length -ge 3) {
+        $id = [int]$parts[0]
+        $rect = [OrbitMouse]::TargetRect([int]$parts[1], [int]$parts[2])
+        if ($rect -eq 'NONE') {
+          [Console]::Out.WriteLine('TARGET ' + $id + ' NONE')
+        } else {
+          $r = $rect.Split(' ')
+          [Console]::Out.WriteLine('TARGET ' + $id + ' ' + ([int]$r[2] - [int]$r[0]) + ' ' + ([int]$r[3] - [int]$r[1]))
+        }
+      }
+    } catch {
+      [Console]::Error.WriteLine('ORBIT pointer helper: bad target query: ' + $_)
     }
     [Console]::Out.Flush()
     continue
@@ -980,6 +1477,10 @@ while ($true) {
     $info = [OrbitMouse]::Grab($ownPid, $allow, $cx, $cy)
     if ($null -eq $info) {
       [Console]::Out.WriteLine('NOWINDOW')
+    } elseif ($info.Fullscreen) {
+      # It was a real window, but it kept its own fullscreen: no drag is possible
+      # and the desktop must say so instead of drawing a carry ring.
+      [Console]::Out.WriteLine('FULLSCREEN')
     } else {
       $zoomed = '0'
       if ($info.Zoomed) { $zoomed = '1' }
@@ -997,9 +1498,38 @@ while ($true) {
     }
   }
 }
+# The dictation chord is held down, not tapped, so a desktop that goes away
+# mid-cup would otherwise leave Ctrl and Space logically down with the
+# microphone still recording. Releasing is always safe: a key-up with no key-up
+# owed is ignored.
+try { [OrbitMouse]::DictationUp() } catch { }
 `;
 
 const SPAWN_READY_TIMEOUT_MS = 4000;
+
+/**
+ * The primary display's size, for deciding whether a hit-test rectangle
+ * describes a target or just the window that happens to be open.
+ *
+ * Set by the main process (`ipc.ts`, which already imports Electron's `screen`)
+ * rather than read here: this module is ESM, and a `require('electron')` in an
+ * ESM bundle throws - which silently made the screen size 0 and the target-size
+ * rule meaningless.
+ */
+let screenSizeProvider: (() => { width: number; height: number }) | null = null;
+
+export function setScreenSizeProvider(provider: (() => { width: number; height: number }) | null): void {
+  screenSizeProvider = provider;
+}
+
+function screenSize(): { width: number; height: number } {
+  try {
+    const size = screenSizeProvider?.();
+    return { width: Number(size?.width) || 0, height: Number(size?.height) || 0 };
+  } catch {
+    return { width: 0, height: 0 };
+  }
+}
 
 /**
  * Which shell runs the pointer helper.
@@ -1076,12 +1606,42 @@ export interface WindowTarget {
   zoomed: boolean;
 }
 
+/**
+ * What the helper answered to a grab.
+ *
+ * A window that keeps its own fullscreen cannot be moved by the shell, so the
+ * grab fails as `fullscreen` rather than returning a rectangle the drag could
+ * never apply. The desktop turns that into a visible message; it must not draw
+ * a carry ring around a stationary window.
+ */
+export type GrabResult =
+  | { kind: 'window'; target: WindowTarget }
+  | { kind: 'fullscreen' };
+
 export class SystemPointer {
   private child: ChildProcessWithoutNullStreams | null = null;
   private ready = false;
   private disposed = false;
   private pending: string[] = [];
+  /**
+   * DIP -> helper conversion for every coordinate that crosses the boundary.
+   *
+   * Exactly 1 when the helper reports the same screen size Electron does, which
+   * is the normal case and the one `PinVirtualisedSpace` guarantees. Anything
+   * else means the helper is working in physical pixels while the desktop works
+   * in DIP, and without this the cursor cannot reach the right or bottom of the
+   * display. See `coordinate-space.ts`.
+   */
+  private space: SpaceScale = UNIT_SCALE;
   private last = { x: Number.NaN, y: Number.NaN };
+  /**
+   * The raw target the latest sample asked for, before any press clamp or
+   * absorbed click drift. This is the hand's own position, which is what a
+   * completed click is measured against.
+   */
+  private lastTarget = { x: Number.NaN, y: Number.NaN };
+  /** Small offset absorbed at the end of the last click; see `ClickDrift`. */
+  private clickDrift: ClickDrift | null = null;
   /** True while we have sent a mouse-down that has not been matched by an up. */
   private pressed = false;
   /** True while the shell's window switcher is being held open with Alt. */
@@ -1091,6 +1651,48 @@ export class SystemPointer {
   private pressedAt = 0;
   /** Pending mouse-down, held back so Windows sees the hover first. */
   private pressTimer: NodeJS.Timeout | null = null;
+  /**
+   * When and where the last click went *down*, for double-click pairing.
+   *
+   * Windows pairs two clicks on the second down against the previous down;
+   * counting from the previous release, as this did, spent a third of the window
+   * on the pinch that was still being held. See `double-click.ts`.
+   */
+  private lastDownAt = 0;
+  private lastDownPoint: { x: number; y: number } | null = null;
+  /** How long that press was held. A slow press cannot start a double-click. */
+  private lastPressHeldMs = 0;
+  /** When the *previous* click's press began, for the double-click gap. */
+  private lastClickAt = 0;
+  /** How long the previous two presses were apart; Infinity when unknown. */
+  private clickGapMs = Number.POSITIVE_INFINITY;
+  /**
+   * Called after a second pinch has been turned into an injected double-click.
+   *
+   * The helper writes the whole pair, so no real press or release happens for
+   * this pinch. The main process still has to learn that the button is not held,
+   * otherwise it leaves `osPressed` set and the next release ends nothing.
+   */
+  onInjectedDoubleClick: ((point: { x: number; y: number }) => void) | null = null;
+  /**
+   * How large the thing under the pointer was at the last press.
+   *
+   * Kept for the *next* press to size its snap with: the pair is formed against
+   * the target the first click landed on. Measured when the first press happens,
+   * because that is the only moment the icon is still under the pointer.
+   */
+  private lastTargetExtent: number | null = null;
+  /** The outstanding target probe, if any: its id and its promise. */
+  private targetToken = 0;
+  private targetSettled: { token: number; done: Promise<void> } | null = null;
+  /** The resolver waiting for the current `U` answer, with its request id. */
+  private targetAnswer: { id: number; answer: (parts: number[] | null) => void } | null = null;
+  private targetRequestId = 0;
+  /** The resolver waiting for the current `OWN` answer, with its request id. */
+  private ownPointAnswer: { id: number; answer: (owns: boolean) => void } | null = null;
+  private ownPointRequestId = 0;
+  /** The system's double-click rules; replaced by the helper's answer. */
+  private doubleClick: DoubleClickRules = DEFAULT_DOUBLE_CLICK;
   /**
    * A press that started on the taskbar.
    *
@@ -1105,7 +1707,7 @@ export class SystemPointer {
   /** Throttle for the "helper backlog" warning. */
   private backlogLoggedAt = 0;
   /** The outstanding `G` window-grab request, if any. */
-  private grabResolve: ((target: WindowTarget | null) => void) | null = null;
+  private grabResolve: ((result: GrabResult | null) => void) | null = null;
   /** Answers to `B` commands, in the order the helper was asked. */
   private boundsQueue: ((rect: WindowRect | null) => void)[] = [];
   private countResolve: ((count: number | null) => void) | null = null;
@@ -1136,31 +1738,39 @@ export class SystemPointer {
     // stays a click as long as the button-up lands on the control the button-down
     // hit, so the cursor may follow the hand inside a tremor's distance of the
     // press point. Anything further is a drag and is sent unclamped.
-    let px = Math.round(x);
-    let py = Math.round(y);
-    if (this.taskbarPress && this.pressPoint) {
-      // A click, not a drag. See `taskbarPress`.
-      px = this.pressPoint.x;
-      py = this.pressPoint.y;
-    } else if (this.pressed && !this.dragging && this.pressPoint) {
-      const held = holdWhilePressed(
-        { x: px, y: py },
-        this.pressPoint,
-        {
-          settling: Date.now() - this.pressedAt < CLICK_SETTLE_MS,
-          settleLimitPx: CLICK_SETTLE_PX,
-          dragLimitPx: DRAG_THRESHOLD_PX,
-        },
-      );
-      if (held.dragging) {
+    // Where the hand is asking for the cursor this sample, before the press clamp
+    // below. Kept because a completed click is measured against it, then the
+    // absorbed drift is applied so a click that just ended does not move the
+    // cursor off the pixel it was clicked on.
+    this.lastTarget = { x: Math.round(x), y: Math.round(y) };
+    const drifted = applyClickDrift(this.lastTarget, this.clickDrift);
+    this.clickDrift = drifted.drift;
+    let px = Math.round(drifted.x);
+    let py = Math.round(drifted.y);
+    if (this.pressed && !this.dragging && this.pressPoint) {
+      // A click keeps the cursor exactly on the press point.
+      //
+      // Walking it towards the hand (`holdWhilePressed`) let a sample that
+      // arrived during the 24 ms hover before `D` creep the cursor a pixel or two
+      // along the segment, so the click landed slightly off the point that was
+      // pressed - reported as "sometimes the cursor moves while I'm clicking,
+      // about 10% of the time". Only a hand that clears the drag threshold may
+      // move the cursor during a press, and from that point it moves freely.
+      const distance = Math.hypot(px - this.pressPoint.x, py - this.pressPoint.y);
+      const limit =
+        Date.now() - this.pressedAt < CLICK_SETTLE_MS
+          ? CLICK_SETTLE_PX
+          : DRAG_THRESHOLD_PX;
+      if (distance >= limit) {
         this.dragging = true;
         log.debug('pointer', 'Press became a drag.', {
           from: this.pressPoint,
           to: { x: px, y: py },
         });
+      } else {
+        px = this.pressPoint.x;
+        py = this.pressPoint.y;
       }
-      px = Math.round(held.x);
-      py = Math.round(held.y);
     }
 
     if (px === this.last.x && py === this.last.y) return;
@@ -1169,21 +1779,126 @@ export class SystemPointer {
     this.send(`M ${px} ${py}`);
   }
 
-  /** Put the pointer at a physical pixel position and hold the left button. */
-  press(x: number, y: number, lockToPoint = false): void {
-    if (!this.supported) return;
+  /**
+   * Put the pointer at a physical pixel position and hold the left button.
+   *
+   * Returns whether a real button is now down. `false` means this pinch did not
+   * start a press at all: either it was the second half of a double-click (the
+   * helper wrote both halves itself and there is nothing to release), or the
+   * same pinch was already pressed. The caller must record press state from this
+   * answer rather than assuming a press happened - otherwise `osPressed` stays
+   * true after an injected pair and the matching release ends a press that never
+   * began, which is what made a quick third pinch behave like a drag.
+   */
+  press(x: number, y: number, lockToPoint = false): boolean {
+    if (!this.supported) return false;
     if (Number.isFinite(x) && Number.isFinite(y)) {
-      const px = Math.round(x);
-      const py = Math.round(y);
+      // The press lands where the cursor is, not on the raw hand: an absorbed
+      // drift from the previous click is still in force until this press.
+      const pressed = applyClickDrift(
+        { x: Math.round(x), y: Math.round(y) },
+        this.clickDrift,
+      );
+      this.clickDrift = null;
+      const px = Math.round(pressed.x);
+      const py = Math.round(pressed.y);
+      // The button went down on the previous sample and has not been released
+      // yet: this is the same pinch, not a new one. Treating it as a new press
+      // compared it with *itself* (distance 0) and replaced the click point - so
+      // the second half of a pair was measured from wherever the hand had since
+      // drifted, which on its own breaks the pair.
+      if (this.pressed) return false;
+      // How long before this pinch the previous one went down. Windows pairs
+      // from down to down, so the old click is stamped with `lastDownAt` - the
+      // instant the helper actually sent `D`, after the 24 ms hover hold - and
+      // not with `pressedAt`, which is up to a hover delay earlier. That delay is
+      // small next to the pair window, but the gap is also what decides DC versus
+      // DD, and measuring it from the wrong end puts the boundary in the wrong
+      // place.
+      const previous = this.lastDownPoint
+        ? { at: this.lastDownAt, x: this.lastDownPoint.x, y: this.lastDownPoint.y }
+        : null;
+      const gapMs = previous ? Date.now() - previous.at : Number.POSITIVE_INFINITY;
+      // Two pinches close in time: let the helper write the pair itself.
+      //
+      // Windows pairs only if the two button-downs are within 4 px of each other
+      // (measured - see tools/probe-clickcontol.ps1), and a hand is never that
+      // close. Moving the cursor back onto the first point and clicking there does
+      // not help: pairing is judged against where the previous *down* happened, so
+      // the pair is already lost by the time the cursor arrives. `DD` injects both
+      // halves at one identical point instead. See OrbitMouse.DoubleClickAt.
+      //
+      // A taskbar press is excluded: dragging a taskbar button hands the mouse to
+      // the shell, and a jump list must never be double-actuated.
+      const radius = snapRadiusPx(this.lastTargetExtent, undefined, this.doubleClick.slopPx);
+      if (
+        previous &&
+        !lockToPoint &&
+        isSecondClick({ x: px, y: py }, previous, gapMs, this.doubleClick, radius) &&
+        this.secondClickIsOnTheSameTarget(px, py)
+      ) {
+        // Which half is missing depends on the clock.
+        //
+        // Inside Windows' own window the first click's button-down is still on
+        // record, so one identical click at that pixel *is* the pair and Windows
+        // makes it itself. Outside it, Windows has already given up, and only a
+        // self-contained pair (`DD`) can still open the file - that is the case
+        // a hand actually produces, since two pinches take 550-720 ms.
+        const pairedByWindows = windowsPairsItself(gapMs, this.doubleClick);
+        log.info(
+          'pointer',
+          pairedByWindows
+            ? 'Second pinch inside the double-click window: injecting the second click.'
+            : 'Second pinch after the double-click window: injecting a whole pair.',
+          {
+            gap_ms: gapMs,
+            distance: Math.round(Math.hypot(px - previous.x, py - previous.y)),
+            radius,
+          },
+        );
+        this.completeDoubleClick(previous.x, previous.y, pairedByWindows ? 'DC' : 'DD');
+        return false;
+      }
+      // Pin the cursor on the press point *before* the button goes down. The
+      // press is relayed to the renderer at the same moment and the interpolator
+      // is still drawing the hand's raw position; without this the next samples
+      // walked the cursor towards the hand while - up to 24 ms of hover wait -
+      // the button went down, and the click landed off the point it selected.
+      //
+      // The `M` is sent even when the app believes the cursor is already there.
+      // Reported: "in some places the clicks don't register." `last` only knows
+      // where *this* app last put the pointer; the physical mouse, another app,
+      // or a screen-edge clamp can have moved it since, and skipping the send
+      // then pressed at the stale position. One redundant line on the helper's
+      // serial loop costs nothing and makes every press self-contained.
       this.last = { x: px, y: py };
       this.pressPoint = { x: px, y: py };
       this.taskbarPress = lockToPoint;
       this.send(`M ${px} ${py}`);
+      // Measure the target under the pointer *now*, before the button goes down.
+      //
+      // Once Explorer has the double-click the folder is open and the icon under
+      // the pointer no longer exists, so this has to happen now. It is kept as
+      // `lastTargetExtent` for the *next* press: the size that matters is the one
+      // the first click landed on, because that is the pair being formed.
+      this.queryTargetExtent(++this.targetToken);
+      // Stamped when the button actually goes down (below), not now: Windows
+      // counts the pair from the real button-down, and the 24 ms hover delay would
+      // otherwise eat into every pair's window.
+      this.lastDownPoint = { x: px, y: py };
     }
-    if (this.pressed) return;
+    if (this.pressed) return false;
     this.pressed = true;
     this.pressedAt = Date.now();
     this.dragging = false;
+    // The hover delay is not skippable for a pinch, however still the hand was.
+    //
+    // It once was, on the reasoning that an unmoved pointer has already hovered.
+    // But the delay is what makes Windows classify the press as a click: with the
+    // button going down in the same turn as the move, the second half of a pair
+    // was not paired and double-clicks failed on icons even though the cursor was
+    // exactly on the target. The 24 ms is far below what a double-click notices;
+    // being unpaired is not.
     // The taskbar (and several shell flyouts) only accepts a press after the
     // pointer has been seen hovering over the button. Sending `M` and `D` in
     // the same message turn meant the cursor moved and the button went down in
@@ -1193,9 +1908,13 @@ export class SystemPointer {
     if (this.pressTimer) clearTimeout(this.pressTimer);
     this.pressTimer = setTimeout(() => {
       this.pressTimer = null;
-      if (this.pressed) this.send('D');
+      if (!this.pressed) return;
+      this.send('D');
+      // The instant Windows starts counting a pair from.
+      this.lastDownAt = Date.now();
     }, 24);
     this.pressTimer.unref?.();
+    return true;
   }
 
   /** Release the left button. Safe to call when it is already up. */
@@ -1206,10 +1925,115 @@ export class SystemPointer {
       this.pressTimer = null;
     }
     this.pressed = false;
+    this.lastPressHeldMs = Date.now() - this.pressedAt;
+    // The press as a whole, for the double-click gap: Windows pairs from down to
+    // down, so a pair is measured from the moment this click began. `lastDownAt`
+    // is the helper's real `D`, and it is the one `press()` reads back; this is
+    // kept for the older callers that only have a press start.
+    this.lastClickAt = this.lastDownAt || this.pressedAt;
+    // A click that never became a drag leaves the hand a few pixels away from
+    // the point it clicked (a pinch shifts the palm). Absorb that difference so
+    // the cursor stays on the click point instead of stepping towards the hand
+    // the instant the button comes up - reported as "whenever I double click the
+    // cursor moves slightly to the right".
+    if (!this.dragging && this.pressPoint !== null) {
+      this.clickDrift = absorbClickDrift(this.pressPoint, this.lastTarget);
+    }
     this.pressPoint = null;
     this.dragging = false;
     this.taskbarPress = false;
     this.send('U');
+  }
+
+  /**
+   * Ask the shell how large the thing under the pointer is, for the double-click
+   * snap. Best effort: no answer leaves the snap at its drift budget.
+   */
+  private queryTargetExtent(token: number): void {
+    if (!this.supported || !this.ready) return;
+    // A newer press owns the answer; the older press's measurement is no longer
+    // the target this pair is about.
+    this.lastTargetExtent = null;
+    const done = this.targetExtentAt(this.last.x, this.last.y)
+      .then((window) => {
+        if (this.targetToken !== token) return;
+        const extent = targetExtentFromWindow(window, screenSize());
+        if (extent !== null) this.lastTargetExtent = extent;
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.targetSettled?.token === token) this.targetSettled = null;
+      });
+    this.targetSettled = { token, done };
+  }
+
+  /**
+   * Ask whether ORBIT owns the top-level window under a screen point.
+   *
+   * Used before a hand press on ORBIT's own caption while ORBIT is unfocused.
+   * Resolves `false` on any failure or timeout: the safe default is to leave
+   * the press to Windows. It only costs a few milliseconds on the same helper
+   * pipe as the pointer moves, and the caller caches the answer so a press
+   * never waits on it.
+   */
+  ownsPoint(x: number, y: number): Promise<boolean> {
+    if (!this.supported || !this.ready) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (owns: boolean): void => {
+        if (settled) return;
+        settled = true;
+        if (this.ownPointAnswer?.id === id) this.ownPointAnswer = null;
+        resolve(owns);
+      };
+      const id = ++this.ownPointRequestId;
+      // A late answer is matched by id, like the target probe. Asking again
+      // releases the previous waiter as "not proven".
+      const previous = this.ownPointAnswer;
+      this.ownPointAnswer = { id, answer: finish };
+      previous?.answer(false);
+      this.send(`OWN ${id} ${process.pid} ${Math.round(x)} ${Math.round(y)}`);
+      const timer = setTimeout(() => finish(false), 400);
+      timer.unref?.();
+    });
+  }
+
+  /**
+   * Width and height of the window under a screen point, in the helper's space.
+   *
+   * `null` when the shell cannot say. The caller decides whether the answer is
+   * specific enough to be worth much.
+   */
+  private targetExtentAt(x: number, y: number): Promise<{ width: number; height: number } | null> {
+    if (!this.supported || !this.ready) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (size: { width: number; height: number } | null): void => {
+        if (settled) return;
+        settled = true;
+        if (this.targetAnswer?.id === id) this.targetAnswer = null;
+        resolve(size);
+      };
+      const id = ++this.targetRequestId;
+      // Every answer carries its request id, so a late `TARGET` for a probe that
+      // has already given up cannot be handed to the next one and reported as the
+      // size of a completely different point.
+      const answer = (reply: number[] | null): void => {
+        const width = reply?.[1];
+        const height = reply?.[2];
+        if (width === undefined || height === undefined || width <= 0 || height <= 0) {
+          finish(null);
+          return;
+        }
+        finish({ width, height });
+      };
+      const previous = this.targetAnswer;
+      this.targetAnswer = { id, answer };
+      previous?.answer(null);
+      this.send(`U ${id} ${Math.round(x)} ${Math.round(y)}`);
+      const timer = setTimeout(() => finish(null), 400);
+      timer.unref?.();
+    });
   }
 
   /**
@@ -1234,6 +2058,67 @@ export class SystemPointer {
       this.send(`M ${px} ${py}`);
     }
     this.send('C');
+  }
+
+  /**
+   * Finish a double-click whose first half was a real pinch.
+   *
+   * The helper writes the rest (`DD` for the whole pair, `DC` for the second
+   * click alone), so this pinch produces no real press or release. `pressed` must
+   * be cleared here or the next sample would be treated as part of a drag and the
+   * rest of the gesture would be swallowed.
+   */
+  private completeDoubleClick(x: number, y: number, command: 'DD' | 'DC'): void {
+    this.last = { x, y };
+    this.lastDownPoint = { x, y };
+    this.lastDownAt = Date.now();
+    this.lastClickAt = Date.now();
+    this.lastPressHeldMs = 0;
+    // A completed pair: a third pinch starts a new one rather than a triple-click,
+    // which nothing in this app gives a meaning to.
+    this.clickGapMs = Number.POSITIVE_INFINITY;
+    this.pressed = false;
+    if (this.pressTimer) {
+      clearTimeout(this.pressTimer);
+      this.pressTimer = null;
+    }
+    this.send(`${command} ${x} ${y}`);
+    // The helper pins the cursor on the pair point for the whole injection, so
+    // the hand will be a little way off by the time it ends. Absorb the
+    // difference, or the first sample afterwards steps the cursor sideways - the
+    // same nudge a plain click used to show.
+    this.clickDrift = absorbClickDrift({ x, y }, this.lastTarget);
+    log.debug('pointer', 'Injected a double-click.', { x, y, command });
+    this.onInjectedDoubleClick?.({ x, y });
+    // The pair is complete, so there is nothing left for a *third* pinch to
+    // complete: forgetting the point makes the next one a fresh single click
+    // instead of another injected pair a moment later.
+    this.lastDownPoint = null;
+  }
+
+  /**
+   * Whether the second click is on the same target as the first.
+   *
+   * Without this, two quick pinches on *different* things would be merged into a
+   * double-click on the first one. Only the target size can tell them apart, so
+   * an unanswered probe errs towards pairing: a missed double-click is the
+   * complaint being fixed, and two pinches on two different targets inside half
+   * a second is far rarer than one pair.
+   *
+   * A window-sized answer is rejected: in a maximised Explorer window that
+   * rectangle is the whole window, so two folders inside it would pair. The cap
+   * in `targetExtentFromWindow` does the same job for the window probe.
+   */
+  private secondClickIsOnTheSameTarget(x: number, y: number): boolean {
+    const first = this.lastDownPoint;
+    if (!first) return true;
+    const extent = this.lastTargetExtent;
+    if (extent === null || !Number.isFinite(extent) || extent <= 0) return true;
+    const screen = screenSize();
+    if (screen.width > 0 && screen.height > 0) {
+      if (extent >= Math.sqrt(screen.width * screen.height) * 0.5) return false;
+    }
+    return Math.hypot(x - first.x, y - first.y) <= snapRadiusPx(extent);
   }
 
   /**
@@ -1297,10 +2182,22 @@ export class SystemPointer {
     this.send('N');
   }
 
-  /** Toggle Windows voice typing (Win+H) for the dictation gesture. */
-  toggleDictation(): void {
+  /**
+   * Hold the dictation app's push-to-talk chord (Ctrl+Space) down.
+   *
+   * Called when the cup at the mouth starts dictation and only released by
+   * `stopDictation`, so recording lasts exactly as long as the hand stays at the
+   * mouth.
+   */
+  startDictation(): void {
     if (!this.supported) return;
-    this.send('H');
+    this.send('DS');
+  }
+
+  /** Release the push-to-talk chord, which is what ends the recording. */
+  stopDictation(): void {
+    if (!this.supported) return;
+    this.send('DE');
   }
 
   /**
@@ -1357,7 +2254,7 @@ export class SystemPointer {
     ownerPid: number,
     allowHwnd?: string,
     at?: { x: number; y: number },
-  ): Promise<WindowTarget | null> {
+  ): Promise<GrabResult | null> {
     if (!this.supported) return Promise.resolve(null);
     // Only one grab can be outstanding; a newer one supersedes it.
     const previous = this.grabResolve;
@@ -1366,11 +2263,11 @@ export class SystemPointer {
 
     return new Promise((resolve) => {
       let settled = false;
-      const finish = (target: WindowTarget | null): void => {
+      const finish = (result: GrabResult | null): void => {
         if (settled) return;
         settled = true;
         if (this.grabResolve === finish) this.grabResolve = null;
-        resolve(target);
+        resolve(result);
       };
       this.grabResolve = finish;
       // The second argument is the one window of ours that may be grabbed: the
@@ -1548,6 +2445,32 @@ export class SystemPointer {
    * `W <hwnd> <left> <top> <right> <bottom> <zoomed>`.
    */
   private handleLine(line: string): void {
+    // The helper's coordinate space, reported once per spawn. Everything below
+    // assumes DIP, so the ratio is worked out here and applied to every reply
+    // and every command from this point on.
+    const helperScreen = parseScreenReply(line);
+    if (helperScreen) {
+      const dip = screenSize();
+      this.space = spaceScale(helperScreen, dip);
+      if (this.space.x !== 1 || this.space.y !== 1) {
+        log.error(
+          'pointer',
+          'The pointer helper is in a different pixel space to the display; converting coordinates.',
+          {
+            helper: `${helperScreen.width}x${helperScreen.height}`,
+            display: `${dip.width}x${dip.height}`,
+            scale: `${this.space.x.toFixed(3)}x${this.space.y.toFixed(3)}`,
+          },
+        );
+      } else {
+        log.info('pointer', 'Pointer helper space matches the display.', {
+          width: helperScreen.width,
+          height: helperScreen.height,
+        });
+      }
+      return;
+    }
+    line = scaleIncoming(line, this.space);
     if (line.startsWith('COUNT ')) {
       const resolve = this.countResolve;
       this.countResolve = null;
@@ -1559,6 +2482,40 @@ export class SystemPointer {
       const resolve = this.textFieldResolve;
       this.textFieldResolve = null;
       resolve?.(line.slice('TEXTFIELD '.length).trim() === 'True');
+      return;
+    }
+    if (line.startsWith('OWN ')) {
+      // "OWN <id> YES|NO"; only the probe whose id this is may consume it, so a
+      // late answer cannot decide a press aimed somewhere else.
+      const parts = line.slice('OWN '.length).trim().split(/\s+/);
+      const id = Number(parts[0]);
+      const pending = this.ownPointAnswer;
+      if (!pending || pending.id !== id) return;
+      this.ownPointAnswer = null;
+      pending.answer(parts[1] === 'YES');
+      return;
+    }
+    if (line.startsWith('DOUBLECLICK ')) {
+      const rules = parseDoubleClick(line);
+      if (rules) {
+        this.doubleClick = rules;
+        log.info('pointer', 'Double-click rules read from the system.', rules);
+      }
+      return;
+    }
+    if (line.startsWith('TARGET ')) {
+      // Only the probe whose id this is may consume the answer. A malformed or
+      // unsolicited line is ignored rather than allowed to release the waiting
+      // probe with the wrong size.
+      const parts = line.slice('TARGET '.length).trim().split(/\s+/);
+      const id = Number(parts[0]);
+      const pending = this.targetAnswer;
+      if (!pending || pending.id !== id) return;
+      this.targetAnswer = null;
+      const nums = parts.map(Number);
+      pending.answer(
+        parts[1] === 'NONE' || nums.some((n) => !Number.isFinite(n)) ? null : nums,
+      );
       return;
     }
     if (line.startsWith('BOUNDS ')) {
@@ -1576,6 +2533,14 @@ export class SystemPointer {
       }
       const [left, top, right, bottom] = nums as [number, number, number, number];
       resolve({ left, top, right, bottom });
+      return;
+    }
+    if (line === 'FULLSCREEN') {
+      // The window was found, but it kept its own fullscreen and cannot be
+      // moved. Distinct from NOWINDOW: the desktop shows a specific message.
+      const resolve = this.grabResolve;
+      this.grabResolve = null;
+      resolve?.({ kind: 'fullscreen' });
       return;
     }
     if (line === 'NOWINDOW') {
@@ -1604,13 +2569,16 @@ export class SystemPointer {
     ];
     const resolve = this.grabResolve;
     this.grabResolve = null;
-    resolve?.({ hwnd, left, top, right, bottom, zoomed: zoomed !== 0 });
+    resolve?.({ kind: 'window', target: { hwnd, left, top, right, bottom, zoomed: zoomed !== 0 } });
   }
 
   private send(line: string): void {
     if (this.disposed) return;
     this.ensure();
     if (!this.child) return;
+    // Every coordinate crosses the boundary here, so there is exactly one place
+    // that has to know about DIP versus the helper's pixels.
+    line = scaleOutgoing(line, this.space);
     if (!this.ready) {
       // Keep only the newest movement so a slow first start does not replay a
       // second of old positions before the latest one. Button transitions are
@@ -1741,6 +2709,16 @@ export class SystemPointer {
           }
           for (const queued of this.pending) this.write(queued);
           this.pending = [];
+          // Read the system's double-click rules rather than assuming Windows'
+          // defaults: they are per-user settings, and the double-click snap has to
+          // agree with what Windows is about to decide.
+          //
+          // `DQ`, not `Q`: `Q` means quit, and sending it here killed the helper
+          // the instant it came up.
+          this.write('DQ');
+          // And prove the helper's coordinate space matches the display before a
+          // single coordinate crosses it. See `coordinate-space.ts`.
+          this.write('SP');
           continue;
         }
         this.handleLine(line);

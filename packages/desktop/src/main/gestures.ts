@@ -191,6 +191,14 @@ export interface PointerFrameMessage {
   scrolling: boolean;
   /** False while hand control is disarmed: do not move the OS cursor. */
   armed: boolean;
+  /**
+   * True when the laptop camera can actually see the face this frame.
+   *
+   * `gaze` is held through a short lost-face grace, so a target on its own
+   * cannot distinguish "the user is still here" from "the user turned and the
+   * router is repeating its last answer". Optional for older service builds.
+   */
+  faceVisible: boolean;
   /** Which screen the head is on, decided by the same router as window releases. */
   gaze: 'laptop' | 'tablet' | null;
   at: number;
@@ -906,6 +914,9 @@ export class GestureBridge extends EventEmitter {
             scrolling: Boolean(msg.scrolling),
             // Older service builds omitted the field; they still move the cursor.
             armed: msg.armed === undefined ? true : Boolean(msg.armed),
+            // Likewise: assume a face when an older build does not say, so the
+            // laptop keeps its authority rather than suddenly deferring to iPad.
+            faceVisible: msg.faceVisible === undefined ? true : Boolean(msg.faceVisible),
             gaze,
             at: Number(msg.at ?? Date.now()),
           } satisfies PointerFrameMessage);

@@ -147,11 +147,14 @@ POINTER_POSITION_GAIN_Y = 3.8
 
 # Master multiplier over both gains, so sensitivity can be trimmed in one place.
 #
-# 1.0 was too fast to aim; 0.60 (the next tuning step) left the cursor needing a
-# large sweep to cross the screen, which reads as "slow". 0.75 sits between the
-# two: an ordinary hand movement still covers the screen, without the cursor
-# shooting past small targets. It is also the one value worth changing by feel,
-# so it can be overridden at launch without editing the source:
+# 1.0 was too fast to aim; 0.60 left the cursor needing a large sweep to cross
+# the screen, which reads as "slow" and - more importantly - made the right and
+# bottom edges unreachable inside a webcam frame. That is the "invisible
+# barrier": the cursor stopped before the edge while the hand was still moving.
+# 0.75 is the value that was last shipped and used comfortably, and it reaches
+# every edge inside a +-0.19 sweep. 0.68 had been tried to calm the aim, but it
+# put the edge back at +-0.21, which the hand cannot always cover, so this
+# returns to 0.75. Set it with the environment override:
 #
 #     set ORBIT_POINTER_GAIN=0.9
 #     npm start
@@ -168,7 +171,13 @@ def _env_float(name: str, default: float) -> float:
     return value if value > 0.0 else default
 
 
-POINTER_GAIN = _env_float("ORBIT_POINTER_GAIN", 0.75)
+# 0.75 -> 0.70 -> 0.62. Reported twice more: "still reduce the sensitivity and
+# speed... should feel natural and easy to use for any person." 0.70 was still
+# described as quick; 0.62 is a deliberately calm default - a 5% hand move now
+# covers about a seventh of the screen instead of a fifth, which is the sort of
+# response a newcomer can aim with. The edge is at +-0.23 of the frame, still
+# reachable in one comfortable sweep.
+POINTER_GAIN = _env_float("ORBIT_POINTER_GAIN", 0.62)
 
 # Exponential smoothing factor for the cursor, per frame at 30 fps. Landmark
 # position is far steadier than a derived normal, so this can be light.
@@ -186,8 +195,15 @@ POINTER_SMOOTHING = 0.30
 # cursor about a third of the way to the hand, which reads as input lag on every
 # gesture that starts from rest. 0.55 keeps the jitter-damping while letting the
 # cursor leave with the hand.
-POINTER_SMOOTHING_SLOW = 0.55
-POINTER_SMOOTHING_FAST = 0.95
+#
+# The fast end was 0.95 (almost no filtering), then 0.78. Reported after that:
+# "it should flow like liquid as opposed to teleporting in a very fast pace",
+# and then "still reduce the sensitivity and speed". 0.72 keeps a travelling
+# hand closely followed but takes the last quarter of the gap over several
+# frames, so a quick sweep glides in rather than snapping; 0.45 at rest gives
+# the cursor a calm anchor when aiming at small targets.
+POINTER_SMOOTHING_SLOW = 0.45
+POINTER_SMOOTHING_FAST = 0.72
 # Speed is measured in screen-fractions per 33 ms frame. Below SLOW_SPEED the
 # filter is at its heaviest; above FAST_SPEED it is nearly off.
 # Lowered 0.003 → 0.0015 so an ordinary aiming movement is already treated as
@@ -847,11 +863,154 @@ def peace_sign_pose(
     return peace_orientation(hand, world_hand, handedness=handedness)[0]
 
 
+def mouth_offsets(
+    hand: Sequence[object] | None,
+    face: Sequence[object] | None,
+) -> tuple[float, float, float, float] | None:
+    """How far the fist is from the mouth, to its side, how deep it sits, and
+    how far above/below the mouth it is.
+
+    Returns `(distance, lateral, depth, vertical)`, or None when the hand or the
+    face cannot be measured. All four are in face widths.
+
+    * `lateral` is the absolute horizontal offset: which side of the face the
+      mouth is on does not matter, only how far out the hand is.
+    * `depth` is *signed*, and negative means the fist is nearer the camera than
+      the mouth, i.e. in front of it. MediaPipe's landmark z grows away from the
+      camera, so a fist talking into its own palm reads negative while a fist
+      resting against the cheek reads about zero.
+    * `vertical` is the absolute vertical offset. A fist resting on the chin is
+      *below* the mouth by about half a face width; a fist cupped at the mouth is
+      only a little below it. That is what tells the two apart when the signed
+      depth is too small to use - see `mouth_close_vertical`.
+
+    `detect_fist` decides `at_mouth` on exactly these numbers, and the service
+    prints them while a fist is near the face, so the threshold can be set from
+    the user's own holds instead of from a guess.
+    """
+    if hand is None or face is None:
+        return None
+    width = face_width(face)
+    if width < 1e-6:
+        return None
+    centre = mouth_centre(face)
+    fist = fist_centre(hand)
+    if centre is None or fist is None:
+        return None
+    dx = fist.x - centre.x
+    dy = fist.y - centre.y
+    # z is noisy on a single webcam, so it is weighted lightly for the radial
+    # distance but kept at full scale for the sign-and-depth test, which only
+    # needs to know which side of the mouth plane the hand is on.
+    dz = fist.z - centre.z
+    distance = ((dx * dx + dy * dy + (dz * 0.35) ** 2) ** 0.5) / width
+    return (distance, abs(dx) / width, dz / width, abs(dy) / width)
+
+
 def detect_fist(
     hand: Sequence[object] | None,
     face: Sequence[object] | None,
     curl_threshold: float = FIST_CURL_THRESHOLD,
-    mouth_max_distance: float = 0.75,
+    mouth_max_distance: float = 0.95,
+    # How far to the *side* of the mouth a cup may be, in face widths.
+    #
+    # A fist resting against the cheek is the same distance from the mouth in
+    # every other respect - same height, same depth, same closed shape - and only
+    # its sideways offset gives it away, so a radial-only limit of 0.95 cannot
+    # tell the two apart. That is why dictation started "when I keep my fist next
+    # to my cheek".
+    #
+    # Set from live measurements, not from anatomy. With the service printing
+    # `fist near face: distance=… lateral=…` every second, one session produced
+    # these holds (distance ≈ lateral, so the offset was almost entirely
+    # sideways):
+    #
+    #   touching the lips        0.02 - 0.39   -> dictation
+    #   "a centimetre away"      0.55 - 0.70   -> wanted, refused by 0.55
+    #   resting on the cheek     0.78 - 0.92   -> must stay silent
+    #
+    # The first two attempts were both wrong for the same reason - they were
+    # guessed. 0.42 refused the real gesture; 0.55 refused the hand as soon as
+    # it was *near* the lips rather than on them, because pulling the fist back
+    # swings the knuckle midpoint sideways. 0.72 accepts every hold the user
+    # calls "next to the mouth" and still refuses every hold they call "on the
+    # cheek".
+    mouth_max_lateral: float = 0.72,
+    # A fist *this* close to the mouth is at the mouth even when its signed depth
+    # is small.
+    #
+    # Reported again and again as "dictation does not work": the hand is visibly
+    # cupped at the lips and nothing happens. The live log explains it - two real
+    # holds measured
+    #
+    #   distance=0.42 lateral=0.31 depth=-0.13   (a few centimetres out)
+    #   distance=0.28 lateral=0.02 depth=-0.03   (at the lips)
+    #
+    # and both were refused by the 0.15 depth gate by 0.02 and 0.12. Depth is a
+    # poor entry test at contact range: when the fist is against the mouth its
+    # knuckles are almost in the face plane by definition, so the *closer* the
+    # hand gets, the more surely it fails a test meant to prove it is in front.
+    # The depth gate still does its job at the distances where it matters (the
+    # 0.8-0.9 face-width cheek rest the user complained about reads depth ~0.0
+    # and stays out).
+    #
+    # Proximity alone is not enough: a hand resting on the chin is also close.
+    # `vertical` is what separates them. A cupped fist sits within about a third
+    # of a face width of mouth height; a chin rest is half a face width lower.
+    # The cup is accepted by proximity only when it is centred on the mouth in
+    # both the sideways and vertical axes.
+    mouth_close_distance: float = 0.65,
+    mouth_close_lateral: float = 0.45,
+    mouth_close_vertical: float = 0.35,
+    # How far in front of the mouth plane the fist has to be, in face widths.
+    #
+    # The lateral limit still accepted a hold where the hand was turned sideways
+    # against the cheek: the knuckle midpoint sits only ~0.4 face widths to the
+    # side, so it passed 0.72 while reading as "against the face" rather than
+    # "talking into the palm". The distinguishing coordinate is depth. A hand
+    # held out to dictate sits 0.2-0.5 face widths nearer the camera than the
+    # mouth; a hand resting on the cheek sits at the same depth as the face
+    # (~0.0) or slightly behind it. Requiring `depth <= -0.15` accepts the former
+    # with a margin wider than a jittering landmark, and refuses the latter
+    # without needing the hand to leave the mouth's neighbourhood.
+    #
+    # Raised from 0.10: reported as "I don't have to hug my lips to get the
+    # dictation going". 0.10 let the fist start dictation only when it was
+    # almost touching, so the comfortable hold the user actually makes - a few
+    # centimetres out - fell short. 0.15 still sits well inside the measured
+    # 0.2-0.5 in-front range, so a real dictation hold passes, while a hand
+    # pressed against the lips (depth ~0) is still refused.
+    front_min_depth: float = 0.15,
+    # Depth needed to *keep* a cup that is already running, in face widths.
+    #
+    # Reported: "once I start dictating and then I move slightly forward in my
+    # chair, it just stops dictating and then it does not recognize it anymore."
+    # Leaning forward moves the mouth towards the camera as well as the hand, so
+    # the signed depth shrinks towards the entry threshold; live readings during
+    # a held cup sat at -0.14 and -0.15, exactly straddling the 0.15 gate. A
+    # single frame on the wrong side ended the hold, and re-starting it needed
+    # both the 450 ms cup hold and another comfortable margin.
+    #
+    # A cup is judged more loosely once it exists. Exit is at half the entry
+    # depth, which a real hold keeps (measured -0.14 to -0.21) while a hand
+    # resting on the cheek (depth ~0) still falls outside it and releases.
+    mouth_exit_depth: float = 0.08,
+    # Curl needed to *keep* a cup that is already running.
+    #
+    # Reported: "Currently if I move even a little bit the dictation just stops."
+    # The live log showed the cup still true around each stop, but interleaved
+    # `pinch, not scroll: ... curls=[0.00 0.53 0.20 0.00]` frames - a hand held
+    # in front of the face relaxes between words, and the shared 0.65 gate is a
+    # *start* gate. Entering still needs a real fist; staying only needs a hand
+    # that has not opened. `GRAB_HOLD_CURL` is the same idea for drags.
+    mouth_hold_curl: float = 0.30,
+    # Lateral offset allowed to *keep* a running cup, in face widths.
+    #
+    # The entry limit (0.72) is what separates a cup from a fist resting on the
+    # cheek. A running cup drifts while the user speaks, and the depth gate still
+    # refuses a cheek hold (depth ~0), so the sideways limit can be looser once
+    # the cup exists without letting a resting hand in.
+    mouth_hold_lateral: float = 0.90,
     front_min_distance: float = 1.15,
     max_front_distance: float = 3.5,
     # Far edge of the "still in front" band once a grab is already held. A drag
@@ -863,6 +1022,8 @@ def detect_fist(
     scrolling: bool = False,
     world_hand: Sequence[object] | None = None,
     held: bool = False,
+    # True while a cup has already started (the machine's mouth hold exists).
+    mouth_active: bool = False,
 ) -> FistReading:
     """Classify a closed hand as "cupped at the mouth" or "fist held in front".
 
@@ -914,10 +1075,10 @@ def detect_fist(
         return FistReading(False, 0.0, False, False, float("inf"), False, True, "hand landmarks incomplete")
 
     curl = finger_curl(hand, world_hand)
-    dx = fist.x - centre.x
-    dy = fist.y - centre.y
-    dz = (fist.z - centre.z) * 0.35
-    distance = ((dx * dx + dy * dy + dz * dz) ** 0.5) / width
+    offsets = mouth_offsets(hand, face)
+    if offsets is None:
+        return FistReading(False, 0.0, False, False, float("inf"), False, True, "hand landmarks incomplete")
+    distance, lateral, depth, vertical = offsets
 
     # Use the same three-finger rule as the pinch gate. Averaging the index in
     # made a loose cup (or a pinch with a partly extended index) fall short of
@@ -927,20 +1088,65 @@ def detect_fist(
     # A grab that already exists is judged more loosely, so a fist that relaxes a
     # little mid-drag keeps the window instead of dropping it and forcing the user
     # to squeeze again. `held` is the caller's own `machine.grab_active`.
-    threshold = min(curl_threshold, GRAB_HOLD_CURL) if held else curl_threshold
+    #
+    # A cup that already exists is the same idea, with its own looser bar: a hand
+    # held in front of the face relaxes between words, and one frame of `curled`
+    # going false used to end the dictation. The *entry* still needs the full
+    # gate; staying only needs a hand that has not opened. See `mouth_hold_curl`.
+    if held:
+        threshold = min(curl_threshold, GRAB_HOLD_CURL)
+    elif mouth_active:
+        threshold = min(curl_threshold, mouth_hold_curl)
+    else:
+        threshold = curl_threshold
     curled = fist_pose(hand, threshold, world_hand=world_hand)
     if (
         not curled
         and not pinching
         and not scrolling
-        and curl_threshold < FIST_CURL_THRESHOLD
+        and (curl_threshold < FIST_CURL_THRESHOLD or mouth_active)
         and balled_fist(hand, world_hand)
     ):
         # The curl reading missed a tight, occluded fist. Reach still sees it.
-        # Only the lenient grab path uses this fallback; the shared strict gate
-        # still refuses a resting hand.
+        # Only the lenient grab and cup-hold paths use this fallback; the shared
+        # strict gate still refuses a resting hand.
         curled = True
-    at_mouth = curled and distance <= mouth_max_distance
+    # 0.75 -> 0.95 face widths.
+    #
+    # Reported: "when I bring my right fist next to my mouth it should turn on
+    # dictation", but nothing happened. 0.75 is the distance from the mouth to
+    # a fist pressed against it; a fist held *next to* it - the natural way to
+    # hold a dictation pose - measures 0.85-0.95 and landed in the dead zone
+    # between this band and `front_min_distance` (1.15), so the hand was neither
+    # a cup nor a grab. The two bands still do not touch: the gap is now
+    # 0.95-1.15, which is narrow but sufficient, and dictation's own hold is what
+    # keeps a hand drifting through it from flickering.
+    # Depth is judged with hysteresis. A cup that is already running only has to
+    # stay on the near side of `mouth_exit_depth`; a cup that is starting still
+    # has to reach `front_min_depth`. Without the split, a small lean forward
+    # shrank the measured depth under the entry threshold for one frame and the
+    # dictation stopped mid-sentence - see `mouth_exit_depth`.
+    depth_min = mouth_exit_depth if mouth_active else front_min_depth
+    # The sideways limit is loosened for a running cup for the same reason as the
+    # curl: the hand drifts as the user speaks, and a single frame just outside
+    # 0.72 ended dictation. A cheek hold is still refused by the depth gate, so
+    # widening this cannot let a resting hand start a cup - only keep one.
+    lateral_max = mouth_hold_lateral if mouth_active else mouth_max_lateral
+    # Contact-range cup: proximity plus a centred hold, independent of depth.
+    # See `mouth_close_distance`.
+    touching = (
+        distance <= mouth_close_distance
+        and lateral <= mouth_close_lateral
+        and vertical <= mouth_close_vertical
+    )
+    at_mouth = (
+        curled
+        and lateral <= lateral_max
+        and (
+            (distance <= mouth_max_distance and depth <= -depth_min)
+            or touching
+        )
+    )
 
     # A hand at the mouth is dictation, even if the same closed fingers also
     # look like a pinch or a scroll pose to the pointer detector.
@@ -1210,7 +1416,8 @@ def three_finger_pinch(
     pinch_on: float = 0.50,
     world_hand: Sequence[object] | None = None,
     open_curl: float = 0.75,
-    middle_margin: float = 0.20,
+    middle_margin: float = 0.30,
+    reach_middle_slack: float = 0.12,
     max_index_curl: float = 0.50,
 ) -> bool:
     """Thumb + index + middle pinched, with ring and pinky left open.
@@ -1220,15 +1427,25 @@ def three_finger_pinch(
     the thumb naturally rests beside the curled index, so distance alone would
     call a closed hand a pinch.
 
-    The middle tip must be *as close to the thumb as the index tip is*, not
-    merely within a loose absolute distance. A normal two-finger click brings
-    the index to the thumb while the extended middle stays a little further
-    away; with an absolute gate of `pinch_on + middle_margin` that two-finger
-    click was read as a scroll, and live data showed the resulting `scrolling`
-    state (and its cursor freeze) sticking for seconds. Comparing the two
-    distances is scale-free and matches the gesture: in a real three-finger
-    pinch both tips meet the thumb, so the distances differ by a few
-    hundredths of a hand width.
+    The middle tip must be *near the thumb*, not merely within a loose absolute
+    distance. A normal two-finger click brings the index to the thumb while the
+    extended middle stays a little further away; with an absolute gate of
+    `pinch_on + middle_margin` that two-finger click was read as a scroll, and
+    live data showed the resulting `scrolling` state (and its cursor freeze)
+    sticking for seconds. Comparing the two distances is scale-free and matches
+    the gesture: in a real three-finger pinch both tips meet the thumb.
+
+    The gap allowance was widened from 0.20 to 0.30 for detection accuracy: on
+    hardware the middle tip drifts a few hundredths off the thumb depending on
+    hand size and angle, and real scrolls were being refused (reported as "not
+    smooth"/"doesn't scroll"). The straight-index rules below still separate a
+    real scroll from the two-finger click, so the wider gap does not readmit it.
+
+    A *reaching* scroll gets one further concession (`reach_middle_slack`): when
+    the index is clearly straight (a deliberate scroll reach) the middle may sit
+    a little farther still, because a hand sweeping sideways naturally lets the
+    middle lag the thumb by a fraction. The relaxed-fist cup never reaches with
+    the index, so this cannot turn a fist into a wheel.
 
     The outer fingers stay open (`open_curl`), looser than the fist gate because
     people naturally keep them partly bent. A balled fist still exceeds it on
@@ -1259,11 +1476,19 @@ def three_finger_pinch(
     middle = middle_pinch_distance(hand)
     if index > pinch_on or middle > pinch_on:
         return False
-    if middle > index + middle_margin:
-        return False
 
     curls = _closure_curls(hand, world_hand)
     if len(curls) < len(FINGER_CHAINS):
+        return False
+
+    # The middle tip has to be near the thumb, but how near depends on whether
+    # the index is clearly reaching. A deliberate scroll keeps the index almost
+    # straight (`curls[0]` well under the fold gate), and on hardware the middle
+    # then lags the thumb by a few more hundredths while the hand sweeps. The
+    # straight-index branch below already rejects the cup and the fist, so this
+    # slack cannot readmit them - it only stops a real sweep being dropped.
+    slack = reach_middle_slack if curls[0] < max_index_curl * 0.6 else 0.0
+    if middle > index + middle_margin + slack:
         return False
     # A folded index means the hand is closed, not reaching.
     # A reaching index stays nearly straight; a fist folds it well past halfway.
@@ -1482,10 +1707,25 @@ class PinchLatch:
         open_curl_hold: float = 0.45,
         smooth_ms: float = 50.0,
         forget_ms: float = 400.0,
-        # A held switcher must outlast a wobble in the pose. The old 180 ms closed
-        # the shell's Alt+Tab while the hand was still travelling; 280 ms still
-        # commits promptly once the hand really opens.
-        off_ms: float = 280.0,
+        # A held switcher must outlast a wobble in the pose: the old 180 ms closed
+        # the shell's Alt+Tab while the hand was still travelling. It must not
+        # stack with the machine's own release grace, though.
+        #
+        # 280 -> 80 ms. The two delays are in series - this latch decides the
+        # pose is gone, then the machine waits `switch_release_ms` before it
+        # commits - and measured end to end they made opening the hand take
+        # 627 ms to close the switcher. That is the "takes a while for it to
+        # register that I left it" report.
+        #
+        # Most of that was redundant. Before this delay even starts the smoothed
+        # distances have to travel from a pinch (~0.25) across `pinch_off`
+        # (1.10), which the median-of-three plus the 50 ms smoothing already make
+        # cost ~90 ms of sustained open pose. The 280 ms was guarding against a
+        # single misread frame, and that single frame cannot move the median at
+        # all. 80 ms is two frames at 25 fps: it keeps the "two frames in a row"
+        # guarantee and drops the rest of the wait. The *missing hand* hold below
+        # is separate and unchanged - a tracker dropout still has to be survived.
+        off_ms: float = 80.0,
         hold_missing_ms: float = 450.0,
         front_on: float = LEFT_HAND_MIN_MOUTH_DISTANCE,
         # Distance from the face only decides whether a pinch may *start*. Once it
@@ -1856,6 +2096,14 @@ def pointer_position(
         return None
 
     # +y is down in image space and on screen, so both axes map straight through.
+    #
+    # One constant gain for the whole screen, deliberately. A curved response -
+    # extra gain towards the edges - reaches the corners with a smaller sweep but
+    # makes the hand move the cursor by a different amount in different places,
+    # which was reported as "literally at different sensitivities at different
+    # points on the screen" and feels wrong to aim with. A position device has to
+    # be uniform: the same hand movement is the same cursor movement everywhere,
+    # and speed is then one number (`POINTER_GAIN`) that can be set by feel.
     x = center + (anchor.x - center) * POINTER_POSITION_GAIN_X * POINTER_GAIN
     y = center + (anchor.y - center) * POINTER_POSITION_GAIN_Y * POINTER_GAIN
     return (max(0.0, min(1.0, x)), max(0.0, min(1.0, y)))
@@ -2256,7 +2504,42 @@ class PointerSmoother:
 def detect_pointer(
     hand: Sequence[object] | None,
     pinch_on: float = 0.50,
-    pinch_off: float = 0.68,
+    # 0.68 -> 0.60 -> 0.54. Back from 0.52: see below.
+    #
+    # Reported: "to double click you need to pinch then widen a lot and THEN
+    # pinch again; you can't just pinch rapidly without much gap in between your
+    # fingers." The release threshold is what decides how far the fingers must
+    # part, and 0.68 is a third of the way to an open hand (measured open at
+    # 1.03), so a second pinch meant opening the thumb right off the index. The
+    # press still needs <= 0.50, so the cycle keeps its hysteresis and cannot
+    # chatter on a hand held still - the latch below debounces the release in
+    # *time* (see `Machine.pinch_release_ms`), which is what makes the smaller
+    # gap safe.
+    #
+    # 0.54 is a smaller *opening* for the same reason: reported again as "the
+    # unpinch has to be wide enough or the double flick does not count." A
+    # deliberate second pinch only parts the thumb a little, and 0.60 was asking
+    # for more than that, so the two pinches merged into one long press and no
+    # double click fired. 0.54 leaves just 0.04 of hysteresis above the press
+    # gate, which is safe only because the release is debounced in time rather
+    # than trusted on a single frame.
+    #
+    # 0.54, and it stays there. Two attempts to lower it made clicking worse,
+    # not better, and both were reverted at the user's request:
+    #
+    #   0.54 -> 0.52 with the press gate 0.50 -> 0.48  ("nothing is clicking")
+    #   0.54 -> 0.52 with the press gate left at 0.50  ("even worse")
+    #
+    # So the distance between the fingers is not the knob this needs. The
+    # remaining lever is the *time* the thumb must stay open - see
+    # `Machine.pinch_release_ms` - because a rapid second pinch can come back
+    # together before a one-frame opening has lasted long enough to count.
+    #
+    # The gate must always stay above `pinch_on` (0.50): a hand resting between
+    # the two values would release and re-press on alternating frames and click
+    # forever. 0.54 leaves 0.04 of that hysteresis, which is safe only because
+    # the release is debounced in time rather than trusted on a single frame.
+    pinch_off: float = 0.54,
     min_confidence: float = 0.5,
     confidence: float = 1.0,
     was_pinching: bool = False,

@@ -19,6 +19,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import serve  # noqa: E402
+from orbit_gestures.geometry import PointerReading  # noqa: E402
 
 
 def test_a_brief_pass_in_front_of_the_face_keeps_the_cursor_alive() -> None:
@@ -77,3 +78,38 @@ def test_a_sideways_palm_does_not_wake_the_cursor() -> None:
         service._update_intent(now, dot=0.1, fd=2.0)
 
     assert not service._intent_active
+
+
+def test_a_pinch_outside_the_zone_still_presses() -> None:
+    """A pinch must reach the machine even while the cursor is frozen.
+
+    The intent gate freezes the cursor when the palm rolls off camera. It used to
+    do that by zeroing `pinch` and setting `hand_visible=False`, which the machine
+    treats as a lost hand: `_update_pointer` released the button with "Hand left
+    the frame." A mouse grip rolls the wrist, so the palm is often just outside the
+    zone when the fingers close - reported as "clicks don't register at all or
+    intermittently". The gate must freeze the position and keep the pinch.
+    """
+    from dataclasses import replace
+
+    service = serve.GestureService()
+    service._intent_active = False
+    service.pointer = (0.42, 0.61)
+
+    raw = PointerReading(
+        x=0.9,
+        y=0.9,
+        pinch=True,
+        pinch_distance=0.1,
+        hand_visible=True,
+        confidence=1.0,
+        reason="",
+        scrolling=False,
+    )
+
+    gated = service._freeze_pointer_out_of_zone(raw, now_ms=0, dot=0.1, fd=2.0)
+
+    assert gated.pinch, "the gate threw away the pinch"
+    assert gated.hand_visible, "the gate hid the hand, so the machine releases"
+    assert (gated.x, gated.y) == (0.42, 0.61), "the gate let the cursor wander"
+    assert gated is not raw, "an out-of-zone reading must be replaced, not reused"

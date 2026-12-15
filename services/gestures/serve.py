@@ -57,6 +57,7 @@ from orbit_gestures.geometry import (  # noqa: E402
     finger_curls_3d,
     GRAB_CURL_THRESHOLD,
     landmark_payload,
+    mouth_offsets,
     middle_pinch_distance,
     PinchLatch,
     palm_frame,
@@ -184,6 +185,14 @@ POINTER_LABEL_GRACE_MS = 1000
 # How often a pinch that did not become a scroll may be described in the log.
 # See the `pinch, not scroll:` line.
 PINCH_DIAG_MS = 1000
+# How often the frozen cursor may be explained in the log. A pinch that does not
+# click now looks the same from the outside as one that does: this line says
+# whether the palm was outside the gesture zone when the fingers closed.
+INTENT_DIAG_MS = 2000
+
+# How far a closed fist may be from the mouth (in face widths) and still be
+# described in the log. See the `fist near face:` line.
+MOUTH_DIAG_FACE_WIDTHS = 1.35
 # How long a "closed" left hand is believed after the last frame that looked
 # closed. The detector drops the pose for tens of milliseconds at a time while the
 # hand sweeps, and the desktop swipe is measured as accumulated travel - so a
@@ -331,8 +340,16 @@ REOPEN_COOLDOWN_S = 8.0
 class GestureService:
     def __init__(self) -> None:
         migrate_legacy_state(_STATE_DIR, GAZE_FILE.name)
+        # `hold_ms` is deliberately left at the machine's default.
+        #
+        # It used to be pinned to 600 ms here, which silently undid every
+        # shortening of the cup hold in `GestureConfig`: the tunable in the
+        # machine said 450 and the running service still waited 600, so the
+        # dictation gesture kept feeling unresponsive no matter what the
+        # defaults said. Only the values that genuinely differ at runtime are
+        # overridden now.
         self.machine = MouthGestureMachine(
-            GestureConfig(hold_ms=600, cooldown_ms=1500, lost_tracking_grace_ms=400)
+            GestureConfig(cooldown_ms=1500, lost_tracking_grace_ms=400)
         )
         self.clients: set[ServerConnection] = set()
         # Non-blocking send path.
@@ -361,6 +378,9 @@ class GestureService:
         self.last_status = 0.0
         self.last_pointer = 0.0
         self.running = True
+        # The last status frame sent, or empty until the tracker is live. Handed
+        # to a client that connects late so it does not have to wait a frame
+        # interval, or a whole camera start, to learn where things stand.
         self._last_state: dict[str, Any] = {}
         # Velocity history for throws, and the pinch edge state for release.
         self.throws = ThrowTracker()
@@ -397,6 +417,12 @@ class GestureService:
         self._scroll_seen_ms = 0
         # Last time a pinch was reported without a scroll. See PINCH_DIAG_MS.
         self._pinch_diag_ms = -PINCH_DIAG_MS
+        # Last time the cursor was frozen for being out of the gesture zone.
+        # See INTENT_DIAG_MS.
+        self._intent_diag_ms = -INTENT_DIAG_MS
+        # Last time a closed fist near the face was described. See
+        # MOUTH_DIAG_FACE_WIDTHS and the `fist near face:` line.
+        self._mouth_diag_ms = -PINCH_DIAG_MS
         # Where the hand that is driving the cursor was last frame. Used to keep
         # the same hand chosen when a second one also claims to be the right hand.
         self._pointer_anchor: tuple[float, float] | None = None
@@ -499,7 +525,11 @@ class GestureService:
     async def handler(self, ws: ServerConnection) -> None:
         self.clients.add(ws)
         try:
-            # Send the current snapshot immediately so a late-joining UI is not blank.
+            # Send the current snapshot immediately so a late-joining UI is not
+            # blank. Once frames are flowing that is the last real status, so the
+            # client learns the camera is live at once instead of waiting for the
+            # next one; before the first frame there is nothing to say and the
+            # placeholder is deliberately marked so the client keeps waiting.
             await ws.send(json.dumps(self._last_state or {"type": "status", "initial": True}))
             async for raw in ws:
                 await self.on_command(raw)
@@ -664,6 +694,16 @@ class GestureService:
         if not self.clients:
             return
         data = json.dumps(payload)
+        if key == "status":
+            # Remembered, not just sent: a window that connects after the camera
+            # is already running used to be sent `{"initial": True}` - a
+            # placeholder that was never replaced, because nothing ever assigned
+            # `_last_state`. The desktop correctly ignores it and waits for a real
+            # status, which is up to STATUS_HZ away; but a *renderer* that reloads
+            # while the service is running then saw no camera state at all and
+            # re-showed the "Starting the camera" animation over a working camera.
+            # Handing over the latest snapshot costs one message.
+            self._last_state = payload
         if key is None:
             if len(self._events) == self._events.maxlen:
                 self.dropped += 1
@@ -778,6 +818,42 @@ class GestureService:
             else:
                 self._intent_in_since = None
 
+    def _freeze_pointer_out_of_zone(
+        self,
+        pointer: "PointerReading",
+        now_ms: int,
+        dot: float,
+        fd: float,
+    ) -> "PointerReading":
+        """Freeze the cursor when the palm is not in the gesture zone.
+
+        Returns the reading the machine should see. The *position* is replaced
+        with the last in-zone point; nothing else is, so a pinch still presses
+        where the cursor already is. See the call site for why each part matters.
+        """
+        frozen = self.pointer if self.pointer is not None else (pointer.x, pointer.y)
+        gated = dataclass_replace(
+            pointer,
+            x=frozen[0],
+            y=frozen[1],
+            reason="not in gesture zone",
+        )
+        if now_ms - self._intent_diag_ms >= INTENT_DIAG_MS:
+            self._intent_diag_ms = now_ms
+            # Whether a pinch is travelling with the frozen point. The gate used
+            # to drop it, so a close that landed while the palm was out of the
+            # zone pressed nothing and there was no way to tell that from a
+            # pinch the detector never saw. This line separates the two.
+            pinch_note = "pinch forwarded" if pointer.pinch else "no pinch"
+            print(
+                "[orbit-gestures] cursor frozen: palm not in the gesture zone "
+                f"(dot={dot:+.2f} need >{INTENT_DOT_ON:.2f}, "
+                f"mouth={fd:.2f} need >={INTENT_MIN_FACE_DISTANCE:.2f}, "
+                f"{pinch_note})",
+                file=sys.stderr,
+            )
+        return gated
+
     async def _open_tracker(self) -> bool:
         """Open the camera, waiting out another app that still holds it.
 
@@ -796,6 +872,11 @@ class GestureService:
         problem.
         """
         delay = 1.0
+        # Cleared *before* the camera is touched, not after it opens. Once a new
+        # tracker is live the next status is only a frame away, and a client that
+        # connects in that gap would otherwise be handed the previous session's
+        # snapshot and told the camera was running with numbers it no longer has.
+        self._last_state = {}
         while self.running:
             try:
                 self.tracker = await asyncio.to_thread(Tracker, MODELS_DIR, CAMERA_INDEX)
@@ -1265,7 +1346,38 @@ class GestureService:
                 # the pickup band must not end the drag when the hand sweeps out
                 # to the side. See `detect_fist`'s `held` note.
                 held=self.machine.grab_active,
+                # A cup that has already started is judged against the looser
+                # exit depth, so leaning forward in the chair does not shrink
+                # the measured depth past the entry gate and drop dictation
+                # mid-sentence. See `detect_fist`'s `mouth_exit_depth`.
+                mouth_active=self.machine.mouth_active,
             )
+
+            # What the mouth test actually measured, once a second while a closed
+            # fist is near the face.
+            #
+            # "The dictation gesture does nothing at the mouth" has two very
+            # different causes - the hand never being read as closed, and the
+            # hold landing just outside the sideways limit - and from the outside
+            # they look identical. Printing distance and lateral offset makes
+            # `detect_fist`'s decision readable, and those two numbers are what
+            # the threshold should be set from. Throttled, and only near the
+            # face, so an ordinary pointing hand adds nothing to the log.
+            if (
+                self.machine.armed
+                and fist.curled
+                and now_ms - self._mouth_diag_ms >= PINCH_DIAG_MS
+            ):
+                offsets = mouth_offsets(hand, face)
+                if offsets is not None and offsets[0] <= MOUTH_DIAG_FACE_WIDTHS:
+                    self._mouth_diag_ms = now_ms
+                    print(
+                        "[orbit-gestures] fist near face: "
+                        f"distance={offsets[0]:.2f} lateral={offsets[1]:.2f} "
+                        f"depth={offsets[2]:.2f} vertical={offsets[3]:.2f} "
+                        f"at_mouth={str(fist.at_mouth).lower()} ({fist.reason})",
+                        file=sys.stderr,
+                    )
 
             # A hand at the mouth is dictation, never a pointer click or a
             # wheel. The closed fingers can produce a pinch-shaped reading on
@@ -1316,15 +1428,30 @@ class GestureService:
             # the grab and the dictation it was meant to enable. The pointer is
             # still frozen while the palm is out of zone; a curled hand simply
             # keeps its ability to grab or dictate.
-            if not self._intent_active and not self.machine.grab_active:
-                pointer = dataclass_replace(
-                    pointer,
-                    x=0.0,
-                    y=0.0,
-                    pinch=False,
-                    hand_visible=False,
-                    reason="not in gesture zone",
-                )
+            #
+            # The press must survive the gate too. Zeroing `pinch` and hiding
+            # the hand made a real pinch read as "hand left the frame" to the
+            # machine, which released the button and dropped the click. Aiming
+            # with a mouse grip rolls the wrist, so the palm is often just
+            # outside the zone exactly when the fingers close - reported as
+            # "clicks don't register". Freeze the position at the last point the
+            # cursor was allowed to be, and keep the pinch and the hand: the
+            # cursor cannot wander under a resting hand, but a deliberate pinch
+            # still presses exactly where the cursor already is.
+            #
+            # A press also keeps the gate open. With the pinch forwarded but the
+            # cursor frozen, a pinch that closed just outside the zone pressed
+            # and then every following frame reported the same position, so the
+            # hand could not drag the thing it had just picked up. Holding the
+            # gate open for the duration of the press is what makes a click that
+            # lands also become a drag; letting go of the pinch ends it.
+            #
+            # Reported as clicks that "register not at all or intermittently":
+            # the cursor then froze a few pixels from the target and the next
+            # pinch pressed there instead of where the user was aiming.
+            pressing = bool(pointer.pinch or self.machine.pinching)
+            if not self._intent_active and not self.machine.grab_active and not pressing:
+                pointer = self._freeze_pointer_out_of_zone(pointer, now_ms, dot, fd)
                 if not fist.curled:
                     fist = dataclass_replace(fist, in_front=False, at_mouth=False)
 
@@ -1522,6 +1649,13 @@ class GestureService:
                         # control is disarmed, without losing the position the
                         # preview still wants to draw.
                         "armed": self.machine.armed,
+                        # Whether the router actually has a face this frame. The
+                        # gaze target below is held through a short lost-face
+                        # grace, so it alone cannot tell "the user is still here"
+                        # from "the user turned and the router is holding its old
+                        # answer". The desktop uses this to decide when the iPad
+                        # is allowed to be the witness instead.
+                        "faceVisible": self.pose is not None,
                         "gaze": self.router.release_target(),
                         "peaceProgress": round(peace_progress, 2),
                         "paused": not self.machine.armed,
@@ -1856,6 +1990,19 @@ class GestureService:
 
             for event in events:
                 self._annotate(event)
+                # Dictation is silent: unlike a click there is no on-screen
+                # feedback until the microphone opens, and the service and the
+                # desktop log to different files. A single line per start, stop,
+                # hold and cancel is what tells "the cup was never recognised"
+                # apart from "the desktop dropped the event".
+                if event.kind.startswith("dictation") or event.kind in (
+                    "gesture.hold",
+                    "gesture.cancel",
+                ):
+                    print(
+                        f"[orbit-gestures] {event.kind}: {event.message}",
+                        file=sys.stderr,
+                    )
                 if event.kind == "desktop.switch":
                     # Remember it for DESK_SWITCH_PINCH_VETO_MS: the same hand must
                     # not open the window switcher straight afterwards.

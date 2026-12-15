@@ -776,9 +776,28 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
     fistLostAtRef.current = 0;
     pinchLostAtRef.current = 0;
 
+    const hand = mirrored(rawHand);
+
+    // -- fist: reported on change, so the laptop can finish a carry ---------
+    //
+    // This runs *before* the gaze gate on purpose. A fist is the one gesture the
+    // laptop cannot see while the user is at the iPad, and the iPad's own face
+    // reading can drop to "no face" for a frame or two while the hand is still
+    // right there. Gating the report on a live gaze meant a hand opened during
+    // one of those dropouts was never reported: the laptop waited for a release
+    // the iPad had already watched happen, and the transfer silently expired.
+    // The hand model only runs while this device believes it is being looked at
+    // (or while a fist is already held), so reporting the transition cannot
+    // steal a gesture from the laptop.
+    const curl = fingerCurl(hand);
+    const isFist = curl >= (fistRef.current ? FIST_EXIT : FIST_ENTER);
+    fistRef.current = isFist;
+    reportFist(isFist);
+
     // Only the user facing the iPad may drive it. When they turn to the laptop
     // we hide the cursor and end any drag rather than acting on hand motion the
-    // laptop should own.
+    // laptop should own. The fist transition above is deliberately exempt: it is
+    // the half of the carry the laptop cannot witness.
     if (gazeRef.current.opinion !== true) {
       const smooth = smoothRef.current;
       if (smooth) releasePinch(smooth.x, smooth.y);
@@ -788,24 +807,14 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
       return;
     }
 
-    const hand = mirrored(rawHand);
     const palm = palmCentre(hand);
     if (!palm) {
       clearPointer(now);
       return;
     }
 
-    // -- fist: reported on change, so the laptop can finish a carry ---------
-    const curl = fingerCurl(hand);
-    const isFist = curl >= (fistRef.current ? FIST_EXIT : FIST_ENTER);
-    fistRef.current = isFist;
-    // A fist is not a pointer gesture, but it still has to be reported: it is
-    // half of the window-carry gesture. The pointer keeps following the palm in
-    // the same frame, so opening the hand does not lose the cursor.
-    reportFist(isFist);
-
-    // The right hand is a fist only when the right hand is a fist; paging moved
-    // to the left hand above, so nothing here turns a page.
+    // A fist is not a pointer gesture, but the pointer keeps following the palm
+    // in the same frame, so opening the hand does not lose the cursor.
 
     // A small dead zone around the fixed frame centre.
     //
