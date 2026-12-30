@@ -744,6 +744,14 @@ table.simple td:first-child {
 
 .gesture-grid {
   align-items: start;
+  /* The preview is a check that the hand is seen, not the page's subject. */
+  grid-template-columns: minmax(0, 340px) minmax(0, 1fr);
+}
+
+@media (max-width: 820px) {
+  .gesture-grid {
+    grid-template-columns: minmax(0, 340px);
+  }
 }
 
 .gesture-stage {

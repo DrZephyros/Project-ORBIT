@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import threading
 import time
@@ -25,6 +26,7 @@ import numpy as np
 from mediapipe.tasks.python import vision
 from mediapipe.tasks.python.core.base_options import BaseOptions
 
+from .exposure import AUTO, ExposureGovernor
 from .geometry import swap_handedness
 
 MODELS = {
@@ -202,6 +204,9 @@ class FrameGrabber:
         self._thread: threading.Thread | None = None
         self.reads = 0
         self.failures = 0
+        # Device settings waiting to be applied between two reads. OpenCV's
+        # capture object is not safe to `set` while another thread reads it.
+        self._pending: list[Callable[[], None]] = []
         # How fast the *device* is delivering, measured in the thread that talks
         # to it. This is what separates "the camera is slow" from "our loop is
         # slow": the loop only ever sees the wait for a frame, which is the
@@ -230,8 +235,26 @@ class FrameGrabber:
         if thread is not None:
             thread.join(timeout=1.0)
 
+    def submit(self, action: Callable[[], None]) -> None:
+        """Run `action` on the grabber thread, between two reads."""
+        with self._cond:
+            self._pending.append(action)
+
+    def _run_pending(self) -> None:
+        with self._cond:
+            actions, self._pending = self._pending, []
+        for action in actions:
+            try:
+                action()
+            except Exception:  # noqa: BLE001 - a setting must not kill capture
+                pass
+            # The old rate says nothing about the new setting.
+            self.interval_ms = 0.0
+            self._last_read_at = None
+
     def _loop(self) -> None:
         while not self._stopped.is_set():
+            self._run_pending()
             try:
                 ok, frame = self._read_frame()
             except Exception:  # noqa: BLE001 - a dead device must not kill the thread
@@ -415,6 +438,13 @@ class Tracker:
             )
 
         self.camera_index = camera_index
+        self.exposure = ExposureGovernor()
+        # Exposure control is only meaningful on the Windows backends.
+        # ORBIT_CAMERA_EXPOSURE=auto leaves the camera entirely alone.
+        self.exposure_enabled = (
+            sys.platform == "win32"
+            and os.environ.get("ORBIT_CAMERA_EXPOSURE", "").strip().lower() != "auto"
+        )
         # One dedicated thread for inference, for the life of the tracker.
         #
         # `asyncio.to_thread` hands work to the loop's *default* executor, which
@@ -678,6 +708,10 @@ class Tracker:
         capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
         capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
         capture.set(cv2.CAP_PROP_FPS, CAMERA_TARGET_FPS)
+        # Manual exposure can outlive the process that set it (the service is
+        # killed, not asked to exit), so every open starts from automatic.
+        if sys.platform == "win32":
+            capture.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1)
 
     @staticmethod
     def _describe_capture(capture: cv2.VideoCapture) -> str:
@@ -724,6 +758,7 @@ class Tracker:
         self.capture_description = description
         self.measured_fps = rate
         self.capture = capture
+        self.exposure.reset()
         self.grabber = FrameGrabber(self.capture.read)
         self.grabber.start()
         return True
@@ -808,6 +843,12 @@ class Tracker:
         # this is the only way to tell "camera delivered nothing" from "nobody
         # is in front of it".
         frame_mean = float(frame.mean())
+        if self.exposure_enabled:
+            self._govern_exposure(frame_mean)
+            # A short exposure is darker; lift it for the landmarkers. The
+            # reported `frame_mean` stays that of the real picture.
+            if self.exposure.manual and 0.0 < frame_mean < 90.0:
+                frame = cv2.convertScaleAbs(frame, alpha=min(1.8, 100.0 / frame_mean))
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         image = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))
         self.last_preprocess_ms = (time.monotonic() - preprocess_started) * 1000.0
@@ -920,9 +961,36 @@ class Tracker:
             frame_mean=frame_mean,
         )
 
+    def _govern_exposure(self, frame_mean: float) -> None:
+        fps = self.device_fps
+        action = self.exposure.observe(time.monotonic(), fps, frame_mean)
+        if action is None:
+            return
+        capture = self.capture
+        governor = self.exposure
+        print(
+            f"[orbit-gestures] camera exposure -> {action} "
+            f"(camera {fps:.1f} fps, mean {frame_mean:.0f})",
+            file=sys.stderr,
+        )
+
+        def apply() -> None:
+            if action == AUTO:
+                capture.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1)
+            elif not capture.set(cv2.CAP_PROP_EXPOSURE, action):
+                governor.reject()
+                print(
+                    "[orbit-gestures] this camera does not accept manual exposure",
+                    file=sys.stderr,
+                )
+
+        self.grabber.submit(apply)
+
     def release(self) -> None:
         try:
             self.grabber.stop()
+            if self.exposure.manual:
+                self.capture.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1)
             self.capture.release()
         finally:
             self.hand.close()

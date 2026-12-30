@@ -302,18 +302,31 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     let raf = 0;
+    // What is on the canvas now. Status arrives at about 12 Hz while this loop
+    // runs at the display rate, so most frames have nothing new to draw.
+    let drawn_status: unknown;
+    // Kept by an observer: measuring the element every frame forces layout.
+    let cssWidth = 0;
+    let cssHeight = 0;
+    const observer = new ResizeObserver(([entry]) => {
+      cssWidth = entry?.contentRect.width ?? 0;
+      cssHeight = entry?.contentRect.height ?? 0;
+    });
+    observer.observe(canvas);
 
     const draw = (): void => {
       raf = requestAnimationFrame(draw);
-      const rect = canvas.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
-      const w = Math.round(rect.width * dpr);
-      const h = Math.round(rect.height * dpr);
+      const w = Math.round(cssWidth * dpr);
+      const h = Math.round(cssHeight * dpr);
       if (w === 0 || h === 0) return;
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
+      } else if (statusRef.current === drawn_status) {
+        return;
       }
+      drawn_status = statusRef.current;
 
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, w, h);
@@ -467,7 +480,10 @@ export function GesturesPage({ camera, state, setState }: SharedProps) {
     };
 
     raf = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      cancelAnimationFrame(raf);
+      observer.disconnect();
+    };
   }, []);
 
   const labels = status ? identify(status) : [];

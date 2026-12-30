@@ -993,6 +993,36 @@ def test_cup_at_mouth_wins_over_a_pinch_reading() -> None:
     check("the cup is still curled", reading.curled, reading.reason)
 
 
+def test_a_pointing_pinch_at_the_lips_is_a_click_not_dictation() -> None:
+    """Reported: "the dictation gesture keeps getting activated out of nowhere".
+
+    The desktop log shows the pointer hand clicking near the face:
+    `pinch, not scroll: index=0.49 ... curls=[0.00 0.20 0.05 0.00]` on one frame
+    and `fist near face ... at_mouth=true` on the next, with dictation starting
+    400 ms later while the user was clicking. A pinch holds the thumb to the tip
+    of a *straight* index; a cup folds the index into the palm (live pinches read
+    0.00-0.30, a fist 0.71-0.94). `at_lips` ignored that difference, so any click
+    made near the face could start dictation.
+    """
+    face = make_face()
+    hand = make_anatomical_hand(Point(0.5, 0.42), curled=True)
+    mcp = hand[HAND_INDEX_MCP]
+    hand[HAND_INDEX_TIP] = Point(mcp.x, mcp.y - 0.145)
+    hand[HAND_THUMB_TIP] = Point(mcp.x, mcp.y - 0.145)
+    reading = detect_fist(hand, face, pinching=True)
+    check(
+        "a pointing pinch at the lips is not a mouth cup",
+        not reading.at_mouth,
+        reading.reason,
+    )
+
+    # The cup it must not break: a closed fist at the lips still dictates.
+    cup = detect_fist(
+        make_anatomical_hand(Point(0.5, 0.42), curled=True), face, pinching=True
+    )
+    check("a closed fist at the lips still dictates", cup.at_mouth, cup.reason)
+
+
 def test_close_cup_at_contact_range_is_detected() -> None:
     """The real holds that were refused, from the live log.
 
@@ -1030,11 +1060,22 @@ def test_close_cup_at_contact_range_is_detected() -> None:
 
     chin = fist_at(0.0, 0.50, 0.0)
     reading = detect_fist(chin, face)
-    check("a hand resting on the chin is not a cup", not reading.at_mouth, reading.reason)
+    # One camera cannot tell this from a fist held in front of the mouth, which
+    # also appears below it. The in-front hold wins.
+    check("a fist just below the mouth is a cup", reading.at_mouth, reading.reason)
 
-    cheek = fist_at(0.85, 0.0, 0.0)
+    # The holds from the 2026-12-30 log: in front, well below in the frame, with
+    # a positive (meaningless) depth reading.
+    for lateral_, vertical_, depth_ in ((0.28, 1.30, 0.22), (0.14, 1.24, 0.27), (0.22, 1.23, -0.07)):
+        held_out = detect_fist(fist_at(lateral_, vertical_, depth_), face)
+        check(f"a fist held in front at vertical {vertical_} is a cup", held_out.at_mouth, held_out.reason)
+
+    chest = detect_fist(fist_at(0.0, 2.2, 0.0), face)
+    check("a fist at chest height is not a cup", not chest.at_mouth, chest.reason)
+
+    cheek = fist_at(1.0, 0.0, 0.0)
     reading = detect_fist(cheek, face)
-    check("a hand resting on the cheek is not a cup", not reading.at_mouth, reading.reason)
+    check("a hand out past the cheek is not a cup", not reading.at_mouth, reading.reason)
 
 
 def test_fist_in_front_is_detected() -> None:
@@ -1134,7 +1175,7 @@ def test_midway_hand_is_in_neither_band() -> None:
     before the grab band starts at 1.15.
     """
     face = make_face()
-    reading = detect_fist(make_fist(Point(0.5, 0.62), closed=True), face)
+    reading = detect_fist(make_fist(Point(0.68, 0.55), closed=True), face)
     check(
         "a fist part-way between mouth and front does nothing",
         not reading.at_mouth and not reading.in_front,
@@ -1185,13 +1226,12 @@ def test_a_fist_next_to_the_mouth_dictates() -> None:
 def test_a_fist_on_the_cheek_does_not_dictate() -> None:
     """Reported: the dictation gesture fired with the fist next to the cheek.
 
-    A cheek hold is the same distance from the mouth as a mouth hold (0.93 vs
-    0.80 face widths here) and the same closed shape; only the sideways offset
-    differs, at half a face. It must do nothing at all - not dictate, and not
+    Only the sideways offset separates this from a mouth hold: depth cannot be
+    measured between a hand and a face. This fixture is 0.95 face widths out. It must do nothing at all - not dictate, and not
     grab the focused window either.
     """
     face = make_face()
-    cheek = detect_fist(make_fist(Point(0.65, 0.52), closed=True, z=0.0), face)
+    cheek = detect_fist(make_fist(Point(0.69, 0.52), closed=True, z=0.0), face)
     check(
         "a fist resting on the cheek does not dictate",
         not cheek.at_mouth,
@@ -1260,7 +1300,7 @@ def test_a_running_cup_survives_a_sideways_drift() -> None:
 
     Reported: "I want it to work whenever I cup my fist in front of my mouth in
     any direction (right, centre or left)". Entry now accepts lateral up to
-    1.05 face widths as long as the fist is in front of the mouth plane, and a
+    0.86 face widths, and a
     running cup keeps it out to `mouth_hold_lateral` (1.25).
     """
     face = make_face()
@@ -3600,6 +3640,47 @@ def test_brief_pinch_does_not_click() -> None:
     events.extend(feed(machine, 0, pointer=(0.5, 0.5), pinching=True))
     events.extend(feed(machine, 60, pointer=(0.5, 0.5), pinching=False))
     check("a passing pinch does not press", not any(e.kind == "pointer.press" for e in events))
+
+
+def test_a_blinking_pinch_still_presses_promptly() -> None:
+    """Reported: "I have to hold the pinch for so long before it registers".
+
+    On a real hand the thumb-to-index distance sits within a few hundredths of
+    the 0.50 gate - the desktop log shows it crossing back and forth every frame
+    or two. Clearing the press settle on the *first* open frame restarted it
+    each time, and at the 17 fps this hardware runs at the press landed 531 ms
+    after the fingers first closed (see `tests/pinch_latency_probe.py`). One
+    missed frame must cost one frame, not the whole settle.
+    """
+    frame = 59  # the ~17 fps the camera actually delivers
+    machine = MouthGestureMachine(GestureConfig(pinch_settle_ms=20))
+    machine.arm(0)
+    events = []
+    t = 0
+    # Closed, missed, closed, missed, closed: the pattern the log shows.
+    for pinching in (True, False, True, False, True):
+        events.extend(feed(machine, t, pointer=(0.5, 0.5), pinching=pinching))
+        t += frame
+    presses = [e for e in events if e.kind == "pointer.press"]
+    check(
+        "a pinch that blinks presses promptly",
+        bool(presses) and presses[0].at_ms <= 2 * frame,
+        str([p.at_ms for p in presses]),
+    )
+
+    # ...but a hand that really opens drops the pending pinch instead of
+    # pressing a frame or two later at whatever it is now pointing at.
+    opened = MouthGestureMachine(GestureConfig(pinch_settle_ms=20))
+    opened.arm(0)
+    events = []
+    t = 0
+    for pinching in (True, False, False, False, True):
+        events.extend(feed(opened, t, pointer=(0.5, 0.5), pinching=pinching))
+        t += frame
+    check(
+        "an open hand does not press late",
+        not any(e.kind == "pointer.press" for e in events),
+    )
 
 
 def test_opening_and_closing_presses_again() -> None:

@@ -92,13 +92,13 @@ class GestureConfig:
     # stop; 320 still covers the 2-3 dropped frames the grace exists for.
     dictation_gap_ms: int = 320
     # How near the mouth a cup must stay, while it is still approaching, to earn
-    # the long dropout grace. The same 0.95 as `detect_fist`'s entry distance.
-    dictation_approach_distance: float = 0.95
+    # the long dropout grace. Covers `detect_fist`'s dictation zone.
+    dictation_approach_distance: float = 1.4
     # How near the mouth a running cup must stay to earn the long grace, in face
-    # widths. Just beyond the 0.95 entry band, so a frame that drifts out of the
+    # widths. Just beyond the entry zone, so a frame that drifts out of the
     # cup still counts as "near" rather than "lowered"; a hand passing down
     # through the grab band (1.15+) is beyond it and releases normally.
-    dictation_near_distance: float = 1.2
+    dictation_near_distance: float = 1.5
     # Tracking grace while dictation is running and the hand is still in view.
     #
     # `lost_tracking_grace_ms` (400) is tuned for grabs, where the hand is the
@@ -181,6 +181,20 @@ class GestureConfig:
     # passing over the thumb does not click. Kept to a single frame: any longer
     # and a deliberate press feels like it is waiting for permission.
     pinch_settle_ms: int = 20
+    # How long a pinch that has not pressed yet may blink out and still count as
+    # the same pinch.
+    #
+    # The press settle used to be cleared by a *single* frame above the 0.50
+    # gate, and on a real hand the distance hovers right there: measured on the
+    # live log (`index=0.40..0.50`) and reproduced in
+    # `tests/pinch_latency_probe.py`, a hand flickering across the gate took
+    # 531 ms to press instead of one frame. This is the same idea as the release
+    # debounce `pinch_release_ms`, applied to the other end of the pinch.
+    #
+    # Long enough to cover one missed frame at the 17 fps this runs at (59 ms),
+    # short enough that two consecutive open frames (118 ms) still drop the
+    # pending pinch, so a hand moved away never presses late.
+    pinch_blink_ms: int = 100
     # Speed (screen widths per second) a hand must reach for a release to be
     # treated as a throw rather than simply opening.
     throw_min_speed: float = 0.9
@@ -1113,12 +1127,28 @@ class MouthGestureMachine:
             if not self.pinching:
                 return events
             if not self._pressed:
-                # The pinch ended before it settled into a press: nothing is held,
-                # so the state can drop at once. Waiting here would let the next
-                # pinch inherit this one's `_pinch_since` and press immediately.
-                self.pinching = False
-                self._pinch_since = None
-                self._pinch_open_since = None
+                # The pinch blinked out before it settled into a press.
+                #
+                # Reported as "I have to hold the pinch for so long before it
+                # registers the click". The raw thumb-to-index distance sits
+                # within a few hundredths of the 0.50 gate on a real hand, so a
+                # single frame above it is ordinary noise. Clearing the settle on
+                # that one frame restarted it on the next closed frame - on the
+                # 17 fps this hardware runs at, a hand flickering across the gate
+                # took 531 ms to press instead of one frame (see
+                # `tests/pinch_latency_probe.py`).
+                #
+                # A pending press now rides out the same short opening a held
+                # one already does, and only a genuinely open hand drops it. A
+                # hand that stays open is not pinched at all, so it starts
+                # nothing here; a hand that is merely hovering on the gate now
+                # presses on its next closed frame.
+                if self._pinch_open_since is None:
+                    self._pinch_open_since = now_ms
+                if now_ms - self._pinch_open_since >= self.config.pinch_blink_ms:
+                    self.pinching = False
+                    self._pinch_since = None
+                    self._pinch_open_since = None
                 return events
             # The release itself is handled above, before this branch, so it
             # fires on the re-closing frame too. Here we only record that the

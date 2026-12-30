@@ -2,7 +2,7 @@
   "name": "orbit",
   "version": "0.1.0",
   "private": true,
-  "description": "ORBIT \u2014 Windows workspace broadcast to an iPad, with local gesture control",
+  "description": "ORBIT — Windows workspace broadcast to an iPad, with local gesture control",
   "workspaces": [
     "packages/shared",
     "packages/server",
@@ -28,5 +28,12 @@
   },
   "engines": {
     "node": ">=20"
+  },
+  "allowScripts": {
+    "electron@33.4.11": true,
+    "esbuild@0.28.2": true,
+    "esbuild@0.21.5": true,
+    "onnxruntime-node@1.31.1": true,
+    "protobufjs@7.6.6": true
   }
 }

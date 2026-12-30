@@ -196,7 +196,7 @@ INTENT_DIAG_MS = 2000
 
 # How far a closed fist may be from the mouth (in face widths) and still be
 # described in the log. See the `fist near face:` line.
-MOUTH_DIAG_FACE_WIDTHS = 1.35
+MOUTH_DIAG_FACE_WIDTHS = 2.0
 # How long a "closed" left hand is believed after the last frame that looked
 # closed. The detector drops the pose for tens of milliseconds at a time while the
 # hand sweeps, and the desktop swipe is measured as accumulated travel - so a
@@ -317,13 +317,17 @@ INTENT_MIN_FACE_DISTANCE  = 0.90   # enter threshold
 INTENT_HOLD_FACE_DISTANCE = 0.70   # hold threshold (more relaxed once active)
 
 # Peace sign (index+middle up, ring+pinky curled) held for this long toggles
-# gestures off and on again.  Three seconds, not five: a five-second hold on a
-# pose that has to be held unnaturally still was reported as unreachable, and the
-# counter on screen already says how far along it is.  "Off" is the machine's own armed flag, which is
-# what the Gestures page's Enable gestures box reads, so the gesture and the
-# checkbox can never disagree.  Tracking keeps running and the skeleton keeps
-# updating; only acting on the hand stops.  Recognised on either hand.
-PEACE_HOLD_MS = 3000
+# gestures off and on again.  5 s -> 3 s -> 1.2 s: a long hold on a pose that
+# has to be held unnaturally still was reported as unreachable, and the counter
+# on screen already says how far along it is.  Requested again after it was
+# still being reported as too slow.  The pose is a distinct shape on its own
+# (`peace_sign_pose` refuses an open hand and a fist) and `PEACE_GRACE_MS` covers
+# a dropped frame, so the shorter hold cannot fire on a hand merely passing
+# through it.  "Off" is the machine's own armed flag, which is what the Gestures
+# page's Enable gestures box reads, so the gesture and the checkbox can never
+# disagree.  Tracking keeps running and the skeleton keeps updating; only acting
+# on the hand stops.  Recognised on either hand.
+PEACE_HOLD_MS = 1200
 
 # MediaPipe loses a hand for a frame every second or two.  Without this grace
 # window a single missed frame reset the whole countdown to zero, so the hold was
@@ -1295,7 +1299,7 @@ class GestureService:
                 or (
                     # A fist at the mouth hides the face for as long as it stays.
                     now_face - self._last_face_at <= 6.0
-                    and any(hand_mouth_distance(h, self._last_face) <= 1.2 for h in result.hands)
+                    and any(hand_mouth_distance(h, self._last_face) <= 1.8 for h in result.hands)
                 )
             ):
                 # Keep the mouth geometry through a brief occlusion by the hand.

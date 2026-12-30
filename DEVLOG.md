@@ -9498,3 +9498,47 @@ instead of 600 ms, because of the longer dropout allowance.
 - Left swipe logic is unchanged; a regression test covers a one-frame dropout.
 - onnxruntime (needed by faster-whisper) listed no Python 3.15 wheel on PyPI.
 - Camera frame rate and stalls were not touched.
+
+## 2026-12-30 — 17 FPS stall, dictation needing touch, large preview
+
+### Changed
+
+| Fault | Cause | Change |
+|---|---|---|
+| Camera falls from 30 to 16.5 fps after the first minute; dragging turns sluggish | The device itself slows down (`camera=16.5`, inference is not the limit). Most likely auto exposure stretching the shutter | `exposure.py`: below 24 fps for 3 s, set manual exposure -5 (then -6); undone if the rate does not recover or the picture gets too dark. Every open starts on auto. `ORBIT_CAMERA_EXPOSURE=auto` disables it |
+| Dictation only worked with the fist touching the face | The depth gate compared hand z (wrist-relative) with face z (head-relative) | Depth gate removed. Image-plane zone: 0.86 face widths to the side, 0.65 above, 1.45 below the mouth |
+| Preview larger than needed | Half the page width | Column capped at 340 px; canvas redraws only on a new status |
+
+### Behaviour changes to know
+
+* A fist resting on the chin, or close beside the mouth, now dictates. One camera
+  cannot separate it from a fist held in front.
+* A right-fist grab has to start outside the dictation zone (chest height is fine).
+* A pinch inside the zone still clicks; only a tight fist or a hand at the lips overrides it.
+* If the service is force-killed while exposure is manual, the camera may stay
+  that way for other apps until it is replugged or the PC restarts.
+
+### Not verified
+
+* Nothing was run on Windows or with a real camera. The exposure cause is
+  inferred from the log. Look for `camera exposure ->` lines in `orbit.log`.
+
+## 2026-12-30 — Pinch latency, stray dictation, shorter peace hold
+
+### Changed
+
+| Fault | Cause | Change |
+|---|---|---|
+| A pinch had to be held for ~half a second before it clicked | The press settle was cleared by a *single* frame above the 0.50 gate, and the live distance hovers right there. At the 17 fps this camera delivers (59 ms a frame), a hand flickering across the gate took 531 ms to press | `machine.py`: `pinch_blink_ms = 100`. A pinch that has not pressed yet rides out an opening shorter than that, the same way a held press already rides out `pinch_release_ms`. Measured: 531 ms -> 118 ms (`tests/pinch_latency_probe.py`) |
+| Dictation started while clicking near the face | `at_lips` let the mouth band claim a *pinching* hand. A pinch holds the thumb to a straight index (curl 0.00-0.30 live), a cup folds the index into the palm (0.71-0.94); that difference was ignored | `geometry.py`: `CUP_INDEX_CURL = 0.40`, a pinching hand whose index is straight is no longer `at_mouth`. A closed fist at the lips still dictates |
+| The peace-sign toggle was too slow to reach | 3 s hold on a pose that must be held unnaturally still | `serve.py`: `PEACE_HOLD_MS` 3000 -> 1200. `PEACE_GRACE_MS` still rides out a dropped frame and the pose test still refuses an open hand or fist |
+
+### Tests
+
+* 217 pass (`node_modules` was missing here; `npm install-scripts approve` plus a manual unzip of the cached Electron zip into `node_modules/electron/dist` was needed on Node 26).
+* New: `test_a_blinking_pinch_still_presses_promptly`, `test_a_pointing_pinch_at_the_lips_is_a_click_not_dictation`, and the probe `tests/pinch_latency_probe.py`.
+* `tests/probe_all_latency.py` has a pre-existing FAIL: `window switcher, hand opens 264 ms` (budget 250 ms).
+
+### Not verified
+
+* The dictation fix was checked against the live log's shapes and the test suite, not against a real hand in front of the camera.

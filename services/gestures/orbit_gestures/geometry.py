@@ -974,121 +974,46 @@ def mouth_offsets(
     return (distance, abs(dx) / width, dz / width, abs(dy) / width)
 
 
+# Index-finger curl below which a closed hand near the mouth is *pointing*
+# rather than cupped.
+#
+# A pinch brings the thumb to the tip of a straight index; a cup folds the index
+# into the palm. Live pinches read an index curl of 0.00-0.30, a closed fist
+# 0.71-0.94, so anything under a third is a click and must not start dictation.
+CUP_INDEX_CURL = 0.40
+
+
 def detect_fist(
     hand: Sequence[object] | None,
     face: Sequence[object] | None,
     curl_threshold: float = FIST_CURL_THRESHOLD,
-    # 0.95 -> 1.05. Reported: "should detect even if it is 2 cm away". The
-    # committed cups measured 0.47-0.76; the refused ones 0.75-0.99, so the
-    # entry band has to reach past a face width.
-    mouth_max_distance: float = 1.05,
-    # How far to the *side* of the mouth a cup may be, in face widths.
+    # The dictation zone, in face widths around the mouth, in the image plane.
     #
-    # A fist resting against the cheek is the same distance from the mouth in
-    # every other respect - same height, same depth, same closed shape - and only
-    # its sideways offset gives it away, so a radial-only limit of 0.95 cannot
-    # tell the two apart. That is why dictation started "when I keep my fist next
-    # to my cheek".
+    # There is deliberately no depth test. MediaPipe's hand z is measured from
+    # that hand's own wrist and the face z from the head's centre, so
+    # `fist.z - mouth.z` does not say which of the two is nearer the camera. The
+    # live log showed a fist held in front reading depth +0.22 to +0.43, so the
+    # old `depth <= -0.15` gate only ever let a fist *touching* the face through.
     #
-    # Set from live measurements, not from anatomy. With the service printing
-    # `fist near face: distance=… lateral=…` every second, one session produced
-    # these holds (distance ≈ lateral, so the offset was almost entirely
-    # sideways):
+    # The zone reaches further below the mouth than above it: a laptop camera
+    # looks at a fist held out in front from below the chin line, so it appears
+    # lower in the frame (vertical 1.23-1.30 in the log).
     #
-    #   touching the lips        0.02 - 0.39   -> dictation
-    #   "a centimetre away"      0.55 - 0.70   -> wanted, refused by 0.55
-    #   resting on the cheek     0.78 - 0.92   -> must stay silent
+    # Sideways: the user's holds in the logs reach 0.78 ("a little to the side").
     #
-    # The first two attempts were both wrong for the same reason - they were
-    # guessed. 0.42 refused the real gesture; 0.55 refused the hand as soon as
-    # it was *near* the lips rather than on them, because pulling the fist back
-    # swings the knuckle midpoint sideways. 0.72 accepts every hold the user
-    # calls "next to the mouth" and still refuses every hold they call "on the
-    # cheek".
-    # 0.72 -> 1.05. Reported: "in any direction (right, centre or left)". The
-    # fists the user actually holds measure lateral 0.42-0.98; 0.72 refused
-    # every hold that was not dead centre.
-    mouth_max_lateral: float = 1.05,
-    # A fist *this* close to the mouth is at the mouth even when its signed depth
-    # is small.
-    #
-    # Reported again and again as "dictation does not work": the hand is visibly
-    # cupped at the lips and nothing happens. The live log explains it - two real
-    # holds measured
-    #
-    #   distance=0.42 lateral=0.31 depth=-0.13   (a few centimetres out)
-    #   distance=0.28 lateral=0.02 depth=-0.03   (at the lips)
-    #
-    # and both were refused by the 0.15 depth gate by 0.02 and 0.12. Depth is a
-    # poor entry test at contact range: when the fist is against the mouth its
-    # knuckles are almost in the face plane by definition, so the *closer* the
-    # hand gets, the more surely it fails a test meant to prove it is in front.
-    # The depth gate still does its job at the distances where it matters (the
-    # 0.8-0.9 face-width cheek rest the user complained about reads depth ~0.0
-    # and stays out).
-    #
-    # Proximity alone is not enough: a hand resting on the chin is also close.
-    # `vertical` is what separates them. A cupped fist sits within about a third
-    # of a face width of mouth height; a chin rest is half a face width lower.
-    # The cup is accepted by proximity only when it is centred on the mouth in
-    # both the sideways and vertical axes.
-    mouth_close_distance: float = 1.0,
-    mouth_close_lateral: float = 0.72,
-    mouth_close_vertical: float = 0.47,
-    # The same limit above the mouth, where there is no chin to rest on.
-    mouth_close_above: float = 0.55,
-    # How far in front of the mouth plane the fist has to be, in face widths.
-    #
-    # The lateral limit still accepted a hold where the hand was turned sideways
-    # against the cheek: the knuckle midpoint sits only ~0.4 face widths to the
-    # side, so it passed 0.72 while reading as "against the face" rather than
-    # "talking into the palm". The distinguishing coordinate is depth. A hand
-    # held out to dictate sits 0.2-0.5 face widths nearer the camera than the
-    # mouth; a hand resting on the cheek sits at the same depth as the face
-    # (~0.0) or slightly behind it. Requiring `depth <= -0.15` accepts the former
-    # with a margin wider than a jittering landmark, and refuses the latter
-    # without needing the hand to leave the mouth's neighbourhood.
-    #
-    # Raised from 0.10: reported as "I don't have to hug my lips to get the
-    # dictation going". 0.10 let the fist start dictation only when it was
-    # almost touching, so the comfortable hold the user actually makes - a few
-    # centimetres out - fell short. 0.15 still sits well inside the measured
-    # 0.2-0.5 in-front range, so a real dictation hold passes, while a hand
-    # pressed against the lips (depth ~0) is still refused.
-    # 0.15 -> 0.05. Reported: "I shouldn't have to touch the mouth". Live
-    # holds at the moment dictation was wanted measured depth -0.02 to -0.11,
-    # so the 0.15 depth gate refused them before the distance ever mattered.
-    front_min_depth: float = 0.02,
-    # Depth needed to *keep* a cup that is already running, in face widths.
-    #
-    # Reported: "once I start dictating and then I move slightly forward in my
-    # chair, it just stops dictating and then it does not recognize it anymore."
-    # Leaning forward moves the mouth towards the camera as well as the hand, so
-    # the signed depth shrinks towards the entry threshold; live readings during
-    # a held cup sat at -0.14 and -0.15, exactly straddling the 0.15 gate. A
-    # single frame on the wrong side ended the hold, and re-starting it needed
-    # both the 450 ms cup hold and another comfortable margin.
-    #
-    # A cup is judged more loosely once it exists. Exit is at half the entry
-    # depth, which a real hold keeps (measured -0.14 to -0.21) while a hand
-    # resting on the cheek (depth ~0) still falls outside it and releases.
-    mouth_exit_depth: float = 0.01,
-    # Curl needed to *keep* a cup that is already running.
-    #
-    # Reported: "Currently if I move even a little bit the dictation just stops."
-    # The live log showed the cup still true around each stop, but interleaved
-    # `pinch, not scroll: ... curls=[0.00 0.53 0.20 0.00]` frames - a hand held
-    # in front of the face relaxes between words, and the shared 0.65 gate is a
-    # *start* gate. Entering still needs a real fist; staying only needs a hand
-    # that has not opened. `GRAB_HOLD_CURL` is the same idea for drags.
-    mouth_hold_curl: float = 0.30,
-    # Lateral offset allowed to *keep* a running cup, in face widths.
-    #
-    # The entry limit (0.72) is what separates a cup from a fist resting on the
-    # cheek. A running cup drifts while the user speaks, and the depth gate still
-    # refuses a cheek hold (depth ~0), so the sideways limit can be looser once
-    # the cup exists without letting a resting hand in.
+    # Trade-off: with one camera, a fist resting on the chin or close beside the
+    # mouth looks the same as one held in front of it, and also dictates.
+    mouth_zone_lateral: float = 0.86,
+    mouth_zone_above: float = 0.65,
+    mouth_zone_below: float = 1.45,
+    # Looser limits to *keep* a cup that is already running, so the hand can
+    # drift while the user speaks.
     mouth_hold_lateral: float = 1.25,
+    mouth_hold_above: float = 0.9,
+    mouth_hold_below: float = 1.7,
+    # Curl needed to keep a cup that is already running. Entering needs a real
+    # fist; staying only needs a hand that has not opened.
+    mouth_hold_curl: float = 0.30,
     front_min_distance: float = 1.15,
     max_front_distance: float = 3.5,
     # Far edge of the "still in front" band once a grab is already held. A drag
@@ -1202,35 +1127,31 @@ def detect_fist(
     # a cup nor a grab. The two bands still do not touch: the gap is now
     # 0.95-1.15, which is narrow but sufficient, and dictation's own hold is what
     # keeps a hand drifting through it from flickering.
-    # Depth is judged with hysteresis. A cup that is already running only has to
-    # stay on the near side of `mouth_exit_depth`; a cup that is starting still
-    # has to reach `front_min_depth`. Without the split, a small lean forward
-    # shrank the measured depth under the entry threshold for one frame and the
-    # dictation stopped mid-sentence - see `mouth_exit_depth`.
-    depth_min = mouth_exit_depth if mouth_active else front_min_depth
-    # The sideways limit is loosened for a running cup for the same reason as the
-    # curl: the hand drifts as the user speaks, and a single frame just outside
-    # 0.72 ended dictation. A cheek hold is still refused by the depth gate, so
-    # widening this cannot let a resting hand start a cup - only keep one.
-    lateral_max = mouth_hold_lateral if mouth_active else mouth_max_lateral
-    # Contact-range cup: proximity plus a centred hold, independent of depth.
-    # See `mouth_close_distance`.
-    touching = (
-        distance <= mouth_close_distance
-        and lateral <= mouth_close_lateral
-        and (
-            vertical <= mouth_close_vertical
-            or (fist.y < centre.y and vertical <= mouth_close_above)
-        )
-    )
-    at_mouth = (
-        curled
-        and lateral <= lateral_max
-        and (
-            (distance <= mouth_max_distance and depth <= -depth_min)
-            or touching
-        )
-    )
+    lateral_max = mouth_hold_lateral if mouth_active else mouth_zone_lateral
+    above_max = mouth_hold_above if mouth_active else mouth_zone_above
+    below_max = mouth_hold_below if mouth_active else mouth_zone_below
+    vertical_max = above_max if fist.y < centre.y else below_max
+    at_mouth = curled and lateral <= lateral_max and vertical <= vertical_max
+    # The zone is wide enough to be somewhere a pointing hand can pass through.
+    # A click (thumb to a half-bent index) must stay a click there; only a tight
+    # fist, or a hand right at the lips, overrides a pinch or scroll reading.
+    if at_mouth and (pinching or scrolling) and not mouth_active:
+        at_lips = distance <= 0.75 and vertical <= 0.55
+        # A *pointing* pinch is a click, not a cup - even at the lips.
+        #
+        # Reported as "the dictation gesture keeps getting activated out of
+        # nowhere". The log shows the pointer hand clicking through the screen
+        # near the face: `pinch, not scroll: index=0.49 ... curls=[0.00 0.20 0.05
+        # 0.00]` on one frame, `fist near face ... at_mouth=true` on the next,
+        # and dictation firing 400 ms later while the user was clicking. A pinch
+        # holds the thumb to the *tip* of a straight index, while a cup folds the
+        # index into the palm: the live pinches read an index curl of 0.00-0.30
+        # and a closed fist 0.71-0.94. `at_lips` ignored that difference and let
+        # the mouth band claim every click made near the face.
+        curls = _closure_curls(hand, world_hand)
+        pointing = bool(curls) and curls[0] < CUP_INDEX_CURL
+        if pointing or (not at_lips and not balled_fist(hand, world_hand)):
+            at_mouth = False
 
     # A hand at the mouth is dictation, even if the same closed fingers also
     # look like a pinch or a scroll pose to the pointer detector.

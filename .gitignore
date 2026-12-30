@@ -27,3 +27,6 @@ __pycache__/
 # Reports written by tools/*.mjs harnesses (Electron cannot print to stdout).
 *-smoke.json
 *-report.json
+
+# Agent tool scratch (screenshots, local session artifacts).
+.freepi/
