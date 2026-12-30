@@ -332,6 +332,22 @@ function findPython() {
     { command: 'py', args: [] },
     process.env.VIRTUAL_ENV && { command: join(process.env.VIRTUAL_ENV, 'Scripts', 'python.exe'), args: [] },
     process.env.CONDA_PREFIX && { command: join(process.env.CONDA_PREFIX, 'python.exe'), args: [] },
+    // Python installs from the Microsoft Store / Python Install Manager live
+    // under `%LOCALAPPDATA%\Python\pythoncore-<version>-<arch>`, which the old
+    // python.org-only sweep never checked.
+    ...(() => {
+      const base = process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'Python');
+      if (!base) return [];
+      try {
+        return readdirSync(base, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory() && entry.name.startsWith('pythoncore-'))
+          .map((entry) => join(base, entry.name, 'python.exe'))
+          .filter((command) => existsSync(command))
+          .map((command) => ({ command, args: [] }));
+      } catch {
+        return [];
+      }
+    })(),
     // The python.org default is a per-user install, which the old hardcoded
     // `C:\Program Files\Python310` never matched, and a machine may have any
     // 3.x - so sweep both roots, newest first.
@@ -346,7 +362,12 @@ function findPython() {
   ].filter(Boolean);
 
   const probe = 'import mediapipe, cv2, websockets';
+  // Among interpreters that can run the camera, prefer one that can also
+  // dictate: the newest Python is often the one faster-whisper cannot install on.
+  const dictationProbe =
+    'import importlib.util as u,sys;sys.exit(0 if u.find_spec("faster_whisper") and u.find_spec("sounddevice") else 1)';
   const tried = [];
+  let fallback = null;
 
   for (const candidate of candidates) {
     const { command, args } = candidate;
@@ -356,9 +377,14 @@ function findPython() {
     tried.push(command);
     if (result.status === 0) {
       const version = run(command, [...args, '-c', 'import sys;print(".".join(map(str,sys.version_info[:2])))']);
-      return { path: command, version: (version.stdout ?? '').trim() || '?', tried, explicit: Boolean(explicit) };
+      const found = { path: command, version: (version.stdout ?? '').trim() || '?', tried, explicit: Boolean(explicit) };
+      if (explicit || run(command, [...args, '-c', dictationProbe], { stdio: 'ignore' }).status === 0) {
+        return found;
+      }
+      fallback ??= found;
     }
   }
+  if (fallback) return fallback;
   return { path: null, version: null, tried, explicit: Boolean(explicit) };
 }
 
@@ -368,6 +394,7 @@ function checkPython() {
     done(`Python ${found.version} with camera dependencies`);
     // Pin the interpreter so the Electron app uses the same one we verified.
     process.env.ORBIT_PYTHON = found.path;
+    ensureDictation(found.path);
     return true;
   }
 
@@ -380,13 +407,32 @@ function checkPython() {
     note('  Gesture recognition needs three Python packages.');
     note('  Install them with:');
     note('');
-    note('      pip install mediapipe opencv-python websockets');
+    note('      pip install -r services/gestures/requirements.txt');
     note('');
     note(`  Tried: ${found.tried.join(', ')}`);
   }
   note('  ORBIT will still start, but the camera will be unavailable.');
   note('');
   return false;
+}
+
+/**
+ * Dictation runs a local Whisper model, so it needs no third-party app. Install
+ * its two packages the first time, so a new user has nothing to set up.
+ */
+function ensureDictation(python) {
+  const probe = ['-c', 'import faster_whisper, sounddevice'];
+  const have = () => run(python, probe, { stdio: 'ignore' }).status === 0;
+  if (!have() && !process.argv.includes('--check')) {
+    note('  Installing offline dictation (first run only)...');
+    spawnSync(python, ['-m', 'pip', 'install', 'faster-whisper', 'sounddevice'], { stdio: 'inherit' });
+  }
+  if (have()) done('Offline dictation ready (hold the cup at your mouth to talk)');
+  else {
+    note(`  Dictation unavailable. Run: "${python}" -m pip install faster-whisper sounddevice`);
+    note('  If that fails on Python 3.15, install Python 3.12 or 3.13 with the packages in');
+    note('  services/gestures/requirements.txt, and point ORBIT_PYTHON at it.');
+  }
 }
 
 // ---------------------------------------------------------------------------

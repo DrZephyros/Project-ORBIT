@@ -6,6 +6,7 @@ import {
   type BrowserWindow,
   type NativeImage,
   type desktopCapturer as desktopCapturerModule,
+  clipboard,
 } from 'electron';
 import QRCode from 'qrcode';
 import type { HandPointer, SourceCatalog, WindowSource, WorkspaceState } from '@orbit/shared';
@@ -23,6 +24,8 @@ import {
   releaseWaitsForTablet,
   tabletFistCompletesHandoff,
 } from './carry-routing.js';
+import { TouchControl } from './touch-control.js';
+import { Dictation } from './dictation.js';
 import { segmentDuration, segmentPoint } from './drag-segment.js';
 import { screenPointForHand } from './hand-mapping.js';
 import { captionDragOriginOnRestore, clampWindowDrag, pinnedOwnRect } from './window-drag-bounds.js';
@@ -75,10 +78,10 @@ const WINDOW_DRAG_GAIN = 1.25;
 /**
  * How far the hand must move before a press counts as a drag, in frame units.
  *
- * The pointer maps one frame width to about 2.6 screen widths, so these are
- * roughly 48 px and 120 px on a 1920-wide screen at the default gain - about
- * four times the per-frame landmark jitter, which is what used to cross the old
- * pixel threshold on its own.
+ * These are fractions of the pointer's 0..1 range, so about 23 px and 58 px wide
+ * on a 1920-wide screen. For the desktop's own mouse button they only decide
+ * whether a lost pinch is committed here; click versus drag is decided in pixels
+ * by `HAND_DRAG_THRESHOLD_PX` (see `SystemPointer.move`).
  *
  * The larger limit applies for the first `HAND_CLICK_SETTLE_MS`, because
  * closing the fingers shifts the palm slightly and that must not turn a click
@@ -336,18 +339,45 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
   let tabletFistAt = 0;
   /** The single in-flight desktop repin chain, cancelled when a new one starts. */
   let repinTimer: NodeJS.Timeout | null = null;
-  /** Where the current dictation should end up: a focused field, or the clipboard. */
-  let dictationTarget: 'field' | 'clipboard' | null = null;
-  /**
-   * True while this process is holding the dictation app's push-to-talk keys.
-   *
-   * The chord is held down for the length of the cup, so whether it may be
-   * released depends on whether we pressed it. Releasing blindly is harmless in
-   * itself, but the guard is what records that dictation is running at all: a
-   * start that succeeded must always be ended, whatever the gaze says by then -
-   * otherwise the keys stay down and the recording never stops.
-   */
-  let dictationActive = false;
+  /** The iPad's finger on the laptop: trackpad, taps and keyboard. */
+  const touch = new TouchControl({
+    pointer: systemPointer,
+    cursor: () => screen.getCursorScreenPoint(),
+    displays: () => screen.getAllDisplays().map((d) => d.bounds),
+    enabled: () => settings.prefs.touchControl && receiverConnected(),
+  });
+  /** Hold-to-talk dictation from either device. */
+  const dictation = new Dictation({
+    send: (message) => gestures.send(message),
+    hasTextField: () => systemPointer.hasFocusedTextField(),
+    type: (text) => systemPointer.typeText(text),
+    copy: (text) => clipboard.writeText(text),
+    report: (status, source) => {
+      log.info('ipc', `Dictation ${status.state} (${source}).`);
+      emit(EV.gestureEvent, { type: 'gesture', kind: 'dictation.status', detail: { ...status, source } });
+      client.send({ t: 'desktop.dictation', status });
+      if (status.state === 'listening') gestureHud().flash('Listening', 'Release to type');
+      else if (status.state === 'copied') gestureHud().flash('Copied', 'Paste where you want it');
+      else if (status.state === 'error') gestureHud().flash('Dictation', status.message ?? 'Failed');
+    },
+  });
+  client.on('control', (action) => touch.handle(action));
+  client.on('dictationAudio', (phase, data, panelId) => {
+    // Words spoken at a shared window belong in that window.
+    const hwnd = phase === 'start' && panelId ? castWindows.get(panelId) : undefined;
+    if (hwnd) systemPointer.focus(hwnd);
+    dictation.fromTablet(phase, data);
+  });
+  client.on('session', () => {
+    if (receiverConnected()) return;
+    // The iPad left while holding something: let go of it.
+    touch.release();
+    dictation.cancel('tablet');
+  });
+  client.on('stop', () => {
+    touch.release();
+    dictation.cancel();
+  });
   /**
    * The real OS window a fist is currently moving, plus the hand position the
    * grab started at. Deltas are measured from that origin, so the window follows
@@ -2136,7 +2166,15 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
    * operate a real application. So a position inside the panel is mapped onto the
    * window's actual bounds and the Windows cursor is moved there.
    */
+  // Events are applied strictly in the order sent. A `down` waits for fresh
+  // window bounds while a `move` uses cached ones, so without the queue a
+  // drag's movement overtook its own button press.
+  let remoteQueue: Promise<void> = Promise.resolve();
   client.on('remotePointer', (panelId: string, x: number, y: number, kind: string) => {
+    if (kind !== 'move') touch.note();
+    remoteQueue = remoteQueue.then(() => applyRemotePointer(panelId, x, y, kind)).catch(() => undefined);
+  });
+  const applyRemotePointer = async (panelId: string, x: number, y: number, kind: string): Promise<void> => {
     const hwnd = castWindows.get(panelId);
     if (!hwnd) return;
     lastRemotePointerAt = Date.now();
@@ -2149,7 +2187,7 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
             if (rect) remoteRectCache.set(panelId, { rect, at: Date.now() });
             return rect;
           });
-    void bounds.then((rect) => {
+    await bounds.then((rect) => {
       if (!rect) {
         // The window is gone (closed, or on another desktop). Forget it rather
         // than aiming clicks at a stale rectangle.
@@ -2163,8 +2201,8 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
       const py = Math.round(rect.top + y * height);
       if (kind === 'down') {
         systemPointer.place(px, py);
-        systemPointer.press(px, py);
-        osPressed = true;
+        // False when this completed a double-click: nothing is left held.
+        osPressed = systemPointer.press(px, py);
         return;
       }
       if (kind === 'up') {
@@ -2175,9 +2213,10 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
         }
         return;
       }
-      systemPointer.place(px, py);
+      if (osPressed) systemPointer.move(px, py);
+      else systemPointer.place(px, py);
     });
-  });
+  };
 
   /**
    * Type on the iPad, into the window on the iPad.
@@ -2283,6 +2322,7 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     if (typeof patch.retainTranscripts === 'boolean') clean.retainTranscripts = patch.retainTranscripts;
     if (typeof patch.onboardingComplete === 'boolean') clean.onboardingComplete = patch.onboardingComplete;
     if (typeof patch.gestureArmedByDefault === 'boolean') clean.gestureArmedByDefault = patch.gestureArmedByDefault;
+    if (typeof patch.touchControl === 'boolean') clean.touchControl = patch.touchControl;
     // Without this allow-list entry the Enable tracking box wrote nothing and
     // silently reverted on the next launch.
     if (typeof patch.gestureTrackingEnabled === 'boolean') {
@@ -2459,16 +2499,19 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     client.pushWorkspace(state);
   });
 
-  ipcMain.handle(IPC.offer, (_e, panelId: string, sdp: string) => {
-    client.offer({ kind: 'offer', sdp }, panelId);
+  // `deviceId` must be forwarded: without it the server broadcasts to every
+  // receiver, so a window meant for one device is also offered to the other and
+  // the two answers break the stream.
+  ipcMain.handle(IPC.offer, (_e, panelId: string, sdp: string, deviceId?: string) => {
+    client.offer({ kind: 'offer', sdp }, panelId, deviceId);
   });
 
-  ipcMain.handle(IPC.ice, (_e, panelId: string, candidate: { candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }) => {
-    client.ice(candidate, panelId);
+  ipcMain.handle(IPC.ice, (_e, panelId: string, candidate: { candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }, deviceId?: string) => {
+    client.ice(candidate, panelId, deviceId);
   });
 
-  ipcMain.handle(IPC.streamStop, (_e, panelId: string) => {
-    client.streamStop(panelId);
+  ipcMain.handle(IPC.streamStop, (_e, panelId: string, deviceId?: string) => {
+    client.streamStop(panelId, deviceId);
   });
 
   ipcMain.handle(
@@ -2563,11 +2606,7 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
       // Unlike the old Win+H tap, Ctrl+Space is *down* for the whole cup, and a
       // service that died mid-sentence would otherwise leave Ctrl stuck on the
       // keyboard with the microphone still recording.
-      if (dictationActive) {
-        dictationActive = false;
-        dictationTarget = null;
-        systemPointer.stopDictation();
-      }
+      dictation.reset();
       // Its monotonic clock restarts with the process, so an old marker would
       // otherwise be replayed (or a real one ignored) on the next connection.
       lastPeaceToggle = 0;
@@ -2743,7 +2782,7 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
         // does not exist, so the next release ended nothing and the pinch after
         // it looked like a drag.
         markPhase('pointer press');
-        const pressed = systemPointer.press(point.x, point.y, onTaskbar);
+        const pressed = systemPointer.press(point.x, point.y, onTaskbar, true);
         markPhase('idle');
         if (!pressed) return;
         osPressed = true;
@@ -3071,15 +3110,7 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
         // it was listening, but this path is also what a dying or restarted
         // service looks like, and a microphone left recording is the one thing
         // that has to stop either way.
-        if (dictationActive) {
-          dictationActive = false;
-          emit(EV.gestureEvent, {
-            type: 'gesture',
-            kind: 'dictation.stop',
-            detail: { reason: 'gesture reset' },
-          });
-          systemPointer.stopDictation();
-        }
+        dictation.stop('laptop');
         // A reset caused by the head turning to the iPad is not a cancel: the
         // carry is what the turn is for, and the iPad will report the release.
         // Keep it when the laptop has no live opinion (it lost the face on the
@@ -3106,18 +3137,8 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
         log.info('ipc', 'Dictation start ignored: the iPad owns the gesture.');
         return;
       }
-      // A cup that is already dictating must not start again.
-      //
-      // Reported as dictation that "stops and then does not come back". The live
-      // log showed four `Dictation started.` lines for one hold: every repeat
-      // of the gesture re-sent the push-to-talk chord, and because the chord is
-      // a hold, the second press released it — the microphone went quiet under
-      // the user's sentence while the machine still believed it was listening.
-      // Only the hold's own release decides when dictation ends.
-      if (dictationActive) {
-        log.debug('ipc', 'Ignored dictation.start while already active.');
-        return;
-      }
+      // Only the hold's own release ends a recording; repeats are ignored.
+      if (dictation.recording) return;
       emit(EV.gestureEvent, msg);
       if (!settings.prefs.systemPointer) {
         log.info('ipc', 'Dictation start ignored: hand control is off.');
@@ -3127,65 +3148,20 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
         log.debug('ipc', 'Ignored dictation while the window switcher is open.');
         return;
       }
-      // Dictation behaves like WisprFlow rather than a bare toggle: the user's
-      // own dictation app (Hex) listens on push-to-talk while the fist stays at
-      // the mouth.
-      //
-      // Reported: "I need dictation to work properly as well. Similar to
-      // wisprflow. I should be able to dictate and it will paste that text into
-      // the selected text field or if no text field is selected, there should be
-      // a copy option."
-      //
-      // So: work out *now*, before speaking starts, whether a text field has
-      // focus. That decides what happens when the cup ends — paste into the
-      // field, or leave the transcription on the clipboard. Checking at the end
-      // would be wrong: the act of gesturing can move focus.
-      dictationTarget = null;
-      void systemPointer.hasFocusedTextField().then((focused) => {
-        dictationTarget = focused ? 'field' : 'clipboard';
-        emit(EV.gestureEvent, {
-          type: 'gesture',
-          kind: 'dictation.mode',
-          detail: { target: dictationTarget },
-        });
-      });
-      dictationActive = true;
-      systemPointer.startDictation();
-      // Logged because the sound feedback is the microphone, not the screen:
-      // when nothing is transcribed there is no other way to tell whether the
-      // cup was recognised and the push-to-talk chord was sent at all.
-      log.info('ipc', 'Dictation started. {"chord":"Ctrl+Space"}');
+      dictation.start('laptop');
       return;
     }
 
     if (kind === 'dictation.stop') {
-      // Ending is deliberately *not* conditional on ownership or preferences.
-      //
-      // Only a dictation this process started is ended here, and it is always
-      // ended: leaving the microphone recording is the one failure that cannot
-      // be taken back. A gaze reading that moved ownership to the tablet
-      // mid-sentence used to drop this event, and turning hand control off while
-      // dictating did the same.
-      if (!dictationActive) return;
-      dictationActive = false;
-      log.info('ipc', 'Dictation stopped.');
-      emit(EV.gestureEvent, msg);
-      // Releasing Space and then Ctrl is what ends the recording; holding them
-      // was what started it, so there is no toggle to wait for and the stop is
-      // immediate however late this event arrives.
-      systemPointer.stopDictation();
-      // Most dictation apps insert straight into the focused field when there is
-      // one, so the paste is only needed when we do not have that path. When
-      // there is no field the transcription is left on the clipboard, and the
-      // renderer offers it to the user.
-      if (dictationTarget === 'clipboard') {
-        emit(EV.gestureEvent, {
-          type: 'gesture',
-          kind: 'dictation.copied',
-          detail: { target: 'clipboard' },
-        });
+      if (dictation.recording === 'laptop') {
+        emit(EV.gestureEvent, msg);
+        dictation.stop('laptop');
       }
-      dictationTarget = null;
+      return;
+    }
+
+    if (kind === 'dictation.result') {
+      void dictation.result(Number(detail['id']), String(detail['text'] ?? ''), detail['error'] ? String(detail['error']) : undefined);
       return;
     }
 
@@ -3231,6 +3207,13 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
       grabHeld = false;
       grabHeldAt = 0;
       grabHwnd = null;
+      return;
+    }
+    // A finger on the iPad outranks the hand, so the two never fight over the
+    // cursor. The hand takes over again shortly after the finger lifts.
+    if (touch.active) {
+      releaseOsPointer();
+      endWindowDrag();
       return;
     }
     // The iPad has already applied smoothing and dwell. Its fresh reading must

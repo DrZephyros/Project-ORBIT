@@ -1,4 +1,6 @@
 import type { Server } from 'node:http';
+import { isIPv4 } from 'node:net';
+import { networkInterfaces } from 'node:os';
 import { WebSocketServer, type WebSocket } from 'ws';
 import {
   PROTOCOL_VERSION,
@@ -8,18 +10,22 @@ import {
   type ReceiverRecord,
   type ServerMessage,
 } from '@orbit/shared';
+import { REMOTE_KEYS, type ControlAction } from '@orbit/shared';
 import { SessionRegistry, type ManagedSession } from './session.js';
 import { lanAddress } from './net.js';
-import { HTTP_PORT_DEFAULT, receiverScheme } from './config.js';
+import { httpPort, receiverScheme } from './config.js';
 
 interface Client {
   socketId: string;
   socket: WebSocket;
   session: ManagedSession | null;
-  role: 'desktop' | 'receiver' | 'unknown';
+  /** `superseded`: the same device has since reconnected on a newer socket. */
+  role: 'desktop' | 'receiver' | 'unknown' | 'superseded';
   receiverId?: string;
   alive: boolean;
   origin: string;
+  /** Browsers always send an Origin header; the desktop app never does. */
+  browser: boolean;
 }
 
 const MAX_MESSAGE_BYTES = 256 * 1024;
@@ -69,12 +75,12 @@ export class OrbitHub {
       },
     });
 
-    wss.on('connection', (socket, req) => this.onConnection(socket, req.socket.remoteAddress ?? ''));
+    wss.on('connection', (socket, req) => this.onConnection(socket, req.socket.remoteAddress ?? '', Boolean(req.headers.origin)));
     wss.on('close', () => clearInterval(this.sweeper));
     this.wss.push(wss);
   }
 
-  private onConnection(socket: WebSocket, remote: string): void {
+  private onConnection(socket: WebSocket, remote: string, browser: boolean): void {
     const client: Client = {
       socketId: `s${++this.seq}`,
       socket,
@@ -82,6 +88,7 @@ export class OrbitHub {
       role: 'unknown',
       alive: true,
       origin: remote.replace(/^::ffff:/, ''),
+      browser,
     };
     this.clients.set(client.socketId, client);
 
@@ -116,9 +123,21 @@ export class OrbitHub {
   }
 
   private route(client: Client, msg: ClientMessage): void {
+    if (client.role === 'superseded') {
+      // Answer heartbeats only. An error here would make the browser forget the
+      // pairing, which it shares with the newer connection.
+      if (msg.t === 'receiver.ping') this.send(client, { t: 'server.pong', at: msg.at });
+      return;
+    }
     switch (msg.t) {
       case 'desktop.hello': {
         if (client.role === 'receiver') return this.sendError(client, 'unauthorised', 'Socket already bound to a receiver.');
+        // The desktop owns the session and is handed the pairing code, so only a
+        // process on this machine may claim that role. The server listens on the
+        // LAN, where anything else could otherwise take the session over.
+        if (client.browser || !isThisMachine(client.origin)) {
+          return this.sendError(client, 'unauthorised', 'The desktop must connect from the laptop itself.');
+        }
         const session = this.registry.startDesktop(msg.device, client.socketId, lanAddress(), this.port);
         client.role = 'desktop';
         client.session = session;
@@ -143,7 +162,7 @@ export class OrbitHub {
             plainUrl:
               receiverScheme() === 'http'
                 ? base
-                : `http://${lanAddress()}:${HTTP_PORT_DEFAULT}/r`,
+                : `http://${lanAddress()}:${httpPort()}/r`,
           },
         });
         return;
@@ -186,6 +205,16 @@ export class OrbitHub {
           return this.sendError(client, code, text);
         }
 
+        // A reconnect can arrive before the old socket is known to be dead.
+        // Detach the old one, or both receive everything meant for this device.
+        for (const other of this.clients.values()) {
+          if (other !== client && other.session === session && other.receiverId === result.receiver.id) {
+            other.role = 'superseded';
+            other.session = null;
+            other.receiverId = undefined;
+          }
+        }
+
         client.role = 'receiver';
         client.session = session;
         client.receiverId = result.receiver.id;
@@ -215,12 +244,23 @@ export class OrbitHub {
       case 'desktop.approval.request':
       case 'desktop.transcript':
       case 'desktop.voice.state':
+      case 'desktop.dictation':
       case 'desktop.device.revoke':
       case 'desktop.pairing.request':
       case 'desktop.ping': {
         if (client.role !== 'desktop') return this.sendError(client, 'unauthorised', 'Desktop message from a non-desktop socket.');
-        const session = client.session;
+        let session = client.session;
         if (!session) return this.sendError(client, 'no-session', 'Start a session first.');
+
+        // The 8 hour expiry ends the session but leaves the desktop socket open,
+        // and `desktop.hello` is only sent when a socket opens. Open a new
+        // session here, or every code shown afterwards could never be used.
+        if (
+          session.phase === 'ended' &&
+          (msg.t === 'desktop.session.start' || msg.t === 'desktop.pairing.request')
+        ) {
+          session = this.openFreshSession(client, session);
+        }
 
         if (msg.t === 'desktop.pairing.request') {
           // Always rotate. The Setup page asks when a countdown reaches zero and
@@ -250,6 +290,9 @@ export class OrbitHub {
           this.broadcastToReceivers(session, { t: 'server.error', code: 'session-expired', message: 'The desktop ended the session.' });
           this.disconnectAllReceivers(session);
           this.broadcastSession(session);
+          // Open the next session now, so the code on the laptop is one that
+          // works rather than the one that just died with this session.
+          this.openFreshSession(client, session);
           return;
         }
 
@@ -276,6 +319,7 @@ export class OrbitHub {
         else if (msg.t === 'desktop.approval.request') this.broadcastToReceivers(session, { t: 'server.approval.request', approval: msg.approval });
         else if (msg.t === 'desktop.transcript') this.broadcastToReceivers(session, { t: 'server.transcript', transcript: msg.transcript });
         else if (msg.t === 'desktop.voice.state') this.broadcastToReceivers(session, { t: 'server.voice.state', state: msg.state });
+        else if (msg.t === 'desktop.dictation') this.broadcastToReceivers(session, { t: 'server.dictation', status: msg.status });
         else if (msg.t === 'desktop.ping') this.send(client, { t: 'server.pong', at: msg.at });
         else if (msg.t === 'desktop.session.start') {
           this.broadcastToReceivers(session, { t: 'server.sources', sources: msg.sources });
@@ -301,7 +345,9 @@ export class OrbitHub {
       case 'receiver.fist':
       case 'receiver.gaze':
       case 'receiver.remote.pointer':
-      case 'receiver.remote.key': {
+      case 'receiver.remote.key':
+      case 'receiver.control':
+      case 'receiver.dictation': {
         if (client.role !== 'receiver') return this.sendError(client, 'unauthorised', 'Receiver message from a non-receiver socket.');
         const session = client.session;
         if (!session) return this.sendError(client, 'no-session', 'Not paired.');
@@ -320,6 +366,16 @@ export class OrbitHub {
         return;
       }
     }
+  }
+
+  private openFreshSession(client: Client, ended: ManagedSession): ManagedSession {
+    const session = this.registry.startDesktop(ended.desktop.device, client.socketId, lanAddress(), this.port);
+    session.issuePairing();
+    client.session = session;
+    this.send(client, { t: 'server.session', session: session.info() });
+    const pairing = session.pairingOffer();
+    if (pairing) this.send(client, { t: 'server.pairing', pairing });
+    return session;
   }
 
   private onClose(client: Client): void {
@@ -368,6 +424,8 @@ export class OrbitHub {
       this.closeReceiverSocket(session, r.id);
       this.broadcastToDesktop(session, { t: 'server.receiver.left', receiverId: r.id });
     }
+    // The desktop's device list comes from the session snapshot.
+    if (staleReceivers.length > 0) this.broadcastSession(session);
     if (expired) {
       this.broadcastToReceivers(session, { t: 'server.error', code: 'session-expired', message: 'Session expired.' });
       this.disconnectAllReceivers(session);
@@ -476,6 +534,7 @@ const KNOWN_TYPES = new Set<string>([
   'desktop.approval.request',
   'desktop.transcript',
   'desktop.voice.state',
+  'desktop.dictation',
   'desktop.device.revoke',
   'desktop.pairing.request',
   'desktop.ping',
@@ -495,6 +554,8 @@ const KNOWN_TYPES = new Set<string>([
   'receiver.fist',
   'receiver.remote.pointer',
   'receiver.remote.key',
+  'receiver.control',
+  'receiver.dictation',
 ]);
 
 function isClientMessage(value: unknown): value is ClientMessage {
@@ -565,7 +626,7 @@ function relayToDesktop(msg: ClientMessage): DesktopRelayMessage | null {
     }
     case 'receiver.remote.key': {
       const text = typeof msg.text === 'string' ? msg.text.slice(0, 512) : undefined;
-      const key = typeof msg.key === 'string' ? msg.key : undefined;
+      const key = REMOTE_KEYS.includes(msg.key as never) ? msg.key : undefined;
       if (!text && !key) return null;
       return {
         t: 'server.remote.key',
@@ -575,6 +636,58 @@ function relayToDesktop(msg: ClientMessage): DesktopRelayMessage | null {
         at: Number.isFinite(msg.at) ? msg.at : Date.now(),
       };
     }
+    case 'receiver.control': {
+      const action = cleanControl(msg.action);
+      return action ? { t: 'server.control', action, at: Date.now() } : null;
+    }
+    case 'receiver.dictation': {
+      if (!['start', 'chunk', 'stop', 'cancel'].includes(msg.phase)) return null;
+      const data = typeof msg.data === 'string' && msg.data.length <= MAX_AUDIO_CHARS ? msg.data : undefined;
+      if (msg.phase === 'chunk' && !data) return null;
+      return {
+        t: 'server.dictation.audio',
+        phase: msg.phase,
+        ...(data ? { data } : {}),
+        ...(typeof msg.panelId === 'string' ? { panelId: msg.panelId } : {}),
+        at: Date.now(),
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+/** One chunk of dictation audio: about four seconds of 16 kHz PCM16 in base64. */
+const MAX_AUDIO_CHARS = 180_000;
+/** The furthest one movement message may push the pointer, in pixels. */
+const MAX_CONTROL_STEP = 4000;
+
+/** Rebuild a touch-control action from untrusted input, or refuse it. */
+function cleanControl(input: unknown): ControlAction | null {
+  if (typeof input !== 'object' || input === null) return null;
+  const a = input as Record<string, unknown>;
+  const num = (value: unknown, limit: number): number | null =>
+    typeof value === 'number' && Number.isFinite(value) ? Math.min(limit, Math.max(-limit, value)) : null;
+  switch (a.kind) {
+    case 'move': {
+      const dx = num(a.dx, MAX_CONTROL_STEP);
+      const dy = num(a.dy, MAX_CONTROL_STEP);
+      return dx === null || dy === null ? null : { kind: 'move', dx, dy };
+    }
+    case 'down':
+      return { kind: 'down' };
+    case 'up':
+      return { kind: 'up' };
+    case 'click':
+      return { kind: 'click', button: a.button === 'right' ? 'right' : 'left' };
+    case 'scroll': {
+      const delta = num(a.delta, 1200);
+      return delta === null ? null : { kind: 'scroll', delta };
+    }
+    case 'text':
+      return typeof a.text === 'string' && a.text ? { kind: 'text', text: a.text.slice(0, 512) } : null;
+    case 'key':
+      return REMOTE_KEYS.includes(a.key as never) ? { kind: 'key', key: a.key as never } : null;
     default:
       return null;
   }
@@ -585,7 +698,9 @@ function isAllowedOrigin(origin: string | undefined, port: number): boolean {
   try {
     const url = new URL(origin);
     const host = url.hostname.replace(/^\[|\]$/g, '');
-    if (url.port !== String(port)) return false;
+    // The receiver is served on the TLS port and on the plain-HTTP laptop port.
+    const originPort = url.port || (url.protocol === 'https:' ? '443' : '80');
+    if (originPort !== String(port) && originPort !== String(httpPort())) return false;
     if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
     return Boolean(lanAddress() === host) || isPrivate(host);
   } catch {
@@ -593,7 +708,14 @@ function isAllowedOrigin(origin: string | undefined, port: number): boolean {
   }
 }
 
+function isThisMachine(address: string): boolean {
+  if (address === '::1' || address.startsWith('127.')) return true;
+  return Object.values(networkInterfaces()).some((list) => list?.some((i) => i.address === address));
+}
+
 function isPrivate(host: string): boolean {
+  // Literal addresses only: a DNS name such as `10.example.com` is not private.
+  if (!isIPv4(host)) return false;
   return /^192\.168\./.test(host) || /^10\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host);
 }
 

@@ -9,7 +9,7 @@ coordinates and a phase, never a frame or an image.
 ## Setup
 
 ```bash
-pip install mediapipe opencv-python websockets
+pip install -r services/gestures/requirements.txt
 ```
 
 Python 3.10+ is required. Model bundles (~12 MB) are downloaded on first run into

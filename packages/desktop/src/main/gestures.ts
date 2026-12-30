@@ -510,6 +510,10 @@ export class GestureBridge extends EventEmitter {
 
     // Prove the interpreter asynchronously. This probe is what used to freeze
     // the whole app for up to ten seconds per candidate interpreter.
+    // A stop() during the probe bumps the token. The `stopping` flag cannot tell
+    // us that: it stays set after any stop, which made tracking impossible to
+    // turn back on until the app was restarted.
+    const requested = this.stopToken;
     const python = await this.findPython();
     if (!python) {
       this.fail(
@@ -517,7 +521,7 @@ export class GestureBridge extends EventEmitter {
       );
       return { ok: false, message: this.lastError! };
     }
-    if (this.stopping) {
+    if (this.stopToken !== requested) {
       return { ok: false, message: 'The gesture service was stopped while starting.' };
     }
     log.info('gestures', 'Starting the gesture service.', { python, dir });
@@ -1015,6 +1019,11 @@ export class GestureBridge extends EventEmitter {
    */
   windowCount(count: number): boolean {
     return this.command({ t: 'gesture.windows', count });
+  }
+
+  /** A raw command for the service; used by dictation. */
+  send(msg: Record<string, unknown>): boolean {
+    return this.command(msg);
   }
 
   private command(msg: Record<string, unknown>): boolean {

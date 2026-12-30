@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { RemoteKeyName } from '@orbit/shared';
+import type { ClientMessage, RemoteKeyName } from '@orbit/shared';
 
 /**
  * The iPad's own keyboard, aimed at the window on the iPad.
@@ -33,8 +33,11 @@ const NAMED_KEYS: Record<string, RemoteKeyName> = {
 };
 
 interface Sendable {
-  send: (message: { t: 'receiver.remote.key'; panelId: string; text?: string; key?: RemoteKeyName; at: number }) => unknown;
+  send: (message: ClientMessage) => unknown;
 }
+
+/** Keyboard target meaning "whatever has focus on the laptop". */
+export const LAPTOP_TARGET = '@laptop';
 
 export function RemoteKeyboard({ panelId, link }: { panelId: string | null; link: Sendable }) {
   const field = useRef<HTMLTextAreaElement | null>(null);
@@ -62,6 +65,13 @@ export function RemoteKeyboard({ panelId, link }: { panelId: string | null; link
   const send = useCallback(
     (message: { text?: string; key?: RemoteKeyName }) => {
       if (!panelId) return;
+      if (panelId === LAPTOP_TARGET) {
+        const action = message.key
+          ? ({ kind: 'key', key: message.key } as const)
+          : ({ kind: 'text', text: message.text ?? '' } as const);
+        void link.send({ t: 'receiver.control', action, at: Date.now() });
+        return;
+      }
       void link.send({ t: 'receiver.remote.key', panelId, ...message, at: Date.now() });
     },
     [link, panelId],
@@ -96,7 +106,8 @@ export function RemoteKeyboard({ panelId, link }: { panelId: string | null; link
       // A word typed at once - autocorrect, dictation, or a fast keyboard - is
       // still text meant for the remote window.
       event.currentTarget.value = '';
-      send({ text: value });
+      if (value === '\n') send({ key: 'Enter' });
+      else send({ text: value });
     },
     [send],
   );
@@ -108,6 +119,10 @@ export function RemoteKeyboard({ panelId, link }: { panelId: string | null; link
       <button
         type="button"
         className={`remote-keyboard-toggle ${open ? 'is-open' : ''}`}
+        // Keep focus on the field: otherwise pressing this button blurs it,
+        // `onBlur` closes the keyboard and the click reopens it.
+        onPointerDown={(event) => event.preventDefault()}
+        onMouseDown={(event) => event.preventDefault()}
         onClick={() => setOpen((value) => !value)}
         aria-pressed={open}
         aria-label={open ? 'Hide keyboard' : 'Show keyboard'}

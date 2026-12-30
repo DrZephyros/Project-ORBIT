@@ -14,6 +14,7 @@ import { clampRect } from '@orbit/shared';
 import type { LinkState } from '../lib/link.js';
 import type { StreamSlot } from '../lib/streams.js';
 import { PanelView } from './PanelView.js';
+import type { RemoteTouch } from '../lib/useWindowTouch.js';
 import { Overlays } from './Overlays.js';
 
 interface Props {
@@ -32,6 +33,7 @@ interface Props {
   onCommand: (text: string) => void;
   onApproval: (approvalId: string, accept: boolean) => void;
   onDismissApproval: () => void;
+  onTouch: (msg: RemoteTouch) => void;
 }
 
 export interface LiveOverlays {
@@ -64,6 +66,7 @@ export function Workspace({
   onCommand,
   onApproval,
   onDismissApproval,
+  onTouch,
 }: Props) {
   const [optimistic, setOptimistic] = useState<Record<string, PanelRect>>({});
   const canvasRef = useRef<HTMLDivElement | null>(null);
@@ -258,6 +261,7 @@ export function Workspace({
               onMove={handleMove}
               onClose={onClose}
               onReturn={onReturn}
+              remote={onTouch}
             />
             {/* The window is the screen, so the controls float over it in one
                 thin strip instead of pushing it down. */}

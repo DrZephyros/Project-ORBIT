@@ -6,6 +6,10 @@ import { useTabletTracking } from './lib/tablet-tracking.js';
 import { PairingScreen } from './components/PairingScreen.js';
 import { StandbyScreen } from './components/StandbyScreen.js';
 import { Workspace, type LiveOverlays } from './components/Workspace.js';
+import { TouchControl, TalkButton } from './components/TouchControl.js';
+import { useTalk } from './lib/useTalk.js';
+import { unlockAudio } from './lib/talk.js';
+import type { RemoteTouch } from './lib/useWindowTouch.js';
 import { RemoteKeyboard } from './components/RemoteKeyboard.js';
 
 /**
@@ -73,6 +77,30 @@ export function App() {
   /** True while a transferred window owns this screen. */
   const [remoteWindow, setRemoteWindow] = useState<string | null>(null);
 
+  const [controlOpen, setControlOpen] = useState(false);
+  const controlOpenRef = useRef(false);
+  controlOpenRef.current = controlOpen;
+  const sendRef = useRef(link.send);
+  sendRef.current = link.send;
+  const talk = useTalk(
+    useCallback((msg) => sendRef.current(msg), []),
+    useCallback(() => (controlOpenRef.current ? null : remotePanelRef.current), []),
+  );
+  const talkRef = useRef(talk);
+  talkRef.current = talk;
+  // Safari only starts audio from a finished tap (not a `pointerdown`).
+  useEffect(() => {
+    window.addEventListener('pointerup', unlockAudio);
+    return () => window.removeEventListener('pointerup', unlockAudio);
+  }, []);
+  const onTouch = useCallback((msg: RemoteTouch) => {
+    void sendRef.current(
+      msg.t === 'pointer'
+        ? { t: 'receiver.remote.pointer', panelId: msg.panelId, x: msg.x, y: msg.y, kind: msg.kind, at: Date.now() }
+        : { t: 'receiver.control', action: msg.action, at: Date.now() },
+    );
+  }, []);
+
   /**
    * Send a pointer event to the window on this screen.
    *
@@ -83,6 +111,8 @@ export function App() {
   const sendRemotePointer = useCallback(
     (kind: 'move' | 'down' | 'up', x: number, y: number): boolean => {
       const panelId = remotePanelRef.current;
+      // While the trackpad is open the finger owns the laptop's cursor.
+      if (controlOpenRef.current) return true;
       if (!panelId) return false;
       void link.send({ t: 'receiver.remote.pointer', panelId, x, y, kind, at: Date.now() });
       return true;
@@ -198,6 +228,10 @@ export function App() {
       // this is its only report of the moment the carry gesture finishes.
       void link.send({ t: 'receiver.fist', fist, at: Date.now() });
     },
+    onTalk: (holding) => {
+      if (holding) talkRef.current.begin();
+      else talkRef.current.end();
+    },
     onSwipe: (direction) => {
       // A closed hand slid sideways over this screen: the same "slide to the next
       // screen" as the laptop's desktop swipe, but here the screens are the
@@ -247,6 +281,7 @@ export function App() {
       onApproval: (msg) => setApproval(msg.approval),
       onTranscript: (msg) => setTranscript(msg.transcript),
       onVoiceState: (state) => setVoiceState(state),
+      onDictation: (status) => talkRef.current.report(status),
       onPointer: (next) => {
         if (localTrackingRef.current) return;
         setCursor(next.visible ? next.x : null, next.visible ? next.y : undefined);
@@ -516,6 +551,7 @@ export function App() {
           onCommand={onCommand}
           onApproval={onApproval}
           onDismissApproval={onDismissApproval}
+          onTouch={onTouch}
         />
       )}
 
@@ -554,7 +590,30 @@ export function App() {
         aria-hidden="true"
       />
 
-      <RemoteKeyboard panelId={remoteWindow} link={link} />
+      {controlOpen ? (
+        <TouchControl send={link.send} talk={talk} onClose={() => setControlOpen(false)} />
+      ) : (
+        <>
+          <RemoteKeyboard panelId={remoteWindow} link={link} />
+          <div className="quick-bar">
+            <button type="button" onClick={() => setControlOpen(true)}>Control laptop</button>
+            <TalkButton {...talk} />
+          </div>
+        </>
+      )}
+      {talk.status.state !== 'idle' ? (
+        <div className={`talk-status talk-${talk.status.state}`} role="status">
+          {talk.status.state === 'listening'
+            ? 'Listening… release to type'
+            : talk.status.state === 'transcribing'
+              ? 'Transcribing…'
+              : talk.status.state === 'typed'
+                ? `Typed: ${talk.status.message ?? ''}`
+                : talk.status.state === 'copied'
+                  ? `Copied on the laptop: ${talk.status.message ?? ''}`
+                  : talk.status.message}
+        </div>
+      ) : null}
 
       {/*
         The camera only starts from a real tap: Safari refuses getUserMedia from

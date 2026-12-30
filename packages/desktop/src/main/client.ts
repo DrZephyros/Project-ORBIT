@@ -2,6 +2,8 @@ import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
 import type {
   ClientMessage,
+  ControlAction,
+  DictationPhase,
   DeviceInfo,
   PairingOffer,
   ServerMessage,
@@ -22,6 +24,8 @@ export interface ClientEvents {
   receiverJoined: (r: Extract<ServerMessage, { t: 'server.receiver.joined' }>['receiver']) => void;
   receiverLeft: (receiverId: string) => void;
   command: (text: string, mode: 'command' | 'dictation') => void;
+  control: (action: ControlAction) => void;
+  dictationAudio: (phase: DictationPhase, data?: string, panelId?: string) => void;
   stop: () => void;
   error: (code: string, message: string) => void;
   panelMove: (panelId: string, rect: { x: number; y: number; width: number; height: number }) => void;
@@ -167,6 +171,9 @@ export class OrbitClient extends EventEmitter {
 
     ws.onclose = () => {
       this.stopHeartbeat();
+      // Nothing can pair while the server is unreachable, so do not leave its
+      // last code and QR on screen. The next welcome brings a working one.
+      this.pairing = null;
       this.emit('status', 'offline');
       this.scheduleReconnect();
     };
@@ -248,6 +255,12 @@ export class OrbitClient extends EventEmitter {
         return;
       case 'server.remote.key':
         this.emit('remoteKey', msg.panelId, msg.text, msg.key);
+        return;
+      case 'server.control':
+        this.emit('control', msg.action);
+        return;
+      case 'server.dictation.audio':
+        this.emit('dictationAudio', msg.phase, msg.data, msg.panelId);
         return;
       case 'server.error':
         this.emit('error', msg.code, msg.message);

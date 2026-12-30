@@ -22,7 +22,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from enum import Enum
-from math import acos, degrees, exp, isnan
+from math import acos, degrees, exp, isfinite, isnan
 from typing import Iterable, Sequence
 
 # MediaPipe landmark indices (canonical model layout).
@@ -301,6 +301,92 @@ def mouth_centre(face: Sequence[object] | None) -> Point | None:
     return Point((upper.x + lower.x) / 2.0, (upper.y + lower.y) / 2.0, (upper.z + lower.z) / 2.0)
 
 
+# ---------------------------------------------------------------------------
+# Phantom hand rejection
+# ---------------------------------------------------------------------------
+#
+# MediaPipe sometimes reports a tiny, compressed "hand" on top of the face. It is
+# a perfectly confident detection as far as the model is concerned, so it used to
+# compete with the real hand in `choose_hand`, move the cursor, start dictation
+# and suppress peace signs. Only geometry tells it apart.
+#
+# The size of a hand is the largest distance between its *core* landmarks (wrist,
+# knuckles, fingertips), compared with the face width. Not the raw 21-point box:
+# one stray joint must not inflate a phantom, and the synthetic test hands leave
+# unused landmarks at exactly (0, 0).
+#
+# A hand that overlaps the face must be in front of it, so it can only look
+# *bigger* than life there: a real fist is at least ~0.65 face widths across. The
+# phantom in the reported screenshot is about 0.46.
+PLAUSIBLE_MIN_SPAN = 0.045        # frame widths; used even without a face
+PLAUSIBLE_MIN_FACE_RATIO = 0.35   # anywhere in the frame
+PLAUSIBLE_ON_FACE_RATIO = 0.52    # centred near the mouth
+PLAUSIBLE_ON_FACE_RADIUS = 1.0    # face widths from the mouth
+_CORE_LANDMARKS = (0, 4, 5, 8, 9, 12, 13, 16, 17, 20)
+
+
+def hand_plausibility(
+    hand: Sequence[object] | None,
+    face: Sequence[object] | None = None,
+    aspect: float = 1.0,
+) -> tuple[bool, str]:
+    """Whether a detection could physically be a hand: `(ok, why_not)`.
+
+    `aspect` is frame height / width. Normalised y is scaled by it so that both
+    axes are measured in the same unit (0.75 for a 640x480 camera).
+
+    Too little information to judge is *not* a rejection.
+    """
+    if hand is None:
+        return False, "no hand"
+    points: list[tuple[float, float]] = []
+    for index in _CORE_LANDMARKS:
+        if index >= len(hand):
+            continue
+        point = _as_point(hand[index])
+        if not (isfinite(point.x) and isfinite(point.y)):
+            return False, "non-finite landmarks"
+        if point.x == 0.0 and point.y == 0.0:
+            continue
+        points.append((point.x, point.y * aspect))
+    if len(points) < 3:
+        return True, ""
+
+    span = max(
+        ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
+        for i, a in enumerate(points)
+        for b in points[i + 1 :]
+    )
+    if span < PLAUSIBLE_MIN_SPAN:
+        return False, f"collapsed (span {span:.3f} of the frame)"
+
+    if face is None:
+        return True, ""
+    mouth = mouth_centre(face)
+    width = face_width(face)
+    if mouth is None or width < 0.04:
+        return True, ""
+
+    ratio = span / width
+    centre_x = sum(p[0] for p in points) / len(points)
+    centre_y = sum(p[1] for p in points) / len(points)
+    offset = ((centre_x - mouth.x) ** 2 + (centre_y - mouth.y * aspect) ** 2) ** 0.5 / width
+    if ratio < PLAUSIBLE_MIN_FACE_RATIO:
+        return False, f"too small ({ratio:.2f} face widths)"
+    if offset <= PLAUSIBLE_ON_FACE_RADIUS and ratio < PLAUSIBLE_ON_FACE_RATIO:
+        return False, f"tiny hand on the face ({ratio:.2f} face widths)"
+    return True, ""
+
+
+def hand_is_plausible(
+    hand: Sequence[object] | None,
+    face: Sequence[object] | None = None,
+    aspect: float = 1.0,
+) -> bool:
+    """See `hand_plausibility`."""
+    return hand_plausibility(hand, face, aspect)[0]
+
+
 def fingertip_points(hand: Sequence[object] | None) -> list[Point]:
     """The three fingertips that a cupped hand presents to the mouth."""
     if hand is None or len(hand) <= HAND_MIDDLE_TIP:
@@ -564,7 +650,11 @@ PEACE_REACH_MARGIN = 0.25
 # 0.00-0.11, so 0.30 sits in the empty band between the two.
 FOLDED_PINCH_OUTER = 0.30
 
-PEACE_PALM_FACING_MIN = 0.35
+#
+# Lowered 0.35 -> 0.20 (about 78 degrees from square-on): natural right-hand signs
+# were logged as "edge-on" at +0.08..+0.30. The per-hand sign check is unchanged,
+# so the back of the hand is still refused, as is a truly edge-on (~0) hand.
+PEACE_PALM_FACING_MIN = 0.20
 # How close to vertical the fingers must point, as a cosine. 0.55 is about 57
 # degrees off upright, i.e. the hand may be tilted a long way, but a V sign held
 # out sideways, downwards or upside down does not count.
@@ -664,6 +754,10 @@ def balled_fist(
     The 2D landmarks are used: they are always present, and the reach ratio is
     scale-invariant, so a hand further from the camera measures the same.
     """
+    # A collapsed detection has every tip "close to the wrist" and would pass
+    # the reach test below with all curls at 0.00.
+    if not hand_is_plausible(hand):
+        return False
     reach = finger_reach(hand)
     if reach is None or len(reach) < len(FINGER_CHAINS):
         return False
@@ -959,8 +1053,8 @@ def detect_fist(
     # of a face width of mouth height; a chin rest is half a face width lower.
     # The cup is accepted by proximity only when it is centred on the mouth in
     # both the sideways and vertical axes.
-    mouth_close_distance: float = 0.65,
-    mouth_close_lateral: float = 0.45,
+    mouth_close_distance: float = 0.75,
+    mouth_close_lateral: float = 0.72,
     mouth_close_vertical: float = 0.35,
     # How far in front of the mouth plane the fist has to be, in face widths.
     #
@@ -1024,6 +1118,8 @@ def detect_fist(
     held: bool = False,
     # True while a cup has already started (the machine's mouth hold exists).
     mouth_active: bool = False,
+    # Frame height / width, for the plausibility check on the reach fallback.
+    frame_aspect: float = 1.0,
 ) -> FistReading:
     """Classify a closed hand as "cupped at the mouth" or "fist held in front".
 
@@ -1106,6 +1202,7 @@ def detect_fist(
         and not scrolling
         and (curl_threshold < FIST_CURL_THRESHOLD or mouth_active)
         and balled_fist(hand, world_hand)
+        and hand_is_plausible(hand, face, frame_aspect)
     ):
         # The curl reading missed a tight, occluded fist. Reach still sees it.
         # Only the lenient grab and cup-hold paths use this fallback; the shared
@@ -1418,6 +1515,7 @@ def three_finger_pinch(
     open_curl: float = 0.75,
     middle_margin: float = 0.30,
     reach_middle_slack: float = 0.12,
+    middle_pinch_slack: float = 0.20,
     max_index_curl: float = 0.50,
 ) -> bool:
     """Thumb + index + middle pinched, with ring and pinky left open.
@@ -1474,20 +1572,27 @@ def three_finger_pinch(
         return False
     index = pinch_distance(hand)
     middle = middle_pinch_distance(hand)
-    if index > pinch_on or middle > pinch_on:
+    # The middle finger naturally sits a fraction farther from the thumb than
+    # the index in a real three-finger scroll (live log: index=0.28..0.43,
+    # middle=0.52..0.68, gap=+0.16..+0.27), while a two-finger click keeps the
+    # middle extended (middle=1.02..2.03, gap=+0.67..+1.57).
+    if index > pinch_on or middle > pinch_on + middle_pinch_slack:
         return False
 
     curls = _closure_curls(hand, world_hand)
     if len(curls) < len(FINGER_CHAINS):
         return False
 
-    # The middle tip has to be near the thumb, but how near depends on whether
-    # the index is clearly reaching. A deliberate scroll keeps the index almost
-    # straight (`curls[0]` well under the fold gate), and on hardware the middle
-    # then lags the thumb by a few more hundredths while the hand sweeps. The
-    # straight-index branch below already rejects the cup and the fist, so this
-    # slack cannot readmit them - it only stops a real sweep being dropped.
-    slack = reach_middle_slack if curls[0] < max_index_curl * 0.6 else 0.0
+    # The middle tip has to be near the thumb, with extra slack either when the
+    # index is clearly reaching OR when the outer fingers are clearly open (a
+    # folded three-finger pinch, where live readings sit at index=0.02..0.16,
+    # middle=0.36..0.47, gap=+0.31..+0.37, outer=0.00..0.25).
+    outer_preview = max(curls[2], curls[3])
+    slack = (
+        reach_middle_slack
+        if curls[0] < max_index_curl * 0.6 or outer_preview <= FOLDED_PINCH_OUTER
+        else 0.0
+    )
     if middle > index + middle_margin + slack:
         return False
     # A folded index means the hand is closed, not reaching.

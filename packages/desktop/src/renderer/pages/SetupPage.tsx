@@ -11,12 +11,16 @@ import { api } from '../env.js';
  * reaches the iPad when a grab is released while looking at it, so connecting
  * lands the iPad on its standby clock rather than pushing content at it.
  */
-export function SetupPage({ state, setActiveReceiver }: SharedProps) {
+export function SetupPage({ state, setActiveReceiver, revokeReceiver }: SharedProps) {
   const [countdown, setCountdown] = useState(0);
   const [qr, setQr] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
+  const [touchControl, setTouchControl] = useState(true);
+  useEffect(() => {
+    void api().getPrefs().then((prefs: { touchControl: boolean }) => setTouchControl(prefs.touchControl));
+  }, []);
   /** Which kind of device the user is pairing right now. */
   const [deviceKind, setDeviceKind] = useState<'ipad' | 'laptop'>('ipad');
   /**
@@ -324,6 +328,13 @@ export function SetupPage({ state, setActiveReceiver }: SharedProps) {
                   >
                     {active ? 'Receiving' : 'Send here'}
                   </button>
+                  <button
+                    className="btn btn-sm btn-danger"
+                    onClick={() => void revokeReceiver(receiver.id)}
+                    title="Revoke this device. It needs a new code to connect again."
+                  >
+                    Disconnect
+                  </button>
                 </li>
               );
             })}
@@ -333,6 +344,21 @@ export function SetupPage({ state, setActiveReceiver }: SharedProps) {
           Two devices is the limit: every extra screen adds another capture, encode and network
           stream, and that shows up as cursor lag on all of them.
         </p>
+      </div>
+
+      <div className="card">
+        <h2>iPad touch control</h2>
+        <label>
+          <input
+            type="checkbox"
+            checked={touchControl}
+            onChange={(e) => {
+              setTouchControl(e.target.checked);
+              void api().setPrefs({ touchControl: e.target.checked });
+            }}
+          />{' '}
+          Let a paired iPad move the mouse, click, scroll and type on this laptop
+        </label>
       </div>
 
       <div className="card">

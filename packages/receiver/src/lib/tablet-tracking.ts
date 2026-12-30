@@ -47,6 +47,7 @@ import {
   type FaceLandmarkerResult,
   type HandLandmarkerResult,
 } from '@mediapipe/tasks-vision';
+import { HoldGate, isCupAtMouth, type Mouth } from './talk.js';
 
 const WASM_PATH = '/mediapipe/wasm';
 const HAND_MODEL = '/mediapipe/models/hand_landmarker.task';
@@ -216,6 +217,8 @@ export interface TabletTrackingOptions {
    * sent to this iPad.
    */
   onSwipe?: (direction: 'left' | 'right') => void;
+  /** A cupped hand is held at (true) or has left (false) the mouth. */
+  onTalk?: (holding: boolean) => void;
 }
 
 export interface TabletTracking {
@@ -365,6 +368,11 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
   const detachTouchRef = useRef<() => void>(() => {});
 
   const smoothRef = useRef<{ x: number; y: number } | null>(null);
+  /** Last seen mouth, kept briefly because the cupped hand covers it. */
+  const mouthRef = useRef<(Mouth & { at: number }) | null>(null);
+  const lookedAtRef = useRef(Number.NEGATIVE_INFINITY);
+  const talkRef = useRef<HoldGate | null>(null);
+  talkRef.current ??= new HoldGate((holding) => optionsRef.current.onTalk?.(holding));
   const lastHandAtRef = useRef(0);
   const lastFaceAtRef = useRef(0);
 
@@ -535,6 +543,7 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
 
   const stop = (): void => {
     runningRef.current = false;
+    talkRef.current?.end();
     startTokenRef.current += 1;
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
@@ -667,6 +676,15 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
         const face = faceResult.faceLandmarks[0];
         const matrix = faceResult.facialTransformationMatrixes[0];
         const yaw = headYaw(matrix);
+        // Keep the last mouth while talking: the hand is in front of it.
+        if (face && face[13] && face[14]) {
+          mouthRef.current = {
+            x: 1 - (face[13].x + face[14].x) / 2,
+            y: (face[13].y + face[14].y) / 2,
+            faceWidth: faceWidth(face),
+            at: now,
+          };
+        }
         // No face, or a face too small/far away, is "no opinion" - the gaze
         // filter above decides how long that is tolerated.
         if (!face || face.length === 0 || faceWidth(face) < MIN_FACE_WIDTH || yaw === null) {
@@ -684,7 +702,12 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
     // no possible result. The exception is a hand *believed* to be a fist: that
     // is half of the window-carry gesture, and its other half (the hand opening)
     // is the one event the laptop cannot see for itself.
-    const wantHand = gazeRef.current.opinion === true || fistRef.current;
+    if (gazeRef.current.opinion === true) lookedAtRef.current = now;
+    const talking = talkRef.current!.holding;
+    if (mouthRef.current && !talking && now - mouthRef.current.at > 1500) mouthRef.current = null;
+    // A hand at the mouth hides the face, so recent attention counts too.
+    const attending = now - lookedAtRef.current < 2000;
+    const wantHand = gazeRef.current.opinion === true || fistRef.current || talking || attending;
     if (!wantHand) {
       // Nobody is looking at this screen, so there is no cursor and no gesture.
       // A pinch that was held when the head turned away must not stay pressed on
@@ -749,6 +772,7 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
 
     const rawHand = rightIndex === null ? null : hands[rightIndex];
     if (!rawHand || rawHand.length === 0) {
+      talkRef.current!.update(false, now);
       // A missing hand is a moment of doubt while a pinch or a fist is in
       // flight, and an ending only after that grace has passed.
       if (pinchRef.current.pressed) {
@@ -790,6 +814,17 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
     // (or while a fist is already held), so reporting the transition cannot
     // steal a gesture from the laptop.
     const curl = fingerCurl(hand);
+    // Walkie-talkie: a cup at the mouth is speech, never a fist, pinch or aim.
+    const cup = isCupAtMouth(hand, mouthRef.current, curl);
+    talkRef.current!.update(cup && (talkRef.current!.holding || attending), now);
+    if (cup || talkRef.current!.holding) {
+      const smooth = smoothRef.current;
+      if (smooth) releasePinch(smooth.x, smooth.y);
+      pinchRef.current.active = false;
+      pinchRef.current.wasPinching = false;
+      clearPointer(now);
+      return;
+    }
     const isFist = curl >= (fistRef.current ? FIST_EXIT : FIST_ENTER);
     fistRef.current = isFist;
     reportFist(isFist);

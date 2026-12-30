@@ -29,6 +29,36 @@
  */
 export const CLICK_HOLD_PX = 3;
 
+/**
+ * How far the *hand* must travel from where it pinched before the press is a
+ * drag, in screen pixels.
+ *
+ * Closing and opening the fingers moves the palm: real clicks were logged as
+ * "Press became a drag" after 12-50 px. A mouse or a finger on the iPad is far
+ * steadier, so those keep the small threshold.
+ */
+export const HAND_DRAG_THRESHOLD_PX = 56;
+
+/**
+ * ...and for how long it must stay beyond that. One bad landmark frame is not
+ * an intention; the next one (about 60 ms later) either confirms it or not.
+ */
+export const HAND_DRAG_DWELL_MS = 70;
+
+/** State of the hand's drag decision for one press. */
+export interface HandDrag {
+  dragging: boolean;
+  /** When the hand last crossed the threshold, or null while inside it. */
+  since: number | null;
+}
+
+/** Fold one hand sample into the drag decision. */
+export function judgeHandDrag(travelPx: number, since: number | null, now: number): HandDrag {
+  if (!(travelPx >= HAND_DRAG_THRESHOLD_PX)) return { dragging: false, since: null };
+  const started = since ?? now;
+  return { dragging: now - started >= HAND_DRAG_DWELL_MS, since: started };
+}
+
 export interface ClampedPoint {
   x: number;
   y: number;
@@ -198,11 +228,14 @@ export function applyClickDrift(
 ): { x: number; y: number; drift: ClickDrift | null } {
   if (drift === null) return { x: point.x, y: point.y, drift };
   const moved = Math.hypot(point.x - drift.handX, point.y - drift.handY);
+  // A large offset is faded over a proportionally longer movement, so the cursor
+  // never runs at more than about one and a half times the hand while it goes.
+  const clear = Math.max(clearPx, deadPx + 2 * Math.hypot(drift.dx, drift.dy));
   if (moved <= deadPx) {
     return { x: point.x + drift.dx, y: point.y + drift.dy, drift };
   }
-  if (moved >= clearPx) return { x: point.x, y: point.y, drift: null };
-  const share = 1 - (moved - deadPx) / (clearPx - deadPx);
+  if (moved >= clear) return { x: point.x, y: point.y, drift: null };
+  const share = 1 - (moved - deadPx) / (clear - deadPx);
   return { x: point.x + drift.dx * share, y: point.y + drift.dy * share, drift };
 }
 

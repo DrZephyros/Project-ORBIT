@@ -22,8 +22,9 @@ function makePointer() {
   const pointer = new SystemPointer('C:\\nonexistent\\orbit-pointer.ps1');
   const sent = [];
   // Stand in for the child process: record instead of writing to a pipe.
-  // `supported` is a getter over process.platform and is already true on
-  // Windows, which is the only platform this helper exists for.
+  // `supported` is a getter over process.platform; force it so the state
+  // machine is exercised on any OS, not only on Windows.
+  Object.defineProperty(pointer, 'supported', { get: () => true });
   pointer['ready'] = true;
   pointer['child'] = { stdin: { write: (line) => { sent.push(line); return true; } } };
   pointer['send'] = (line) => sent.push(line);

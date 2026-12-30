@@ -9,6 +9,8 @@
  * Run with: node packages/server/test/pairing.test.mjs
  */
 
+import { connect } from 'node:net';
+import { WebSocket } from 'ws'; // Node 20 has no global WebSocket
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -448,6 +450,84 @@ try {
     desktop.send({ t: 'desktop.session.stop' });
     const session = await desktop.until((m) => m.t === 'server.session' && m.session.phase === 'ended');
     assert.equal(session.session.phase, 'ended');
+  });
+
+  await test('starting again after Stop issues a code that can be joined', async () => {
+    // Stop itself delivers the replacement code, without being asked.
+    const { pairing } = await desktop.until((m) => m.t === 'server.pairing');
+    const again = new Client(`ws://${BASE}/ws`);
+    await again.open;
+    again.send({
+      t: 'receiver.hello',
+      device: { id: 'r-again', role: 'receiver', name: 'iPad', kind: 'ipad' },
+      code: pairing.code,
+    });
+    const res = await again.until((m) => m.t === 'server.error' || m.t === 'server.welcome');
+    assert.equal(res.t, 'server.welcome', res.message);
+    again.close();
+  });
+
+  await test('a resume that overtakes the old socket takes over cleanly', async () => {
+    await delay(150);
+    desktop.queue.length = 0; // drop codes queued by earlier tests
+    desktop.send({ t: 'desktop.pairing.request' });
+    const { pairing } = await desktop.until((x) => x.t === 'server.pairing');
+    const device = { id: 'r-blip', role: 'receiver', name: 'iPad', kind: 'ipad' };
+    const snapshot = () =>
+      desktop.until((x) => x.t === 'server.session' && x.session.receivers.some((r) => r.id === device.id));
+
+    const old = new Client(`ws://${BASE}/ws`);
+    await old.open;
+    old.send({ t: 'receiver.hello', device, code: pairing.code });
+    const first = (await snapshot()).session.receivers.find((r) => r.id === device.id);
+    await delay(10);
+
+    const fresh = new Client(`ws://${BASE}/ws`);
+    await fresh.open;
+    fresh.send({ t: 'receiver.hello', device, code: '' });
+    await fresh.until((x) => x.t === 'server.welcome');
+    const second = (await snapshot()).session.receivers.find((r) => r.id === device.id);
+    assert.ok(second.connectedAt > first.connectedAt, 'desktop cannot tell this is a new connection');
+
+    await delay(100);
+    old.queue.length = 0;
+    desktop.send({ t: 'desktop.offer', deviceId: device.id, panelId: 'p', offer: { kind: 'offer', sdp: 'v=0' } });
+    await fresh.until((x) => x.t === 'server.offer');
+    await delay(100);
+    assert.equal(old.queue.filter((x) => x.t === 'server.offer').length, 0, 'the old socket still got the offer');
+
+    // Its heartbeat is still answered; an error would make the browser unpair.
+    old.send({ t: 'receiver.ping', at: 1 });
+    assert.equal((await old.next()).t, 'server.pong');
+    old.close();
+    fresh.close();
+  });
+
+  await test('a browser page cannot claim the desktop role', async () => {
+    const page = new WebSocket(`ws://${BASE}/ws`, { origin: `http://${BASE}` });
+    const reply = new Promise((resolve) => page.on('message', (raw) => resolve(JSON.parse(raw))));
+    await new Promise((resolve) => page.on('open', resolve));
+    page.send(JSON.stringify({ t: 'desktop.hello', device: { id: 'evil', role: 'desktop', name: 'x', kind: 'browser' } }));
+    assert.equal((await reply).code, 'unauthorised');
+    page.close();
+  });
+
+  await test('a look-alike private hostname is not an allowed origin', async () => {
+    const page = new WebSocket(`ws://${BASE}/ws`, { origin: `http://10.evil.example:${PORT}` });
+    const opened = await new Promise((resolve) => {
+      page.on('open', () => resolve(true));
+      page.on('error', () => resolve(false));
+    });
+    assert.equal(opened, false);
+  });
+
+  await test('a malformed Host header does not crash the server', async () => {
+    await new Promise((resolve) => {
+      const s = connect(PORT, '127.0.0.1', () => s.write('GET / HTTP/1.1\r\nHost: a b\r\nConnection: close\r\n\r\n'));
+      s.on('data', () => {});
+      s.on('close', resolve);
+    });
+    assert.equal((await fetch(`http://${BASE}/health`)).status, 200);
   });
 
   desktop.close();

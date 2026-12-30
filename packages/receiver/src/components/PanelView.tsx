@@ -1,6 +1,7 @@
 import { useCallback, useRef } from 'react';
 import type { InteractionMode, Panel, PanelRect } from '@orbit/shared';
 import type { StreamSlot } from '../lib/streams.js';
+import { useWindowTouch, type RemoteTouch } from '../lib/useWindowTouch.js';
 
 interface Props {
   panel: Panel;
@@ -11,6 +12,8 @@ interface Props {
   onMove: (panelId: string, rect: PanelRect) => void;
   onClose: (panelId: string) => void;
   onReturn: (panelId: string) => void;
+  /** Set when this panel fills the screen: touches operate the real window. */
+  remote?: (msg: RemoteTouch) => void;
 }
 
 type DragKind = 'move' | 'resize';
@@ -33,7 +36,8 @@ const DRAG_THRESHOLD = 4;
  * Interact mode input goes to the application and panel geometry is locked,
  * which is the conflict described in section 4D of the plan.
  */
-export function PanelView({ panel, mode, stream, scale, onSelect, onMove, onClose, onReturn }: Props) {
+export function PanelView({ panel, mode, stream, scale, onSelect, onMove, onClose, onReturn, remote }: Props) {
+  const touch = useWindowTouch(panel.id, remote);
   const drag = useRef<DragState | null>(null);
 
   const begin = useCallback(
@@ -104,10 +108,11 @@ export function PanelView({ panel, mode, stream, scale, onSelect, onMove, onClos
         zIndex: panel.z,
         cursor: mode === 'arrange' ? 'grab' : 'default',
       }}
-      onPointerDown={begin('move')}
-      onPointerMove={move}
-      onPointerUp={end}
-      onPointerCancel={end}
+      onPointerDown={remote ? touch.down : begin('move')}
+      onPointerMove={remote ? touch.move : move}
+      onPointerUp={remote ? touch.up : end}
+      onPointerCancel={remote ? touch.cancel : end}
+      onContextMenu={remote ? (e) => e.preventDefault() : undefined}
       role="group"
       aria-label={panel.title}
     >

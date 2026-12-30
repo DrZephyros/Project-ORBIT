@@ -843,7 +843,7 @@ def test_a_hold_that_spans_a_dropped_frame_still_starts_dictation() -> None:
     check("the cup started dictation", machine.phase is Phase.LISTENING, machine.phase.value)
 
     events = []
-    for t in range(300, 900, 100):
+    for t in range(300, 1300, 100):
         events.extend(feed(machine, t, hand=False, face=False, distance=float("inf")))
     kinds = [e.kind for e in events]
     check("losing tracking stops dictation", "dictation.stop" in kinds, str(kinds))

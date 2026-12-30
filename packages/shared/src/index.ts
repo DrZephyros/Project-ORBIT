@@ -204,6 +204,9 @@ export type DesktopRelayMessage =
       kind: 'move' | 'down' | 'up';
       at: number;
     }
+  | { t: 'server.control'; action: ControlAction; at: number }
+  | { t: 'server.dictation.audio'; phase: DictationPhase; data?: string; panelId?: string; at: number }
+  | { t: 'server.dictation'; status: DictationStatus }
   /**
    * A keystroke typed on the iPad's keyboard for the window it is showing.
    *
@@ -236,7 +239,50 @@ export type RemoteKeyName =
   | 'ArrowRight'
   | 'ArrowUp'
   | 'ArrowDown'
-  | 'Delete';
+  | 'Delete'
+  | 'Home'
+  | 'End'
+  | 'PageUp'
+  | 'PageDown'
+  | 'Win'
+  | 'Alt+Tab'
+  | 'Ctrl+A'
+  | 'Ctrl+C'
+  | 'Ctrl+V'
+  | 'Ctrl+X'
+  | 'Ctrl+Z';
+
+/** Every key name the iPad may ask the laptop to press. */
+export const REMOTE_KEYS: readonly RemoteKeyName[] = [
+  'Enter', 'Backspace', 'Tab', 'Escape', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown',
+  'Delete', 'Home', 'End', 'PageUp', 'PageDown', 'Win', 'Alt+Tab',
+  'Ctrl+A', 'Ctrl+C', 'Ctrl+V', 'Ctrl+X', 'Ctrl+Z',
+];
+
+/**
+ * Touch control of the whole laptop from the iPad.
+ *
+ * Movement is relative, in laptop screen pixels, so a small iPad can reach every
+ * part of any screen - the same way a physical trackpad does.
+ */
+export type ControlAction =
+  | { kind: 'move'; dx: number; dy: number }
+  | { kind: 'down' }
+  | { kind: 'up' }
+  | { kind: 'click'; button: 'left' | 'right' }
+  /** Wheel units: 120 is one notch. Positive scrolls up. */
+  | { kind: 'scroll'; delta: number }
+  | { kind: 'text'; text: string }
+  | { kind: 'key'; key: RemoteKeyName };
+
+/** Hold-to-talk audio from the iPad: 16 kHz mono PCM16, base64. */
+export type DictationPhase = 'start' | 'chunk' | 'stop' | 'cancel';
+
+/** What the laptop is doing with a hold-to-talk dictation. */
+export interface DictationStatus {
+  state: 'listening' | 'transcribing' | 'typed' | 'copied' | 'error' | 'idle';
+  message?: string;
+}
 
 /** Which physical screen the user's head is currently aimed at. */
 export type ScreenTarget = 'laptop' | 'tablet';
@@ -392,6 +438,9 @@ export type ClientMessage =
       kind: 'move' | 'down' | 'up';
       at: number;
     }
+  | { t: 'receiver.control'; action: ControlAction; at: number }
+  | { t: 'receiver.dictation'; phase: DictationPhase; data?: string; panelId?: string; at: number }
+  | { t: 'desktop.dictation'; status: DictationStatus }
   | {
       t: 'receiver.remote.key';
       panelId: string;

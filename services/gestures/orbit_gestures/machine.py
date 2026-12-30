@@ -105,6 +105,10 @@ class GestureConfig:
     # longer grace is used only while the hand is still visible; a hand that has
     # actually gone still resets on the ordinary 400 ms.
     dictation_tracking_grace_ms: int = 1200
+    # ...and while dictating with the hand *not* in view. The detector reports
+    # `hands=0` for a few frames at a time (and frames can stall), which ended
+    # dictation mid-sentence at the ordinary 400 ms.
+    dictation_dropout_grace_ms: int = 800
     # How long a running dictation keeps the *previous* measured distance.
     #
     # While dictating, the fist sits in front of the mouth and hides it from the
@@ -721,9 +725,14 @@ class MouthGestureMachine:
             elif now_ms - self._lost_since > (
                 # Only while the hand is still in view: that is the case the
                 # longer grace is for - the fist hides the mouth, not the user
-                # leaving. A hand that has gone keeps the ordinary 400 ms.
-                self.config.dictation_tracking_grace_ms
-                if self.phase is Phase.LISTENING and hand_visible
+                # leaving. A missing hand gets a shorter allowance while
+                # dictating, and the ordinary 400 ms otherwise.
+                (
+                    self.config.dictation_tracking_grace_ms
+                    if hand_visible
+                    else self.config.dictation_dropout_grace_ms
+                )
+                if self.phase is Phase.LISTENING
                 else self.config.lost_tracking_grace_ms
             ):
                 if left_owned:

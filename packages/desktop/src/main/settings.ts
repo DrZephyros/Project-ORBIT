@@ -42,6 +42,8 @@ export interface Preferences {
    * operate the app it is meant to control.
    */
   systemPointer: boolean;
+  /** Let a paired iPad use the laptop by touch and keyboard. */
+  touchControl: boolean;
 }
 
 const DEFAULTS: Preferences = {
@@ -53,6 +55,7 @@ const DEFAULTS: Preferences = {
   gestureTrackingEnabled: true,
   gestureArmedByDefault: true,
   systemPointer: true,
+  touchControl: true,
 };
 
 /**

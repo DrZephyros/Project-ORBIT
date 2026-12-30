@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type { DeviceInfo, ReceiverRecord, SessionInfo, SessionPhase } from '@orbit/shared';
 import { CODE_LENGTH, checkCode, generateCode, type PairingCode } from './pairing.js';
-import { HTTP_PORT_DEFAULT, receiverScheme } from './config.js';
+import { httpPort, receiverScheme } from './config.js';
 
 export const PAIRING_TTL_MS = 5 * 60 * 1000;
 export const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
@@ -117,7 +117,7 @@ export class ManagedSession {
       expiresAt: code.expiresAt,
       qrPayload: `${url}#c=${code.code}`,
       plainUrl:
-        receiverScheme() === 'http' ? url : `http://${this.host}:${HTTP_PORT_DEFAULT}/r`,
+        receiverScheme() === 'http' ? url : `http://${this.host}:${httpPort()}/r`,
     };
   }
 
@@ -141,6 +141,8 @@ export class ManagedSession {
       if (resumed) {
         resumed.socketId = socketId;
         resumed.record.lastSeenAt = Date.now();
+        // Marks a new connection, so the desktop knows to offer video again.
+        resumed.record.connectedAt = Date.now();
         resumed.record.origin = origin;
         resumed.record.name = device.name || resumed.record.name;
         resumed.record.kind = device.kind;

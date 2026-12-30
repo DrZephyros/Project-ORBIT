@@ -26,6 +26,9 @@ const dest = resolve(receiver, 'public/mediapipe');
 
 function copyIfChanged(from, to) {
   if (!existsSync(from)) {
+    // A fresh clone has no services/gestures/models (it is gitignored and only
+    // filled when the Python service first runs). Keep the copy already here.
+    if (existsSync(to)) return;
     throw new Error(`MediaPipe asset missing: ${from}`);
   }
   mkdirSync(dirname(to), { recursive: true });

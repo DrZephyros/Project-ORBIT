@@ -841,6 +841,8 @@ button {
    * the cursor keeps moving smoothly even while the models are busy. */
   left: 0;
   top: 0;
+  /* Hidden until a position is written; otherwise it sits in the corner. */
+  opacity: 0;
   will-change: transform;
   z-index: 1000;
   width: 26px;
@@ -860,10 +862,6 @@ button {
    capture does not include the Windows pointer, so hiding this on the strength
    of "the window already shows one" left a phone or tablet with no cursor at
    all while it was controlling a real application. */
-.hand-cursor.is-remote-window {
-  opacity: 0.9;
-}
-
 .hand-cursor::after {
   content: '';
   position: absolute;
@@ -1179,3 +1177,136 @@ button {
     font-size: 13px;
   }
 }
+
+/* The full-screen panel is positioned after this strip and painted over it, so
+   "Back to laptop" and the page dots could not be tapped. Raise the strip, sit
+   it under the panel header so Return/Close stay reachable, and let taps on its
+   empty space through to the window. The header already shows the title. */
+.canvas-solo .solo-chrome {
+  z-index: 40;
+  top: calc(44px + var(--safe-t));
+  justify-content: flex-start;
+  padding-top: 6px;
+  background: none;
+  pointer-events: none;
+  opacity: 1;
+}
+
+.canvas-solo .solo-chrome button {
+  pointer-events: auto;
+}
+
+.canvas-solo .solo-title {
+  display: none;
+}
+
+/* With two or more windows the dots' `margin-left: auto` pushed them, and
+   "Back to laptop", to the right edge under the tracking chip. */
+.canvas-solo .solo-dots {
+  margin-left: 0;
+  gap: 16px;
+}
+
+/* A 7px dot is not a finger target: widen the hit area without enlarging it. */
+.solo-dots .dot {
+  position: relative;
+}
+
+.solo-dots .dot::after {
+  content: '';
+  position: absolute;
+  inset: -10px -8px;
+}
+
+/* Informational only; it must never swallow a tap meant for what is under it. */
+.tracking-chip {
+  pointer-events: none;
+}
+
+/* -- touch control ------------------------------------------------------- */
+.quick-bar {
+  position: fixed;
+  z-index: 905;
+  right: calc(14px + var(--safe-r));
+  bottom: calc(16px + var(--safe-b));
+  display: flex;
+  gap: 8px;
+}
+.quick-bar button,
+.control button {
+  min-height: 44px;
+  padding: 10px 16px;
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.16));
+  border-radius: 12px;
+  background: rgba(30, 33, 42, 0.94);
+  color: var(--fg, #f5f5f7);
+  font: inherit;
+  font-size: 14px;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.control {
+  position: fixed;
+  inset: 0;
+  z-index: 950;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: calc(10px + var(--safe-t)) calc(10px + var(--safe-r)) calc(10px + var(--safe-b)) calc(10px + var(--safe-l));
+  background: #0b0d12;
+}
+.control-top,
+.control-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.control-actions > button:not(.remote-keyboard-toggle) { flex: 1; }
+.control .remote-keyboard-toggle { position: static; flex: 1; }
+.control .remote-keyboard-toggle.is-open { background: var(--accent); color: #101014; }
+.control-speed { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.control-pad {
+  flex: 1;
+  min-height: 80px;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  text-align: center;
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.16));
+  border-radius: 18px;
+  background: #151922;
+  color: #8b93a5;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.control-pad span { pointer-events: none; }
+.control-pad.is-dragging { border-color: var(--accent); }
+.control-keys { display: flex; gap: 6px; overflow-x: auto; }
+.control-keys button { flex: 0 0 auto; }
+.talk-button { touch-action: none !important; }
+.talk-button.is-live { background: #e5484d !important; color: #fff !important; }
+.talk-status {
+  position: fixed;
+  z-index: 960;
+  left: 50%;
+  top: calc(64px + var(--safe-t));
+  transform: translateX(-50%);
+  max-width: 86vw;
+  padding: 10px 16px;
+  border-radius: 14px;
+  background: rgba(16, 19, 25, 0.96);
+  color: #f5f5f7;
+  font-size: 14px;
+  pointer-events: none;
+}
+.ws-solo .panel { touch-action: none; -webkit-touch-callout: none; user-select: none; -webkit-user-select: none; }
+/* With an open keyboard the control surface shrinks instead of hiding keys. */
+@media (max-height: 520px) { .control-pad span { display: none; } }
+/* Keep the standby hint clear of the quick bar on narrow screens. */
+@media (max-width: 1000px) { .standby-foot { margin-bottom: 64px; } }

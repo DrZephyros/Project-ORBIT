@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ClientMessage, DeviceInfo, ServerMessage, SessionInfo, SourceCatalog, WorkspaceState } from '@orbit/shared';
+import type {
+  DictationStatus, ClientMessage, DeviceInfo, ServerMessage, SessionInfo, SourceCatalog, WorkspaceState } from '@orbit/shared';
 import { PROTOCOL_VERSION } from '@orbit/shared';
 
 export type LinkState =
@@ -188,6 +189,7 @@ export interface Handlers {
   onApproval?: (msg: Extract<ServerMessage, { t: 'server.approval.request' }>) => void;
   onTranscript?: (msg: Extract<ServerMessage, { t: 'server.transcript' }>) => void;
   onVoiceState?: (state: 'idle' | 'listening' | 'transcribing') => void;
+  onDictation?: (status: DictationStatus) => void;
   onSession?: (session: SessionInfo) => void;
   /** Hand cursor moved, or was hidden because the user looked at the laptop. */
   onPointer?: (pointer: Extract<ServerMessage, { t: 'server.pointer' }>['pointer']) => void;
@@ -292,7 +294,9 @@ export function useOrbitLink(): SocketHandle {
 
   const send = useCallback((msg: ClientMessage): boolean => {
     const ws = socket.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    // The hand/face tracker can run before pairing. The server rejects anything
+    // but `receiver.hello` until then, and that error was shown on screen.
+    if (!ws || ws.readyState !== WebSocket.OPEN || stateRef.current !== 'paired') return false;
     ws.send(JSON.stringify(msg));
     return true;
   }, []);
@@ -492,6 +496,9 @@ export function useOrbitLink(): SocketHandle {
         case 'server.voice.state':
           handlers.current.onVoiceState?.(msg.state);
           return;
+        case 'server.dictation':
+          handlers.current.onDictation?.(msg.status);
+          return;
         case 'server.pointer':
           handlers.current.onPointer?.(msg.pointer);
           return;
@@ -564,6 +571,9 @@ export function useOrbitLink(): SocketHandle {
 
     function startHeartbeat(): void {
       if (heartbeat.current) window.clearInterval(heartbeat.current);
+      // Measure silence from now, not from page load: typing the code slowly
+      // used to make the first tick drop the freshly paired socket.
+      lastPong.current = Date.now();
       heartbeat.current = window.setInterval(() => {
         // If the desktop side went away silently, surface it instead of
         // showing a frozen canvas.

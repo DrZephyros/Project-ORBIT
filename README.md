@@ -14,6 +14,36 @@ else depends on:
 Assistant, gesture and operator stages are scaffolded with the safety boundary in
 place, but not enabled. The UI says so rather than showing dead controls.
 
+## Dictation (hold to talk)
+
+Cup your fist at your mouth, like a walkie-talkie, speak, and take it away. The
+words are typed into the focused text field, or copied to the clipboard if
+there is none. It works facing the laptop (laptop microphone) and facing the
+iPad (iPad microphone), and the iPad also has a **Hold to talk** button.
+
+Speech is transcribed on the laptop with Whisper (`faster-whisper`). No
+dictation app, hotkey or cloud account is needed. `npm start` installs it the
+first time, and the model (about 150 MB) downloads on first launch; after that
+it works offline. Set `ORBIT_WHISPER_MODEL` to `small.en` for more accuracy, or
+`base` for other languages.
+
+## Control the laptop from the iPad
+
+Tap **Control laptop**:
+
+| Touch | Action |
+|---|---|
+| one finger slide | move the cursor (faster swipes go further) |
+| tap | left click |
+| two finger tap | right click |
+| two finger slide | scroll |
+| hold, then slide | drag |
+
+**Keyboard** opens the iPad's on-screen keyboard. A shared window can also be
+touched directly: tap, drag, hold to right-click, two fingers to scroll. The
+finger takes priority over hand tracking while you touch. This can be turned off
+on the laptop's Setup page.
+
 ## Layout
 
 ```
@@ -30,7 +60,7 @@ First time only:
 
 ```bash
 npm install
-pip install mediapipe opencv-python websockets
+pip install -r services/gestures/requirements.txt
 ```
 
 Then, every time:

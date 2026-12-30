@@ -38,6 +38,7 @@ export interface OrbitPrefs {
   gestureArmedByDefault: boolean;
   /** Drive the real Windows pointer with the hand, not just an in-app cursor. */
   systemPointer: boolean;
+  touchControl: boolean;
 }
 
 export interface DesktopChannel {

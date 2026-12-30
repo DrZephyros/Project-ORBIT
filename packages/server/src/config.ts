@@ -15,3 +15,8 @@ export const DESKTOP_ORIGIN_PORT = 5173;
 export function receiverScheme(): 'https' | 'http' {
   return process.env.ORBIT_NO_TLS === '1' ? 'http' : 'https';
 }
+
+/** The plain-HTTP port actually in use, honouring `ORBIT_HTTP_PORT`. */
+export function httpPort(): number {
+  return Number(process.env.ORBIT_HTTP_PORT ?? HTTP_PORT_DEFAULT);
+}

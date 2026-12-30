@@ -697,6 +697,34 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // A receiver that reloads or drops Wi-Fi resumes with the same id, but its
+  // peer connections are gone. Offer its windows again, or it waits for video
+  // that never arrives.
+  const presentReceivers = useRef(new Set<string>());
+  useEffect(() => {
+    // Keyed by connection as well as id: a quick reload can replace the socket
+    // without the device ever leaving the list.
+    const receivers = state.session?.receivers ?? [];
+    const keyOf = (r: { id: string; connectedAt: number }): string => `${r.id}:${r.connectedAt}`;
+    const returned = receivers.filter((r) => !presentReceivers.current.has(keyOf(r))).map((r) => r.id);
+    presentReceivers.current = new Set(receivers.map(keyOf));
+    for (const panel of stateRef.current.workspace.panels) {
+      const owner = panel.ownerDeviceId;
+      if (!owner || !returned.includes(owner)) continue;
+      void sendersRef.current.start(panel.id, panel.sourceId, owner).catch((error) => {
+        setState((s) => ({
+          ...s,
+          workspace: assignPanelDevice(s.workspace, panel.id, null),
+          error: {
+            code: 'capture-failed',
+            message: error instanceof Error ? error.message : 'Could not resume that window.',
+            at: Date.now(),
+          },
+        }));
+      });
+    }
+  }, [state.session]);
+
   // Keep the shared workspace in sync with the receivers.
   //
   // The carried-window preview rides along with it. Reported: "when i look over
@@ -787,6 +815,20 @@ export function App() {
       const owner = stateRef.current.workspace.panels.find((p) => p.id === panelId)?.ownerDeviceId;
       await senders.stop(panelId, owner ?? undefined);
       setState((s) => ({ ...s, workspace: removePanel(s.workspace, panelId) }));
+    },
+    [senders],
+  );
+
+  /** Disconnect a device: bring its windows back, then revoke its access. */
+  const revokeReceiver = useCallback(
+    async (receiverId: string) => {
+      const owned = stateRef.current.workspace.panels.filter((p) => p.ownerDeviceId === receiverId);
+      await Promise.all(owned.map((p) => senders.stop(p.id, receiverId)));
+      setState((s) => ({
+        ...s,
+        workspace: owned.reduce((ws, p) => assignPanelDevice(ws, p.id, null), s.workspace),
+      }));
+      await api().revoke(receiverId);
     },
     [senders],
   );
@@ -920,6 +962,7 @@ export function App() {
     stopSession,
     setActiveSource,
     setActiveReceiver,
+    revokeReceiver,
     returnPanel,
     camera,
   };
@@ -938,7 +981,8 @@ export function App() {
         streaming={state.streaming}
         camera={camera}
       />
-      <main className="page">
+      {/* Keyed so each page opens at the top, not at the last page's scroll. */}
+      <main className="page" key={page}>
         {state.error && Date.now() - state.error.at < 60_000 ? (
           <div className={`banner${state.error.code === 'protocol' || state.error.code === 'gaze' ? '' : ' bad'}`}>
             <span>{state.error.message}</span>
@@ -974,6 +1018,7 @@ export interface SharedProps {
   state: AppState;
   setState: React.Dispatch<React.SetStateAction<AppState>>;
   refreshSources: (fresh?: boolean) => Promise<WindowSource[]>;
+  revokeReceiver: (receiverId: string) => Promise<void>;
   stopSession: () => Promise<void>;
   setActiveSource: (sourceId: string) => Promise<void>;
   setActiveReceiver: (receiverId: string | null) => void;

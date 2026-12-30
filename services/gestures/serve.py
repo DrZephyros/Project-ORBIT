@@ -17,6 +17,7 @@ Environment:
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -49,6 +50,7 @@ from orbit_gestures.geometry import (  # noqa: E402
     ThrowTracker,
     detect_fist,
     detect_pointer,
+    hand_plausibility,
     hand_mouth_distance,
     left_fist_closed,
     LEFT_HAND_HOLD_MOUTH_DISTANCE,
@@ -83,10 +85,12 @@ from orbit_gestures.gaze import (  # noqa: E402
 )
 
 try:
-    from orbit_gestures.tracker import Tracker  # noqa: E402
+    from orbit_gestures.tracker import FrameResult, Tracker  # noqa: E402
 except ModuleNotFoundError as exc:
     sys.stderr.write(f"error: missing Python package '{exc.name}'.\n{MISSING_DEPS_HINT}")
     raise SystemExit(2) from exc
+
+from orbit_gestures.dictation import Dictation, warm_up  # noqa: E402
 
 PORT = int(os.environ.get("ORBIT_GESTURE_PORT", "8790"))
 CAMERA_INDEX = int(os.environ.get("ORBIT_CAMERA_INDEX", "0"))
@@ -280,9 +284,9 @@ HANDS_OVERLAP_DISTANCE = 0.06
 # wake up. 0.40 still refuses an edge-on or backwards hand while accepting a
 # naturally angled one, and the four-frame entry delay below meant the first
 # 130-260 ms of every gesture was spent waiting for permission.
-INTENT_DOT_ON   = 0.40
+INTENT_DOT_ON   = 0.10
 # Hysteresis: once active, stay active until dot falls below this.
-INTENT_DOT_OFF  = 0.20
+INTENT_DOT_OFF  = -0.15
 # How long the palm must stay in / out of the zone to enter / exit gesture mode.
 #
 # These used to be frame counts (2 and 8), which made the gate depend on the
@@ -291,7 +295,7 @@ INTENT_DOT_OFF  = 0.20
 # a pinch could strand the cursor for most of a second. Expressed in ms the
 # behaviour is the same at 30 Hz and identical on every laptop.
 INTENT_ENTER_MS = 33
-INTENT_EXIT_MS  = 266  # long enough that a wrist roll mid-pinch keeps the cursor
+INTENT_EXIT_MS  = 400  # long enough that a natural sideways tilt keeps the cursor
 # How long a hand may be close to the face while the pointer is already active
 # before the rest-pose guard applies.
 #
@@ -352,6 +356,8 @@ class GestureService:
             GestureConfig(cooldown_ms=1500, lost_tracking_grace_ms=400)
         )
         self.clients: set[ServerConnection] = set()
+        self._dictation: Dictation | None = None
+        self._dictation_tasks: set[asyncio.Task[None]] = set()
         # Non-blocking send path.
         #
         # `broadcast` used to `await ws.send(...)` inside the frame loop, so a
@@ -389,6 +395,10 @@ class GestureService:
         # Last reported state of the left hand, so its changes are logged once
         # each instead of once per frame.
         self._left_fist_last = False
+        # Phantom-hand filter state; see `_drop_implausible_hands`.
+        self._plausibility_face: Any = None
+        self._plausibility_face_at = float("-inf")
+        self._rejected_log_at = float("-inf")
         # Last reported pinch state, so the *pose* is logged once per change. The
         # left hand has no cursor, so without this "the pinch does nothing" cannot
         # be told apart from "the pinch was never seen".
@@ -537,6 +547,9 @@ class GestureService:
             pass
         finally:
             self.clients.discard(ws)
+            # Nobody is left to release the talk button: close the microphone.
+            if not self.clients and self._dictation is not None:
+                self._dictation.cancel_all()
 
     async def on_command(self, raw: str | bytes) -> None:
         try:
@@ -555,10 +568,47 @@ class GestureService:
             events = self.machine.disarm(now)
         elif kind == "gesture.windows":
             self.machine.set_window_count(msg.get("count"))
+        elif isinstance(kind, str) and kind.startswith("dictation."):
+            self._on_dictation(kind, msg)
         elif kind == "gaze.calibrate":
             events = self._calibrate_gaze(now, str(msg.get("target") or LAPTOP))
         for event in events:
             await self.broadcast(self._event_payload(event))
+
+    def _on_dictation(self, kind: str, msg: dict[str, Any]) -> None:
+        """Record, or receive, speech for the desktop's hold-to-talk."""
+        ident = msg.get("id")
+        if not isinstance(ident, int):
+            return
+        if self._dictation is None:
+            self._dictation = Dictation()
+        if kind == "dictation.record":
+            self._dictation.begin(ident, str(msg.get("source") or "laptop"))
+        elif kind == "dictation.chunk":
+            try:
+                self._dictation.chunk(ident, base64.b64decode(str(msg.get("data") or ""), validate=True))
+            except ValueError:
+                pass
+        elif kind == "dictation.cancel":
+            self._dictation.cancel(ident)
+        elif kind == "dictation.finish":
+            # Transcribing takes a second or so: never hold up the command loop.
+            task = asyncio.create_task(self._finish_dictation(ident))
+            self._dictation_tasks.add(task)
+            task.add_done_callback(self._dictation_tasks.discard)
+
+    async def _finish_dictation(self, ident: int) -> None:
+        detail = await self._dictation.finish(ident)
+        await self.broadcast(
+            {
+                "type": "event",
+                "kind": "dictation.result",
+                "phase": "inactive",
+                "message": "Dictation finished.",
+                "at": int(time.time() * 1000),
+                "detail": detail,
+            }
+        )
 
     def _calibrate_gaze(self, now_ms: int, target: str) -> list[GestureEvent]:
         """Record where the head is pointing right now as one of the two screens.
@@ -854,6 +904,54 @@ class GestureService:
             )
         return gated
 
+    def _drop_implausible_hands(
+        self, result: FrameResult, aspect: float, now: float
+    ) -> FrameResult:
+        """`result` without detections that cannot physically be a hand.
+
+        `hands`, `world_hands`, `hand_labels` and `hand_scores` stay aligned.
+        """
+        # A phantom sits on the face, so the check needs one. Keep the last face
+        # for a second: the face landmarker drops frames of its own.
+        face = result.faces[0] if result.faces else None
+        if face is not None:
+            self._plausibility_face = face
+            self._plausibility_face_at = now
+        elif now - self._plausibility_face_at <= 1.0:
+            face = self._plausibility_face
+
+        keep: list[int] = []
+        rejected: list[str] = []
+        for index, hand in enumerate(result.hands):
+            ok, why = hand_plausibility(hand, face, aspect)
+            if ok:
+                keep.append(index)
+            else:
+                label = result.hand_labels[index] if index < len(result.hand_labels) else "?"
+                rejected.append(f"{label}: {why}")
+        if not rejected:
+            return result
+
+        if now - self._rejected_log_at >= 2.0:
+            self._rejected_log_at = now
+            print(
+                "[orbit-gestures] ignored implausible hand - " + "; ".join(rejected),
+                file=sys.stderr,
+            )
+
+        def pick(values: list) -> list:
+            return [values[i] for i in keep if i < len(values)]
+
+        scores = pick(result.hand_scores)
+        return dataclass_replace(
+            result,
+            hands=pick(result.hands),
+            world_hands=pick(result.world_hands),
+            hand_labels=pick(result.hand_labels),
+            hand_scores=scores,
+            hand_confidence=max(scores, default=result.hand_confidence) if keep else 0.0,
+        )
+
     async def _open_tracker(self) -> bool:
         """Open the camera, waiting out another app that still holds it.
 
@@ -1017,6 +1115,13 @@ class GestureService:
                     )
             else:
                 self._dark_since = None
+
+            # Drop phantom "hands" before anything can see them: dedupe, hand
+            # choice, mouth-cup reclaim, the peace scan, the left-hand gestures,
+            # the logs, `handDetected` and the status landmarks all read
+            # `result` from here on.
+            frame_aspect = result.height / result.width if result.width and result.height else 1.0
+            result = self._drop_implausible_hands(result, frame_aspect, time.monotonic())
 
             # Pick the hand to follow. The pointer is deliberately **right-hand
             # only**: `choose_hand` returns None when the right hand is not in
@@ -1231,6 +1336,7 @@ class GestureService:
                     mouth = detect_fist(
                         result.hands[candidate_index],
                         face,
+                        frame_aspect=frame_aspect,
                         curl_threshold=GRAB_CURL_THRESHOLD,
                         pinching=False,
                         scrolling=False,
@@ -1322,6 +1428,7 @@ class GestureService:
             fist = detect_fist(
                 hand,
                 face,
+                frame_aspect=frame_aspect,
                 curl_threshold=GRAB_CURL_THRESHOLD,
                 # The fist owns the hand while a grab is held.
                 #
@@ -1542,7 +1649,12 @@ class GestureService:
                         if isnan(palm):
                             why = "no world landmarks to read the palm from"
                         elif abs(palm) < PEACE_PALM_FACING_MIN:
-                            why = f"edge-on (palm={palm:+.2f}, need |{PEACE_PALM_FACING_MIN}|)"
+                            # Signed: positive is palm-forward for a right hand,
+                            # negative for a left one.
+                            why = (
+                                f"edge-on (palm={palm:+.2f}, hand={label}, "
+                                f"need {PEACE_PALM_FACING_MIN} toward the camera)"
+                            )
                         else:
                             why = f"back of the hand (palm={palm:+.2f})"
                         peace_blocked = (
@@ -1949,7 +2061,8 @@ class GestureService:
                     step = self.machine.config.desktop_step
                     print(
                         "[orbit-gestures] left hand open "
-                        f"(swipe reached {abs(reached):.2f} of {step:.2f})",
+                        f"(swipe travelled {abs(reached) * step:.2f} of {step:.2f} "
+                        "of the frame)",
                         file=sys.stderr,
                     )
                 else:
@@ -2318,6 +2431,7 @@ def raise_process_priority() -> str:
 async def main() -> None:
     print(f"[orbit-gestures] scheduler: {raise_process_priority()}", file=sys.stderr)
     service = GestureService()
+    warm_up()
     try:
         async with serve(service.handler, "127.0.0.1", PORT, max_size=2 * 1024 * 1024):
             print(f"[orbit-gestures] listening on ws://127.0.0.1:{PORT}", file=sys.stderr)

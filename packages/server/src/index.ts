@@ -55,7 +55,17 @@ const MIME: Record<string, string> = {
 };
 
 const handler = async (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => {
-  const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+  // Parse against a fixed base: a client-supplied Host header (or a path such
+  // as `//`) can make `new URL` throw, and an unhandled rejection here used to
+  // take the whole server down.
+  let url: URL;
+  try {
+    url = new URL(req.url ?? '/', 'http://localhost');
+  } catch {
+    res.writeHead(400);
+    res.end('Bad request');
+    return;
+  }
 
   // Security headers. The iPad runs its own hand/face tracker, so camera
   // access is allowed for this origin and nothing else. Gestures never leave

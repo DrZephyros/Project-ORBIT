@@ -9383,3 +9383,51 @@ query and changes nothing.
 - Desktop suite with the electron stub: **23 passed**. Main `tsc`: clean.
 - Not verified live: the ring on a real maximised window (the mock is a plain
   window), and the new dictation cap against the user's actual holds.
+
+## 2026-12-27 — Phantom hands on the face, pinch clicks read as drags
+
+### Changed
+
+| Fault | Before | After |
+|---|---|---|
+| A tiny "hand" on the face competed with the real one | every detection used | `hand_plausibility` (geometry.py) drops it right after capture (serve.py), before anything reads the frame |
+| `balled_fist` accepted a collapsed detection | curls 0.00 could read as a fist | gated on plausibility |
+| Pinch read as a drag | 12 px (48 px for the first 150 ms) | hand presses: 56 px of hand travel, held 70 ms (`judgeHandDrag`) |
+| Drift absorbed from the previous click counted towards the next drag | yes | travel measured from the hand's own position at press |
+| Hand press on the taskbar could drag | yes, despite the documented intent | never |
+| Peace sign refused as edge-on | palm >= 0.35 | palm >= 0.20; per-hand sign unchanged |
+| `hands=0` while dictating | ended after 400 ms | ended after 800 ms |
+| Missing dictation package | `pip install ...` | names the running interpreter; launcher prefers a Python that has it |
+| Swipe log | "reached 0.04 of 0.17" mixed a fraction with a distance | both in frame widths |
+
+iPad/touch presses keep the 12 px threshold.
+
+### Plausibility limits
+
+Core-landmark span (y scaled by frame height/width) over face width: at least
+0.35 anywhere, 0.52 when centred within 1.0 face widths of the mouth; 0.045 of
+the frame with no face. The phantom traced from the screenshot is about 0.46.
+These are estimates from one screenshot, not from recorded landmarks. If a real
+hand is ignored, the `ignored implausible hand` line gives the ratio.
+
+### Verification (Linux, synthetic hands, no camera)
+
+| Check | Before | After |
+|---|---|---|
+| `pytest services/gestures/tests` | 281 passed | 291 passed |
+| `python tests/test_gesture.py` | | 530 passed |
+| Desktop tests (electron stub) | 42 passed | 48 passed |
+| `npm run typecheck` | clean | clean |
+| `probe_all_latency.py` | PASS | PASS, identical figures |
+
+One check changed: "losing tracking stops dictation" now simulates 1 s of loss
+instead of 600 ms, because of the longer dropout allowance.
+
+### Not done / open
+
+- Nothing was run on Windows or on a real camera.
+- Peace readings below +0.20, and positive readings on a *Left* hand (that is
+  towards the back of the hand by the calibrated sign), are still refused.
+- Left swipe logic is unchanged; a regression test covers a one-frame dropout.
+- onnxruntime (needed by faster-whisper) listed no Python 3.15 wheel on PyPI.
+- Camera frame rate and stalls were not touched.

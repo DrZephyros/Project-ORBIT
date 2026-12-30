@@ -20,6 +20,8 @@ import { mkdirSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
   applyClickDrift,
+  judgeHandDrag,
+  HAND_DRAG_THRESHOLD_PX,
   absorbClickDrift,
   type ClickDrift,
 } from './click-hold.js';
@@ -311,19 +313,6 @@ public static class OrbitMouse {
   }
 
   /**
-   * Push-to-talk for the dictation app the user runs, as Ctrl+Space.
-   *
-   * Dictation used to tap Win+H and let Windows voice typing own the
-   * microphone. The user runs their own dictation app, whose push-to-talk key is
-   * Ctrl+Space, so the gesture has to *hold* the keys for as long as the cup is
-   * held: the app records while the shortcut is down and stops the moment it is
-   * released. That is also what makes release immediate - there is no toggle to
-   * wait on.
-   *
-   * The keys are always released in the opposite order they were pressed, Ctrl
-   * last, so a stopped dictation can never leave a modifier stuck down.
-   */
-  /**
    * True when a control that accepts typing currently has keyboard focus.
    *
    * This is what makes dictation behave like WisprFlow rather than a raw Win+H
@@ -365,16 +354,18 @@ public static class OrbitMouse {
     }
   }
 
-  /** Ctrl+Space down: the dictation app starts recording while it is held. */
-  public static void DictationDown() {
-    keybd_event(VK_CONTROL, 0, 0, UIntPtr.Zero);
-    keybd_event(VK_SPACE, 0, 0, UIntPtr.Zero);
+  public static void RightClick() {
+    mouse_event(0x0008, 0, 0, 0, UIntPtr.Zero);
+    System.Threading.Thread.Sleep(30);
+    mouse_event(0x0010, 0, 0, 0, UIntPtr.Zero);
   }
 
-  /** Release Space, then Ctrl: the dictation app stops on the key-up. */
-  public static void DictationUp() {
-    keybd_event(VK_SPACE, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-    keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+  /** Modifiers down, the key, then everything up in reverse order. */
+  public static void PressChord(byte modifier, byte key) {
+    keybd_event(modifier, 0, 0, UIntPtr.Zero);
+    keybd_event(key, 0, 0, UIntPtr.Zero);
+    keybd_event(key, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+    keybd_event(modifier, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
   }
 
   /**
@@ -1221,22 +1212,9 @@ while ($true) {
     }
     continue
   }
-  # "DS" / "DE": press and release the dictation app's push-to-talk chord
-  # (Ctrl+Space). The cup that starts dictation holds it down until released.
-  if ($line -eq 'DS') {
-    try {
-      [OrbitMouse]::DictationDown()
-    } catch {
-      [Console]::Error.WriteLine('ORBIT pointer helper: dictation start failed: ' + $_)
-    }
-    continue
-  }
-  if ($line -eq 'DE') {
-    try {
-      [OrbitMouse]::DictationUp()
-    } catch {
-      [Console]::Error.WriteLine('ORBIT pointer helper: dictation stop failed: ' + $_)
-    }
+  if ($line -eq 'R') {
+    try { [OrbitMouse]::RightClick() }
+    catch { [Console]::Error.WriteLine('ORBIT pointer helper: right click failed: ' + $_) }
     continue
   }
   if ($line.StartsWith('K ')) {
@@ -1410,9 +1388,15 @@ while ($true) {
       $map = @{
         'Enter' = 0x0D; 'Backspace' = 0x08; 'Tab' = 0x09; 'Escape' = 0x1B;
         'ArrowLeft' = 0x25; 'ArrowRight' = 0x27; 'ArrowUp' = 0x26; 'ArrowDown' = 0x28;
-        'Delete' = 0x2E;
+        'Delete' = 0x2E; 'Home' = 0x24; 'End' = 0x23; 'PageUp' = 0x21; 'PageDown' = 0x22;
+        'Win' = 0x5B;
       }
-      if ($map.ContainsKey($name)) { [OrbitMouse]::PressKey([byte]$map[$name]) }
+      $chords = @{
+        'Alt+Tab' = @(0x12, 0x09); 'Ctrl+A' = @(0x11, 0x41); 'Ctrl+C' = @(0x11, 0x43);
+        'Ctrl+V' = @(0x11, 0x56); 'Ctrl+X' = @(0x11, 0x58); 'Ctrl+Z' = @(0x11, 0x5A);
+      }
+      if ($chords.ContainsKey($name)) { [OrbitMouse]::PressChord([byte]$chords[$name][0], [byte]$chords[$name][1]) }
+      elseif ($map.ContainsKey($name)) { [OrbitMouse]::PressKey([byte]$map[$name]) }
     } catch {
       [Console]::Error.WriteLine('ORBIT pointer helper: key failed: ' + $_)
     }
@@ -1498,11 +1482,6 @@ while ($true) {
     }
   }
 }
-# The dictation chord is held down, not tapped, so a desktop that goes away
-# mid-cup would otherwise leave Ctrl and Space logically down with the
-# microphone still recording. Releasing is always safe: a key-up with no key-up
-# owed is ignored.
-try { [OrbitMouse]::DictationUp() } catch { }
 `;
 
 const SPAWN_READY_TIMEOUT_MS = 4000;
@@ -1649,6 +1628,13 @@ export class SystemPointer {
   /** Where the cursor was when the current press started. */
   private pressPoint: { x: number; y: number } | null = null;
   private pressedAt = 0;
+  /**
+   * Where the hand itself asked to be when a pinch pressed; null for any other
+   * kind of press. It differs from `pressPoint` by an absorbed click drift, which
+   * must not be counted as movement towards a drag.
+   */
+  private handAtPress: { x: number; y: number } | null = null;
+  private handDragSince: number | null = null;
   /** Pending mouse-down, held back so Windows sees the hover first. */
   private pressTimer: NodeJS.Timeout | null = null;
   /**
@@ -1747,7 +1733,28 @@ export class SystemPointer {
     this.clickDrift = drifted.drift;
     let px = Math.round(drifted.x);
     let py = Math.round(drifted.y);
-    if (this.pressed && !this.dragging && this.pressPoint) {
+    if (this.pressed && !this.dragging && this.pressPoint && this.handAtPress) {
+      // A pinch. A taskbar press never becomes a drag: see `taskbarPress`.
+      const travel = this.taskbarPress
+        ? 0
+        : Math.hypot(
+            this.lastTarget.x - this.handAtPress.x,
+            this.lastTarget.y - this.handAtPress.y,
+          );
+      const verdict = judgeHandDrag(travel, this.handDragSince, Date.now());
+      this.handDragSince = verdict.since;
+      if (verdict.dragging) {
+        this.dragging = true;
+        log.debug('pointer', 'Press became a drag.', {
+          from: this.pressPoint,
+          to: { x: px, y: py },
+          travel: Math.round(travel),
+        });
+      } else {
+        px = this.pressPoint.x;
+        py = this.pressPoint.y;
+      }
+    } else if (this.pressed && !this.dragging && this.pressPoint) {
       // A click keeps the cursor exactly on the press point.
       //
       // Walking it towards the hand (`holdWhilePressed`) let a sample that
@@ -1790,7 +1797,7 @@ export class SystemPointer {
    * true after an injected pair and the matching release ends a press that never
    * began, which is what made a quick third pinch behave like a drag.
    */
-  press(x: number, y: number, lockToPoint = false): boolean {
+  press(x: number, y: number, lockToPoint = false, fromHand = false): boolean {
     if (!this.supported) return false;
     if (Number.isFinite(x) && Number.isFinite(y)) {
       // The press lands where the cursor is, not on the raw hand: an absorbed
@@ -1873,6 +1880,8 @@ export class SystemPointer {
       // serial loop costs nothing and makes every press self-contained.
       this.last = { x: px, y: py };
       this.pressPoint = { x: px, y: py };
+      this.handAtPress = fromHand ? { x: Math.round(x), y: Math.round(y) } : null;
+      this.handDragSince = null;
       this.taskbarPress = lockToPoint;
       this.send(`M ${px} ${py}`);
       // Measure the target under the pointer *now*, before the button goes down.
@@ -1936,12 +1945,29 @@ export class SystemPointer {
     // the cursor stays on the click point instead of stepping towards the hand
     // the instant the button comes up - reported as "whenever I double click the
     // cursor moves slightly to the right".
-    if (!this.dragging && this.pressPoint !== null) {
+    // A hand that left in a final flick (too brief to count as a drag) is not
+    // drift: holding the cursor that far back would feel stuck.
+    if (
+      !this.dragging &&
+      this.pressPoint !== null &&
+      Math.hypot(this.lastTarget.x - this.pressPoint.x, this.lastTarget.y - this.pressPoint.y) <=
+        2 * HAND_DRAG_THRESHOLD_PX
+    ) {
       this.clickDrift = absorbClickDrift(this.pressPoint, this.lastTarget);
     }
+    const wasDragging = this.dragging;
+    this.handAtPress = null;
+    this.handDragSince = null;
     this.pressPoint = null;
     this.dragging = false;
     this.taskbarPress = false;
+    // A released drag must never act as the first click of a double-click:
+    // otherwise the next pinch inside the double-click window injects DC/DD
+    // on the title bar and maximizes/restores the window.
+    if (wasDragging) {
+      this.lastDownPoint = null;
+      this.lastDownAt = 0;
+    }
     this.send('U');
   }
 
@@ -2182,22 +2208,10 @@ export class SystemPointer {
     this.send('N');
   }
 
-  /**
-   * Hold the dictation app's push-to-talk chord (Ctrl+Space) down.
-   *
-   * Called when the cup at the mouth starts dictation and only released by
-   * `stopDictation`, so recording lasts exactly as long as the hand stays at the
-   * mouth.
-   */
-  startDictation(): void {
+  /** Right-click where the pointer is. */
+  rightClick(): void {
     if (!this.supported) return;
-    this.send('DS');
-  }
-
-  /** Release the push-to-talk chord, which is what ends the recording. */
-  stopDictation(): void {
-    if (!this.supported) return;
-    this.send('DE');
+    this.send('R');
   }
 
   /**
