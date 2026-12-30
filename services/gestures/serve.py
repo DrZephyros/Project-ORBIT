@@ -43,6 +43,8 @@ except ModuleNotFoundError as exc:  # pragma: no cover - environment dependent
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from orbit_gestures.geometry import POINTER_CENTER, POINTER_GAIN, POINTER_POSITION_GAIN_X, POINTER_POSITION_GAIN_Y
+from orbit_gestures.stability import HandIdentity, PalmStabilizer, ScrollLatch
 from orbit_gestures.geometry import (  # noqa: E402
     Point,
     PointerSmoother,
@@ -402,6 +404,10 @@ class GestureService:
         # Raw pinch distances chatter between frames on real hardware; this
         # smooths and hysteresis-latches them into one decision per gesture.
         self._left_pinch = PinchLatch()
+        # Steady handedness, cursor anchor and scroll pose. See `stability`.
+        self._identity = HandIdentity()
+        self._palm = PalmStabilizer()
+        self._scroll_latch = ScrollLatch()
         # When the left hand was last seen closed. The detector flickers for tens
         # of milliseconds at a time while the hand sweeps, so the closed state is
         # held briefly: the swipe is measured as travel, and travel needs frames.
@@ -1085,6 +1091,24 @@ class GestureService:
             frame_aspect = result.height / result.width if result.width and result.height else 1.0
             result = self._drop_implausible_hands(result, frame_aspect, time.monotonic())
 
+            # One steady side per physical hand, before anything reads a label.
+            result = dataclass_replace(
+                result,
+                hand_labels=self._identity.assign(
+                    [
+                        (a.x, a.y) if (a := pointer_anchor(h)) is not None else None
+                        for h in result.hands
+                    ],
+                    result.hand_labels,
+                    int(time.monotonic() * 1000),
+                    locked=bool(
+                        self.machine.grab_active
+                        or self.machine.pinching
+                        or self.machine.switcher_open
+                    ),
+                ),
+            )
+
             # Pick the hand to follow. The pointer is deliberately **right-hand
             # only**: `choose_hand` returns None when the right hand is not in
             # frame, even if a left hand is. That keeps the cursor, clicks and
@@ -1266,7 +1290,14 @@ class GestureService:
             if face is not None:
                 self._last_face = face
                 self._last_face_at = now_face
-            elif self._last_face is not None and now_face - self._last_face_at <= 1.2:
+            elif self._last_face is not None and (
+                now_face - self._last_face_at <= 1.2
+                or (
+                    # A fist at the mouth hides the face for as long as it stays.
+                    now_face - self._last_face_at <= 6.0
+                    and any(hand_mouth_distance(h, self._last_face) <= 1.2 for h in result.hands)
+                )
+            ):
                 # Keep the mouth geometry through a brief occlusion by the hand.
                 face = self._last_face
 
@@ -1386,6 +1417,22 @@ class GestureService:
                     f"[orbit-gestures] pinch, not scroll: {pinch_readout(hand, world_hand)}",
                     file=sys.stderr,
                 )
+
+            # Cursor position from the whole palm, so a curling hand does not
+            # make it zig-zag.
+            if hand is not None and pointer.hand_visible:
+                steady = self._palm.update(hand, world_hand, now_ms)
+                if steady is not None:
+                    pointer = dataclass_replace(
+                        pointer,
+                        x=max(0.0, min(1.0, POINTER_CENTER + (steady[0] - POINTER_CENTER) * POINTER_POSITION_GAIN_X * POINTER_GAIN)),
+                        y=max(0.0, min(1.0, POINTER_CENTER + (steady[1] - POINTER_CENTER) * POINTER_POSITION_GAIN_Y * POINTER_GAIN)),
+                    )
+
+            if self.machine.grab_active or not self.machine.armed:
+                self._scroll_latch.reset()
+            elif self._scroll_latch.update(hand, world_hand, pointer.scrolling, now_ms):
+                pointer = dataclass_replace(pointer, pinch=False, scrolling=True, reason="scroll")
 
             fist = detect_fist(
                 hand,
@@ -1688,7 +1735,9 @@ class GestureService:
             # frames, so the hand keeps being tracked but cannot act.
 
             if pointer.hand_visible:
-                self.pointer = self.smoother.update((pointer.x, pointer.y), now_ms)
+                self.pointer = self.smoother.update(
+                    (pointer.x, pointer.y), now_ms, calm=min(1.0, self._palm.curl * 2.5)
+                )
             else:
                 # Hold the filter's value rather than resetting it.
                 #

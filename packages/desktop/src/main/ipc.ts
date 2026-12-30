@@ -2824,6 +2824,8 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
       detail['systemPointer'] = settings.prefs.systemPointer;
       emit(EV.gestureEvent, msg);
 
+      // Never open the switcher underneath a window drag.
+      if (kind === 'window.cycle.start' && windowDrag !== null) return;
       if (kind === 'window.cycle.end') {
         // Always release, whatever the other gates say: this is the frame where
         // the user has let go of the pinch, and a held Alt is a stuck modifier.
@@ -2876,6 +2878,8 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     }
 
     if (kind === 'desktop.switch') {
+      // A held window belongs to the right hand until it is released.
+      if (windowDrag !== null) return;
       const direction = String(detail['direction'] ?? 'right');
       const gaze = resolveGaze(detail['gaze']);
       detail['gaze'] = gaze;

@@ -182,7 +182,7 @@ POINTER_GAIN = _env_float("ORBIT_POINTER_GAIN", 0.62)
 # Exponential smoothing factor for the cursor, per frame at 30 fps. Landmark
 # position is far steadier than a derived normal, so this can be light.
 # Lower = more responsive, higher = steadier. Tuned down with the gain bump.
-POINTER_SMOOTHING = 0.30
+POINTER_SMOOTHING = 0.42
 
 # A cursor jump larger than this between frames (in screen fraction) is treated
 # as a landmark glitch rather than real movement. Raised so fast intentional
@@ -978,7 +978,10 @@ def detect_fist(
     hand: Sequence[object] | None,
     face: Sequence[object] | None,
     curl_threshold: float = FIST_CURL_THRESHOLD,
-    mouth_max_distance: float = 0.95,
+    # 0.95 -> 1.05. Reported: "should detect even if it is 2 cm away". The
+    # committed cups measured 0.47-0.76; the refused ones 0.75-0.99, so the
+    # entry band has to reach past a face width.
+    mouth_max_distance: float = 1.05,
     # How far to the *side* of the mouth a cup may be, in face widths.
     #
     # A fist resting against the cheek is the same distance from the mouth in
@@ -1002,7 +1005,10 @@ def detect_fist(
     # swings the knuckle midpoint sideways. 0.72 accepts every hold the user
     # calls "next to the mouth" and still refuses every hold they call "on the
     # cheek".
-    mouth_max_lateral: float = 0.72,
+    # 0.72 -> 1.05. Reported: "in any direction (right, centre or left)". The
+    # fists the user actually holds measure lateral 0.42-0.98; 0.72 refused
+    # every hold that was not dead centre.
+    mouth_max_lateral: float = 1.05,
     # A fist *this* close to the mouth is at the mouth even when its signed depth
     # is small.
     #
@@ -1026,9 +1032,11 @@ def detect_fist(
     # of a face width of mouth height; a chin rest is half a face width lower.
     # The cup is accepted by proximity only when it is centred on the mouth in
     # both the sideways and vertical axes.
-    mouth_close_distance: float = 0.75,
+    mouth_close_distance: float = 1.0,
     mouth_close_lateral: float = 0.72,
-    mouth_close_vertical: float = 0.35,
+    mouth_close_vertical: float = 0.47,
+    # The same limit above the mouth, where there is no chin to rest on.
+    mouth_close_above: float = 0.55,
     # How far in front of the mouth plane the fist has to be, in face widths.
     #
     # The lateral limit still accepted a hold where the hand was turned sideways
@@ -1047,7 +1055,10 @@ def detect_fist(
     # centimetres out - fell short. 0.15 still sits well inside the measured
     # 0.2-0.5 in-front range, so a real dictation hold passes, while a hand
     # pressed against the lips (depth ~0) is still refused.
-    front_min_depth: float = 0.15,
+    # 0.15 -> 0.05. Reported: "I shouldn't have to touch the mouth". Live
+    # holds at the moment dictation was wanted measured depth -0.02 to -0.11,
+    # so the 0.15 depth gate refused them before the distance ever mattered.
+    front_min_depth: float = 0.02,
     # Depth needed to *keep* a cup that is already running, in face widths.
     #
     # Reported: "once I start dictating and then I move slightly forward in my
@@ -1061,7 +1072,7 @@ def detect_fist(
     # A cup is judged more loosely once it exists. Exit is at half the entry
     # depth, which a real hold keeps (measured -0.14 to -0.21) while a hand
     # resting on the cheek (depth ~0) still falls outside it and releases.
-    mouth_exit_depth: float = 0.08,
+    mouth_exit_depth: float = 0.01,
     # Curl needed to *keep* a cup that is already running.
     #
     # Reported: "Currently if I move even a little bit the dictation just stops."
@@ -1077,7 +1088,7 @@ def detect_fist(
     # cheek. A running cup drifts while the user speaks, and the depth gate still
     # refuses a cheek hold (depth ~0), so the sideways limit can be looser once
     # the cup exists without letting a resting hand in.
-    mouth_hold_lateral: float = 0.90,
+    mouth_hold_lateral: float = 1.25,
     front_min_distance: float = 1.15,
     max_front_distance: float = 3.5,
     # Far edge of the "still in front" band once a grab is already held. A drag
@@ -1207,7 +1218,10 @@ def detect_fist(
     touching = (
         distance <= mouth_close_distance
         and lateral <= mouth_close_lateral
-        and vertical <= mouth_close_vertical
+        and (
+            vertical <= mouth_close_vertical
+            or (fist.y < centre.y and vertical <= mouth_close_above)
+        )
     )
     at_mouth = (
         curled
@@ -1803,7 +1817,7 @@ class PinchLatch:
         # all. 80 ms is two frames at 25 fps: it keeps the "two frames in a row"
         # guarantee and drops the rest of the wait. The *missing hand* hold below
         # is separate and unchanged - a tracker dropout still has to be survived.
-        off_ms: float = 80.0,
+        off_ms: float = 130.0,
         hold_missing_ms: float = 450.0,
         front_on: float = LEFT_HAND_MIN_MOUTH_DISTANCE,
         # Distance from the face only decides whether a pinch may *start*. Once it
@@ -2473,8 +2487,13 @@ def pick_hand_index(
 
 # One-Euro cursor filter. A resting hand is filtered at MIN_CUTOFF (steady), and
 # every screen-width per second of speed adds BETA hertz (responsive).
-POINTER_MIN_CUTOFF_HZ = 0.5
-POINTER_SPEED_BETA = 7.0
+# 0.5 -> 1.2 Hz and beta 7.0 -> 12.0. Reported: "the cursor movements are not
+# responsive enough ... it should glide like a butterfly". 0.5 Hz is a ~320 ms
+# time constant at rest, and the service runs at 17-30 fps, so the cursor sat
+# visibly behind the hand on every small move. The filter still gets much
+# lighter as the hand speeds up.
+POINTER_MIN_CUTOFF_HZ = 1.2
+POINTER_SPEED_BETA = 12.0
 POINTER_VELOCITY_CUTOFF_HZ = 0.5
 
 
@@ -2534,7 +2553,10 @@ class PointerSmoother:
         self,
         target: tuple[float, float] | None,
         now_ms: int | None = None,
+        calm: float = 0.0,
     ) -> tuple[float, float] | None:
+        """Ease towards `target`. `calm` (0..1) smooths harder, for a curled
+        hand whose landmarks are noisier."""
         if target is None:
             # No usable reading this frame: hold, do not jump.
             return self.value
@@ -2587,7 +2609,9 @@ class PointerSmoother:
             vx += ((bx - px) / dt - vx) * blend
             vy += ((by - py) / dt - vy) * blend
             self._velocity = (vx, vy)
-            cutoff = POINTER_MIN_CUTOFF_HZ + POINTER_SPEED_BETA * (vx * vx + vy * vy) ** 0.5
+            cutoff = POINTER_MIN_CUTOFF_HZ * (1.0 - 0.3 * calm) + (
+                POINTER_SPEED_BETA * (1.0 - 0.55 * calm) * (vx * vx + vy * vy) ** 0.5
+            )
             factor = _low_pass_factor(cutoff, dt)
         else:
             # alpha is defined for a 30 fps frame; scale it by elapsed time.

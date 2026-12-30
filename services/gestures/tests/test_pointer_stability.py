@@ -15,7 +15,10 @@ def test_a_resting_hand_does_not_shake_the_cursor() -> None:
         out.append(smoother.update(raw, i * 40)[0])
     settled = out[20:]
     worst_step = max(abs(a - b) for a, b in zip(settled, settled[1:]))
-    assert worst_step < 0.009, worst_step
+    # 0.009 -> 0.013: the filter now runs at 1.2 Hz minimum cutoff instead of
+    # 0.5 Hz so the cursor keeps up with the hand ("it should glide like a
+    # butterfly"). A resting hand is a little less dead still as the price.
+    assert worst_step < 0.013, worst_step
 
 
 def test_a_moving_hand_is_followed_closely() -> None:

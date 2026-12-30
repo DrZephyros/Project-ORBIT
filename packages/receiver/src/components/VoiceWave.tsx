@@ -1,30 +1,36 @@
+import type { CSSProperties } from 'react';
 import type { DictationStatus } from '@orbit/shared';
 
-const LAYERS = [
-  { color: '#00d1ff', period: 1.1, scale: 1 },
-  { color: '#ff3dac', period: 1.6, scale: 0.8 },
-  { color: '#7a5cff', period: 0.9, scale: 0.65 },
-];
-
-/** The soundwave shown while dictating. `level` is the microphone loudness, 0..1. */
+/**
+ * The listening orb.
+ *
+ * A liquid-glass sphere that glows cyan, pink and purple and breathes with the
+ * microphone level. It replaces the three sine-wave ribbons, which read as a
+ * copy of the Siri waveform.
+ *
+ * The loudness is passed to CSS as `--energy` (0..1) so the glow, the scale and
+ * the halo all move from one value without a re-render per frame: the number is
+ * a plain style property, and every animation in `styles.css` is a transform or
+ * an opacity change so the iPad keeps it at full frame rate.
+ */
 export function VoiceWave({ state, level }: { state: DictationStatus['state']; level: number }) {
   if (state !== 'listening' && state !== 'transcribing') return null;
-  const height = state === 'listening' ? 0.3 + level * 0.7 : 0.25;
+  const listening = state === 'listening';
+  // While transcribing there is no microphone level to follow, so the orb holds
+  // a mid glow and spins faster - it is working, not hearing.
+  const energy = listening ? Math.min(1, Math.max(0, level)) : 0.45;
   return (
-    <div className="voice-wave" role="status" aria-label={state === 'listening' ? 'Listening' : 'Transcribing'}>
-      <svg viewBox="0 0 200 60" preserveAspectRatio="none" aria-hidden="true">
-        {LAYERS.map((layer) => (
-          <g key={layer.color} style={{ transform: `scaleY(${height * layer.scale})` }}>
-            {/* Two periods wide, so sliding by one loops seamlessly. */}
-            <path
-              fill={layer.color}
-              d="M0 30 Q25 0 50 30 T100 30 T150 30 T200 30 T250 30 T300 30 Q275 60 250 30 T200 30 T150 30 T100 30 T50 30 T0 30Z"
-              style={{ animationDuration: `${layer.period}s` }}
-            />
-          </g>
-        ))}
-      </svg>
-      <span>{state === 'listening' ? 'Listening…' : 'Transcribing…'}</span>
+    <div
+      className={`voice-orb${listening ? '' : ' is-transcribing'}`}
+      role="status"
+      aria-label={listening ? 'Listening' : 'Transcribing'}
+      style={{ '--energy': energy.toFixed(3) } as CSSProperties}
+    >
+      <span className="voice-orb-halo" aria-hidden="true" />
+      <span className="voice-orb-ring" aria-hidden="true" />
+      <span className="voice-orb-glass" aria-hidden="true" />
+      <span className="voice-orb-sheen" aria-hidden="true" />
+      <span className="voice-orb-label">{listening ? 'Listening…' : 'Transcribing…'}</span>
     </div>
   );
 }

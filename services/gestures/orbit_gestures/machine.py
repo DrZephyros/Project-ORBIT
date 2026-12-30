@@ -62,7 +62,7 @@ class GestureConfig:
     #
     # This is the grace for *starting* a cup, not for holding one. Once dictation
     # is running the user is speaking and shifting; see `dictation_gap_ms`.
-    mouth_gap_ms: int = 150
+    mouth_gap_ms: int = 110
     # How long a running dictation survives a frame where the hand does not read
     # as a cup.
     #
@@ -86,7 +86,11 @@ class GestureConfig:
     # even work in the first place". The approach grace stops at the entry band,
     # not at `dictation_near_distance`, so a hand sweeping on into the grab band
     # (1.15+) still releases on the short gap and the grab is not delayed.
-    dictation_gap_ms: int = 700
+    # 700 -> 320. Reported: "it should know when I am still holding the gesture
+    # and when I release it ... it still continues detecting for a split second
+    # after I release". 700 ms of held grace reads as dictation that will not
+    # stop; 320 still covers the 2-3 dropped frames the grace exists for.
+    dictation_gap_ms: int = 320
     # How near the mouth a cup must stay, while it is still approaching, to earn
     # the long dropout grace. The same 0.95 as `detect_fist`'s entry distance.
     dictation_approach_distance: float = 0.95
@@ -117,7 +121,7 @@ class GestureConfig:
     # the mouth, so the last good reading is kept for this long and used to decide
     # whether the hand is still "near" - instead of reading infinity and treating
     # a hidden face as a lowered hand.
-    mouth_distance_memory_ms: int = 800
+    mouth_distance_memory_ms: int = 450
     # How long after a cup ends before the next one may start dictation.
     #
     # The 1500 ms shared `cooldown_ms` is right for grabs (a window is heavy; a
@@ -127,7 +131,7 @@ class GestureConfig:
     # dictation read as "delayed by several seconds". The cup's own 350 ms hold
     # is the real guard against a hand that merely passes the face, so this only
     # has to cover the release itself.
-    dictation_cooldown_ms: int = 400
+    dictation_cooldown_ms: int = 250
     # How long the fingers must stay apart before a press is released.
     #
     # This is what lets `pinch_off` sit close to `pinch_on` without turning a
@@ -136,7 +140,7 @@ class GestureConfig:
     # pinch only has to open the thumb 0.04 of a hand width - past the 0.54
     # release gate - for this long, which is the double-click the user could not
     # make before.
-    pinch_release_ms: int = 40
+    pinch_release_ms: int = 30
     # How long a fist must be held in front before the window is grabbed.
     #
     # 650 → 500 ms. The 650 was set when the fist gate itself was unreliable, and
@@ -152,7 +156,7 @@ class GestureConfig:
     # 1.5 s silence. The 450 ms hold is what stops an accidental re-grab.
     grab_cooldown_ms: int = 400
     # If tracking is lost mid-hold, how long we wait before resetting.
-    lost_tracking_grace_ms: int = 400
+    lost_tracking_grace_ms: int = 300
     # How long a fist may drop out of the front band before the grab is let go.
     #
     # MediaPipe flickers `in_front` by a frame or two at the edge of the band.
@@ -170,13 +174,13 @@ class GestureConfig:
     # misses at the slowest observed rate, so a genuine flicker is still ridden
     # out, while a deliberate lowering releases in about a tenth of a second.
     # See `tests/probe_all_latency.py`, which times every release path.
-    grab_release_grace_ms: int = 120
+    grab_release_grace_ms: int = 80
     # Frames below this are treated as "no hand" even if a point was returned.
     min_confidence: float = 0.5
     # A pinch must persist this long before it counts as a click, so a finger
     # passing over the thumb does not click. Kept to a single frame: any longer
     # and a deliberate press feels like it is waiting for permission.
-    pinch_settle_ms: int = 30
+    pinch_settle_ms: int = 20
     # Speed (screen widths per second) a hand must reach for a release to be
     # treated as a throw rather than simply opening.
     throw_min_speed: float = 0.9
@@ -194,6 +198,12 @@ class GestureConfig:
     # raising it simply refused to recognise an ordinary scroll at all.
     scroll_arm_distance: float = 0.05
     scroll_arm_ms: int = 400
+    # How long an armed wheel may sit still before it is handed back to the
+    # fist path. Longer than `scroll_arm_ms`: pausing to read is not letting go.
+    scroll_settle_ms: int = 1200
+    # Slack (frame heights) the filtered hand may wander without turning the
+    # wheel, so tremor cannot scroll or bounce the page back.
+    scroll_slack: float = 0.006
     # Cap one frame's burst. A tracking jump should not spin the page.
     scroll_max_notches_per_frame: int = 3
     # The wheel is sent in Windows units, not whole notches.
@@ -222,7 +232,7 @@ class GestureConfig:
     # A single frame where the pose flickers must not throw away the scroll
     # progress: the accumulator only reaches a notch after several frames of
     # travel, and resetting on every dropout meant a real sweep scrolled nothing.
-    scroll_grace_ms: int = 150
+    scroll_grace_ms: int = 100
     # Smoothing for the wheel, so it flows like the cursor instead of ticking.
     #
     # Reported: "make the scrolling more smoother, just like the moving of the
@@ -477,6 +487,7 @@ class MouthGestureMachine:
         self._scroll_accum = 0.0
         self._scroll_grace_until = 0
         self.scroll_count = 0
+        self._scroll_play_y = None
         # A closed hand is only a wheel once it has moved deliberately; see
         # `_arm_scroll`. Until then it stays a fist, so it can grab the window.
         self._scroll_armed = False
@@ -605,7 +616,7 @@ class MouthGestureMachine:
         # the band armed the wheel, the grab branch was skipped, and the status
         # bar read "Scroll" while the user was trying to pick up a window.
         scroll_pose = bool(scrolling) and not grab_held
-        self._arm_scroll(scroll_pose, scroll_pointer or pointer, now_ms)
+        self._arm_scroll(scroll_pose, scroll_pointer or pointer, now_ms, in_front)
 
         # Pointer and pinch run regardless of face visibility: aiming at the
         # screen does not require the face to be fully in frame.
@@ -634,6 +645,14 @@ class MouthGestureMachine:
         # the switch only worked about half the time.
         # The window switcher borrows the same hand but a different pose (three
         # fingers pinched, not a fist), and it wins when both are somehow true.
+        # A right fist that is grabbing (or about to) owns the frame, unless a
+        # left-hand gesture was already under way. Never both at once.
+        right_fist = grab_held or (in_front and self._mouth_since is None) or self._mouth_since is not None
+        if right_fist and not self._switch_open and self._desk_anchor_x is None:
+            left_fist = False
+            left_three_pinch = False
+            left_pointer = None
+
         if left_pointer is not None:
             events.extend(
                 self._update_window_switch(
@@ -1114,6 +1133,7 @@ class MouthGestureMachine:
         pose: bool,
         pointer: tuple[float, float] | None,
         now_ms: int,
+        in_front: bool = False,
     ) -> None:
         """Decide whether a closed-hand pose is a wheel or a fist.
 
@@ -1159,7 +1179,9 @@ class MouthGestureMachine:
             if self._scroll_still_since is None:
                 self._scroll_still_since = now_ms
                 return
-            if now_ms - self._scroll_still_since >= self.config.scroll_arm_ms:
+            if now_ms - self._scroll_still_since >= (
+                self.config.scroll_arm_ms if in_front else self.config.scroll_settle_ms
+            ):
                 # Settled: back to being a fist, so the grab can run.
                 self._scroll_armed = False
                 self.scrolling = False
@@ -1724,6 +1746,7 @@ class MouthGestureMachine:
             self._scroll_last_y = y
             self._scroll_last_ms = now_ms
             self._scroll_smooth_y = y
+            self._scroll_play_y = y
             self._scroll_accum = 0.0
             return []
 
@@ -1757,6 +1780,7 @@ class MouthGestureMachine:
         # leaves a decaying tail that overshoots, and freezing the filter while
         # still loses the tail entirely.
         previous = self._scroll_smooth_y
+        play = self._scroll_play_y
         if previous is None:
             # Arming hands the wheel the travel it saw; seed the filter at the y
             # that travel started from so the first smoothed step is that whole
@@ -1766,7 +1790,12 @@ class MouthGestureMachine:
         tau = max(self.config.scroll_smoothing_ms, 1) / 1000.0
         alpha = dt / (tau + dt)  # 0..1, frame-rate independent
         self._scroll_smooth_y += (y - self._scroll_smooth_y) * alpha
-        smoothed = self._scroll_smooth_y - previous
+        # The wheel follows a point dragged behind the hand on a short leash.
+        slack = self.config.scroll_slack
+        if play is None:
+            play = previous
+        self._scroll_play_y = min(max(play, self._scroll_smooth_y - slack), self._scroll_smooth_y + slack)
+        smoothed = self._scroll_play_y - play
         # Residual wobble on a held hand is smaller than a unit of wheel travel,
         # but sent every frame it still twitches the page. Judge it as speed, so
         # the threshold means the same thing at 8 fps and at 30 fps.
@@ -1824,6 +1853,7 @@ class MouthGestureMachine:
         self._scroll_last_ms = None
         self._scroll_smooth_y = None
         self._scroll_accum = 0.0
+        self._scroll_play_y = None
         self._scroll_grace_until = 0
         self._scroll_armed = False
         self._scroll_pose_since = None
@@ -1915,7 +1945,7 @@ class MouthGestureMachine:
             # the Alt held by the switcher then applies to a drag, and the two
             # releases fight over which window is committed. Re-arm the hold so
             # picking up starts cleanly once the switcher is closed.
-            if self._switch_open:
+            if self._switch_open or self._desk_anchor_x is not None:
                 self._front_since = now_ms
                 return events
             # The window is grabbed once per raise. Releasing the fist (or moving

@@ -1200,86 +1200,18 @@ def test_a_fist_on_the_cheek_does_not_dictate() -> None:
     check("a cheek fist does not grab either", not cheek.in_front, cheek.reason)
 
 
-def test_a_fist_at_mouth_height_but_on_the_face_does_not_dictate() -> None:
-    """Depth, not sideways offset, separates a cheek hold from a dictation hold.
+def test_a_fist_at_mouth_height_dictates_whatever_its_z_reads() -> None:
+    """At contact range depth is not evidence.
 
-    A sideways hold can sit almost in front of the mouth (lateral 0.05 here)
-    while actually resting *against* the face: the knuckles are on the cheek and
-    the hand is at the depth of the face. Only the front-of-mouth depth gate
-    refuses it. The same position 0.3 face widths nearer the camera - the hand
-    held out to talk into - must dictate.
+    MediaPipe measures hand z from the wrist and face z from the head, so the
+    difference between them does not say which is nearer the camera. A centred
+    fist at mouth height is a cup for any z; cheek and chin are refused by their
+    sideways and vertical offsets.
     """
     face = make_face()
-    on_face = detect_fist(make_fist(Point(0.52, 0.50), closed=True, z=0.0), face)
-    check(
-        "a fist held flat against the mouth does not dictate",
-        not on_face.at_mouth,
-        f"d={on_face.distance:.2f} {on_face.reason}",
-    )
-    held_out = detect_fist(make_fist(Point(0.52, 0.50), closed=True, z=-0.06), face)
-    check(
-        "the same fist held in front of the mouth dictates",
-        held_out.at_mouth,
-        f"d={held_out.distance:.2f} {held_out.reason}",
-    )
-
-
-def test_a_fist_hugging_the_lips_no_longer_dictates() -> None:
-    """Reported: dictation needed the fist pressed against the lips.
-
-    The depth gate was 0.10 face widths, so a hand held only a little out - the
-    comfortable pose the user actually makes - fell short and they had to touch
-    their mouth. It is now 0.15. The fixture face is 0.2 wide, so a `z` of -0.024
-    is 0.12 face widths in front (a hug) and -0.036 is 0.18 (a few centimetres
-    out, the intended hold).
-    """
-    face = make_face()
-    hug = detect_fist(make_fist(Point(0.5, 0.5), closed=True, z=-0.024), face)
-    check(
-        "a fist hugging the lips does not dictate",
-        not hug.at_mouth,
-        f"d={hug.distance:.2f} {hug.reason}",
-    )
-    comfy = detect_fist(make_fist(Point(0.5, 0.5), closed=True, z=-0.036), face)
-    check(
-        "a fist held a comfortable distance out dictates",
-        comfy.at_mouth,
-        f"d={comfy.distance:.2f} {comfy.reason}",
-    )
-
-
-def test_a_running_cup_survives_a_chair_lean_forward() -> None:
-    """Reported: leaning forward in the chair stopped dictation, and it would not re-arm.
-
-    Leaning forward brings the mouth towards the camera, so the *signed* depth
-    of a hand that has not moved shrinks towards the entry gate. Live readings
-    while a cup was held sat at -0.14 and -0.15 face widths, straddling the
-    0.15 entry threshold: one frame on the wrong side ended the hold.
-
-    Once the cup exists, only the looser exit depth (0.08) applies. The fixture
-    face is 0.2 wide, so z=-0.024 is 0.12 in front - refused to *start*, kept
-    while running - and z=-0.010 is 0.05, which must release.
-    """
-    face = make_face()
-    lean = make_fist(Point(0.5, 0.5), closed=True, z=-0.024)
-    check(
-        "a 0.12 held fist cannot start a cup",
-        not detect_fist(lean, face).at_mouth,
-        "entry depth is still 0.15",
-    )
-    held = detect_fist(lean, face, mouth_active=True)
-    check(
-        "but a cup already running survives the same lean",
-        held.at_mouth,
-        f"d={held.distance:.2f} {held.reason}",
-    )
-    cheek = make_fist(Point(0.5, 0.5), closed=True, z=-0.010)
-    released = detect_fist(cheek, face, mouth_active=True)
-    check(
-        "a hand back at the face still releases a running cup",
-        not released.at_mouth,
-        f"d={released.distance:.2f} {released.reason}",
-    )
+    for z in (0.0, -0.01, -0.024, -0.06):
+        reading = detect_fist(make_fist(Point(0.5, 0.5), closed=True, z=z), face)
+        check(f"a centred fist at the mouth dictates (z={z})", reading.at_mouth, reading.reason)
 
 
 def test_machine_reports_a_mouth_hold_for_hysteresis() -> None:
@@ -1326,17 +1258,18 @@ def test_a_running_cup_survives_a_relaxed_fist() -> None:
 def test_a_running_cup_survives_a_sideways_drift() -> None:
     """A running cup may drift further to the side than a fresh one may start.
 
-    Entry still uses 0.72 so a fist on the cheek cannot begin dictation; a cup
-    that exists may drift to 0.90 (`mouth_hold_lateral`) while speaking.
+    Reported: "I want it to work whenever I cup my fist in front of my mouth in
+    any direction (right, centre or left)". Entry now accepts lateral up to
+    1.05 face widths as long as the fist is in front of the mouth plane, and a
+    running cup keeps it out to `mouth_hold_lateral` (1.25).
     """
     face = make_face()
-    # 0.165 to the side is ~0.78 face widths of lateral offset: refused fresh,
-    # kept once running.
+    # 0.165 to the side is ~0.78 face widths of lateral offset, in front.
     drifted = make_fist(Point(0.5 + 0.165, 0.44), closed=True, z=-0.06)
     fresh = detect_fist(drifted, face)
-    check("a drifted hand cannot start a cup", not fresh.at_mouth, fresh.reason)
+    check("an off-centre cup can start", fresh.at_mouth, fresh.reason)
     held = detect_fist(drifted, face, mouth_active=True)
-    check("but a running cup keeps it", held.at_mouth, held.reason)
+    check("and a running cup keeps it", held.at_mouth, held.reason)
 
 
 def test_dictation_survives_a_short_landmark_dropout() -> None:
