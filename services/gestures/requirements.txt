@@ -1,5 +1,7 @@
+# Gesture tracking only. Any Python 3.10 or newer works (MediaPipe ships
+# version-independent wheels). Dictation runs inside the app and needs no Python.
 mediapipe
-opencv-python
-websockets
-faster-whisper
-sounddevice
+websockets>=13
+# Pulled in by MediaPipe; listed because the service imports cv2 directly.
+# Do not also install `opencv-python`: the two packages overwrite each other.
+opencv-contrib-python

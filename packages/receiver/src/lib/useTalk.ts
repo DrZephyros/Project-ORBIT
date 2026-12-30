@@ -12,6 +12,7 @@ export function useTalk(send: (msg: ClientMessage) => boolean, panelId: () => st
   // Messages of one recording must not overtake the previous one's `stop`.
   const previous = useRef<Promise<unknown>>(Promise.resolve());
   const clear = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [level, setLevel] = useState(0);
 
   const show = useCallback((next: DictationStatus) => {
     if (clear.current) clearTimeout(clear.current);
@@ -23,11 +24,13 @@ export function useTalk(send: (msg: ClientMessage) => boolean, panelId: () => st
 
   const begin = useCallback(() => {
     if (job.current) return;
+    setLevel(0);
     show({ state: 'listening' });
     const recording = previous.current.then(() => {
       const target = panelId();
       send({ t: 'receiver.dictation', phase: 'start', ...(target ? { panelId: target } : {}), at: Date.now() });
       return record((data) => {
+        setLevel(loudness(data));
         send({ t: 'receiver.dictation', phase: 'chunk', data, at: Date.now() });
       }).catch((err: unknown) => {
         send({ t: 'receiver.dictation', phase: 'cancel', at: Date.now() });
@@ -49,5 +52,16 @@ export function useTalk(send: (msg: ClientMessage) => boolean, panelId: () => st
     });
   }, [send]);
 
-  return { status, begin, end, report: show };
+  return { status, level, begin, end, report: show };
+}
+
+/** Loudness 0..1 of one base64 PCM16 chunk, for the soundwave. */
+function loudness(data: string): number {
+  const bytes = atob(data);
+  let sum = 0;
+  for (let i = 0; i + 1 < bytes.length; i += 2) {
+    const value = (((bytes.charCodeAt(i) | (bytes.charCodeAt(i + 1) << 8)) << 16) >> 16) / 32768;
+    sum += value * value;
+  }
+  return bytes.length < 2 ? 0 : Math.min(1, Math.sqrt(Math.sqrt(sum / (bytes.length / 2))) * 1.8);
 }

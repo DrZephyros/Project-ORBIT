@@ -8,6 +8,73 @@ Newest entries first.
 
 ---
 
+## 2026-12-30 — Teleporting cursor, dead dictation, and a soundwave
+
+Reported: the cursor "moves in the net direction of my hand but it teleports
+everywhere"; dictation "doesn't function at all"; drop the extra Python
+requirements; show a Siri-like wave while dictating.
+
+No runtime log is in the repository (`*.log` is ignored), so this is based on the
+code, the devlog and reproductions. The live log is at
+`%APPDATA%\<app>\orbit\logs\orbit.log` (ORBIT can open the folder).
+
+### Cursor: two causes
+
+1. **Desktop interpolator (main cause).** `aimCursor` started each 60 Hz segment
+   from the *new target* whenever the previous segment had finished - that is,
+   whenever a sample arrived slightly later than the one before. Simulated on a
+   600 px/s sweep with 40-110 ms samples: steps up to **64 px**, 15 over 30 px.
+   Now `main/cursor-motion.ts` always starts from the last drawn point. Same
+   sweep: **12 px** maximum, none over 30.
+2. **Service filter.** Speed was estimated from the filter's own lag, so jitter
+   read as movement (still-hand steps up to 0.030 of the screen). A rejected
+   jump also did not advance the clock, so ~250 ms later it snapped there
+   anyway. Now a One-Euro filter (still-hand steps ~0.007) plus a two-frame
+   confirmation for implausible jumps.
+
+### Dictation
+
+It depended on `faster-whisper` in whichever Python the app picked, and the app
+picked interpreters by checking only the camera packages. (`sounddevice` comes
+with MediaPipe; `faster-whisper` does not.) That is the likeliest reason it did
+nothing on the user's machine - not confirmed from a log.
+
+Replaced: Whisper now runs in an Electron utility process (`transformers.js`,
+`main/speech/`), and the laptop microphone is captured by a small click-through,
+never-focused overlay window that also draws the soundwave. The iPad shows a
+wave too. `dictation.py` and the launcher's pip step for it are gone. Python is
+now only for gestures: any 3.10+.
+
+### Found while testing
+
+* `requirements.txt` listed `opencv-python` next to MediaPipe's own
+  `opencv-contrib-python`; both provide `cv2` and overwrite each other. Removed.
+* An updated checkout would not get new npm packages (launcher only checked that
+  `node_modules` existed). It now installs when the voice package is missing.
+* Camera packages are now installed automatically on first launch.
+* The out-of-zone cursor freeze fell back to the raw hand for one frame after a
+  lost hand. It now uses the filter's held position.
+
+### Verified (Linux container, not the Windows laptop)
+
+* Python **290** passed; desktop **61**; server **27**; receiver **10**;
+  `npm run build` and `npm run typecheck` clean; latency probe PASS.
+* Real gesture service on MediaPipe 1.5.0 fed hand photographs through a fake
+  camera: hand detection, pointer stream, pinch press/release and peace-sign
+  disarm all fired.
+* Real Electron with a fake microphone playing a speech sample: overlay capture ->
+  Whisper -> "And so my fellow America asked not what your country can do for
+  you, ask what you can do for your country." (one word off).
+
+### Not verified
+
+* Anything that calls Windows: cursor, clicks, scroll, window drag, switcher,
+  desktop switch, typing the dictated words, overlay focus behaviour.
+* A live hand, a real microphone, and the iPad in Safari.
+* First-run model download through a proxy or offline (needs internet once).
+
+---
+
 ## 2026-12-15 — Gesture latency: removing debounces that stacked
 
 Reported: "there is a delay when I three pinch to shift windows and I leave it,

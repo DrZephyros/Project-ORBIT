@@ -16,7 +16,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import peace_hand_model as model  # noqa: E402
 import serve  # noqa: E402
-from orbit_gestures.dictation import missing_backend  # noqa: E402
 from orbit_gestures.geometry import (  # noqa: E402
     Point,
     balled_fist,
@@ -236,9 +235,3 @@ def test_a_naturally_angled_right_hand_sign_is_accepted() -> None:
         world = mirrored(model.rotate(model.build_hand(model.V), 0, yaw, 0))
         ok, palm, _ = peace_orientation(model.project(world), world, "Right")
         assert ok is expected, f"yaw {yaw}: palm={palm:+.2f}"
-
-
-def test_a_missing_dictation_backend_names_the_interpreter() -> None:
-    reason = missing_backend(("orbit_no_such_module",))
-    assert reason is not None
-    assert sys.executable in reason and "pip install" in reason

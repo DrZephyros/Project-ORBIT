@@ -418,7 +418,7 @@ export class GestureBridge extends EventEmitter {
     const python = await this.findPython();
     if (!python) {
       this.fail(
-        'Python 3 with the gesture dependencies was not found. Install Python 3.10+ and run: pip install mediapipe opencv-python websockets (see services/gestures/README.md).',
+        'Python 3 with the gesture dependencies was not found. Install Python 3.10+ and run: python -m pip install -r services/gestures/requirements.txt.',
       );
       return { ok: false, message: this.lastError! };
     }
@@ -517,7 +517,7 @@ export class GestureBridge extends EventEmitter {
     const python = await this.findPython();
     if (!python) {
       this.fail(
-        'Python 3 with the gesture dependencies was not found. Install Python 3.10+ and run: pip install mediapipe opencv-python websockets (see services/gestures/README.md).',
+        'Python 3 with the gesture dependencies was not found. Install Python 3.10+ and run: python -m pip install -r services/gestures/requirements.txt.',
       );
       return { ok: false, message: this.lastError! };
     }

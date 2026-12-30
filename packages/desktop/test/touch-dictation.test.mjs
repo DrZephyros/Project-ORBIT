@@ -37,10 +37,16 @@ function setup({ textField = true, touchControl = true } = {}) {
     status: null,
   });
   const settings = { prefs: { systemPointer: true, touchControl, gestureArmedByDefault: false, allowList: {} } };
-  registerIpc({ client, settings, gestures, systemPointer: pointer, getWindow: () => null, desktopCapturer: {} });
+  let answer = () => {};
+  const speech = {
+    handle: (msg) => (commands.push(msg), true),
+    onResult: (listener) => (answer = listener),
+    show: () => {},
+  };
+  registerIpc({ client, settings, gestures, speech, systemPointer: pointer, getWindow: () => null, desktopCapturer: {} });
   client.emit('session', client.session);
   calls.length = 0;
-  return { calls, sent, commands, client, gestures };
+  return { calls, sent, commands, client, gestures, answer: (r) => answer(r) };
 }
 
 const names = (calls) => calls.map((c) => c[0]);
@@ -116,7 +122,7 @@ test('cup on the laptop records, types into the focused field, never sends Ctrl+
   assert.deepEqual(t.commands.map((c) => c.t), ['dictation.record']);
   event('dictation.stop');
   assert.deepEqual(t.commands.map((c) => c.t), ['dictation.record', 'dictation.finish']);
-  event('dictation.result', { id: t.commands[0].id, text: ' hello world ' });
+  t.answer({ id: t.commands[0].id, text: ' hello world ' });
   await tick();
   assert.deepEqual(t.calls.filter((c) => c[0] === 'typeText'), [['typeText', 'hello world']]);
 });
@@ -130,7 +136,7 @@ test('iPad hold-to-talk is forwarded, and copied when no field has focus', async
   t.gestures.emit('event', { type: 'gesture', kind: 'dictation.stop', detail: {} });
   t.client.emit('dictationAudio', 'stop');
   assert.deepEqual(t.commands.map((c) => c.t), ['dictation.record', 'dictation.chunk', 'dictation.finish']);
-  t.gestures.emit('event', { type: 'gesture', kind: 'dictation.result', detail: { id: t.commands[0].id, text: 'note' } });
+  t.answer({ id: t.commands[0].id, text: 'note' });
   await tick();
   assert.equal(clipboard.text, 'note');
   const states = t.sent.filter((m) => m.t === 'desktop.dictation').map((m) => m.status.state);

@@ -183,33 +183,6 @@ POINTER_GAIN = _env_float("ORBIT_POINTER_GAIN", 0.62)
 # position is far steadier than a derived normal, so this can be light.
 # Lower = more responsive, higher = steadier. Tuned down with the gain bump.
 POINTER_SMOOTHING = 0.30
-# Adaptive smoothing: the filter is heavier when the hand is nearly still and
-# lighter when it is moving fast.
-#
-# A single alpha has to choose between two opposite problems: low enough to hide
-# landmark jitter while aiming at something small, high enough not to feel like the
-# cursor is dragging behind the hand. Those are not the same requirement, and the
-# hand itself says which one is in play - it is still when it aims and fast when it
-# travels. Speed therefore picks the alpha.
-# Raised 0.38 → 0.55: at 0.38 the first frames of a movement only moved the
-# cursor about a third of the way to the hand, which reads as input lag on every
-# gesture that starts from rest. 0.55 keeps the jitter-damping while letting the
-# cursor leave with the hand.
-#
-# The fast end was 0.95 (almost no filtering), then 0.78. Reported after that:
-# "it should flow like liquid as opposed to teleporting in a very fast pace",
-# and then "still reduce the sensitivity and speed". 0.72 keeps a travelling
-# hand closely followed but takes the last quarter of the gap over several
-# frames, so a quick sweep glides in rather than snapping; 0.45 at rest gives
-# the cursor a calm anchor when aiming at small targets.
-POINTER_SMOOTHING_SLOW = 0.45
-POINTER_SMOOTHING_FAST = 0.72
-# Speed is measured in screen-fractions per 33 ms frame. Below SLOW_SPEED the
-# filter is at its heaviest; above FAST_SPEED it is nearly off.
-# Lowered 0.003 → 0.0015 so an ordinary aiming movement is already treated as
-# fast instead of sitting in the heavily-smoothed band.
-POINTER_SLOW_SPEED = 0.0015
-POINTER_FAST_SPEED = 0.040
 
 # A cursor jump larger than this between frames (in screen fraction) is treated
 # as a landmark glitch rather than real movement. Raised so fast intentional
@@ -2498,8 +2471,20 @@ def pick_hand_index(
     )[0]
 
 
+# One-Euro cursor filter. A resting hand is filtered at MIN_CUTOFF (steady), and
+# every screen-width per second of speed adds BETA hertz (responsive).
+POINTER_MIN_CUTOFF_HZ = 0.5
+POINTER_SPEED_BETA = 7.0
+POINTER_VELOCITY_CUTOFF_HZ = 0.5
+
+
+def _low_pass_factor(cutoff_hz: float, dt: float) -> float:
+    """How far a first-order low-pass moves towards its input in `dt` seconds."""
+    return 1.0 - 1.0 / (1.0 + 2.0 * 3.141592653589793 * cutoff_hz * dt)
+
+
 class PointerSmoother:
-    """Exponential smoothing for the cursor, with a hold on bad frames.
+    """Speed-adaptive (One-Euro) smoothing for the cursor, with a hold on bad frames.
 
     Landmark position jitters, and a frame can arrive with incomplete landmarks.
     Rather than freezing the cursor or letting it snap, a rejected frame keeps
@@ -2520,24 +2505,30 @@ class PointerSmoother:
         alpha: float | None = None,
         max_jump: float = POINTER_MAX_JUMP,
         max_gap_ms: int = 250,
-        alpha_slow: float = POINTER_SMOOTHING_SLOW,
-        alpha_fast: float = POINTER_SMOOTHING_FAST,
     ) -> None:
         # An explicit `alpha` means "smooth exactly this much", which is what the
         # tests and any deliberate override want. With no alpha the filter adapts
         # to the hand's own speed: heavy while aiming, light while travelling.
         self.adaptive = alpha is None
         self.alpha = POINTER_SMOOTHING if alpha is None else max(0.05, min(1.0, alpha))
-        self.alpha_slow = max(0.05, min(1.0, min(alpha_slow, alpha_fast)))
-        self.alpha_fast = max(self.alpha_slow, min(1.0, max(alpha_slow, alpha_fast)))
         self.max_jump = max_jump
         self.max_gap_ms = max_gap_ms
         self.value: tuple[float, float] | None = None
         self._last_ms: int | None = None
+        self._seen_ms: int | None = None
+        # The previous raw sample and its low-passed velocity (screen/s), for the
+        # adaptive filter; and a far-away sample waiting to be confirmed.
+        self._raw: tuple[float, float] | None = None
+        self._velocity = (0.0, 0.0)
+        self._suspect: tuple[float, float] | None = None
 
     def reset(self) -> None:
         self.value = None
         self._last_ms = None
+        self._seen_ms = None
+        self._raw = None
+        self._velocity = (0.0, 0.0)
+        self._suspect = None
 
     def update(
         self,
@@ -2549,9 +2540,7 @@ class PointerSmoother:
             return self.value
 
         if self.value is None:
-            self.value = target
-            self._last_ms = now_ms
-            return self.value
+            return self._snap(target, now_ms)
 
         ax, ay = self.value
         bx, by = target
@@ -2559,51 +2548,61 @@ class PointerSmoother:
         # A long gap means tracking was lost and the hand has genuinely moved.
         # Snap to the new position: the jump guard below is for glitches between
         # consecutive frames, not for a hand that reappeared somewhere else.
-        gap = None if now_ms is None or self._last_ms is None else now_ms - self._last_ms
+        gap = None if now_ms is None or self._seen_ms is None else now_ms - self._seen_ms
+        self._seen_ms = now_ms
         if gap is not None and gap > self.max_gap_ms:
-            self.value = target
-            self._last_ms = now_ms
-            return self.value
+            return self._snap(target, now_ms)
 
-        # Reject a physically impossible jump. A hand cannot cross a third of the
-        # screen between two frames; a landmark glitch can.
-        #
-        # The allowance scales with the real gap between samples, because the
-        # stream is the landmarker's rate and that is 10-27 Hz, not 30: at 10 Hz
-        # a deliberate sweep covers half a screen between samples and was being
-        # discarded, which froze the cursor mid-sweep. The absolute ceiling is
-        # what still catches a teleport, which is a jump of more than a screen in
-        # one sample whatever the gap was.
-        travel = ((bx - ax) ** 2 + (by - ay) ** 2) ** 0.5
+        # A sample that jumps further than a hand moves between two frames is
+        # held back until the next one agrees with it. One bad frame (a second
+        # "hand", a mislabelled one) is then invisible, while a real fast move
+        # costs a single frame.
+        px, py = self._raw if self._raw is not None else self.value
+        travel = ((bx - px) ** 2 + (by - py) ** 2) ** 0.5
         allowance = self.max_jump
         if gap is not None:
             allowance = self.max_jump * min(max(gap, 1.0) / POINTER_JUMP_REFERENCE_MS, POINTER_JUMP_GAP_SCALE)
-        if travel > allowance or travel > POINTER_MAX_JUMP_ABSOLUTE:
-            return self.value
+        allowance = min(allowance, POINTER_MAX_JUMP_ABSOLUTE)
+        if travel > allowance:
+            suspect = self._suspect
+            confirmed = suspect is not None and (
+                ((bx - suspect[0]) ** 2 + (by - suspect[1]) ** 2) ** 0.5 <= self.max_jump * 0.5
+            )
+            if not confirmed:
+                self._suspect = target
+                # `_seen_ms` has still advanced: otherwise a run of rejected
+                # frames looked like a long gap and snapped to the glitch anyway.
+                return self.value
+        self._suspect = None
 
-        # How fast the hand is going, in screen-fractions per 33 ms frame, so the
-        # choice does not depend on the frame rate.
-        per_frame = travel if gap is None else travel * (1000.0 / 30.0) / max(gap, 1.0)
-        alpha = self.alpha
+        # Ease over the whole time since the cursor last moved.
+        elapsed = None if now_ms is None or self._last_ms is None else now_ms - self._last_ms
+        dt = 1.0 / 30.0 if elapsed is None else max(elapsed, 1) / 1000.0
         if self.adaptive:
-            span = max(POINTER_FAST_SPEED - POINTER_SLOW_SPEED, 1e-6)
-            t = (per_frame - POINTER_SLOW_SPEED) / span
-            t = max(0.0, min(1.0, t))
-            # A slight curve rather than a straight line: the middle of the range
-            # should already feel responsive, leaving the heavy end for genuinely
-            # still hands.
-            alpha = self.alpha_slow + (self.alpha_fast - self.alpha_slow) * (t ** 0.7)
-
-        # Time-based easing: the same feel regardless of frame rate.
-        if gap is None:
-            factor = alpha
+            # One-Euro filter: the cutoff rises with the hand's own velocity.
+            # The velocity is taken between raw samples and low-passed, so jitter
+            # (which alternates in sign) averages out instead of reading as speed.
+            blend = _low_pass_factor(POINTER_VELOCITY_CUTOFF_HZ, dt)
+            vx, vy = self._velocity
+            vx += ((bx - px) / dt - vx) * blend
+            vy += ((by - py) / dt - vy) * blend
+            self._velocity = (vx, vy)
+            cutoff = POINTER_MIN_CUTOFF_HZ + POINTER_SPEED_BETA * (vx * vx + vy * vy) ** 0.5
+            factor = _low_pass_factor(cutoff, dt)
         else:
             # alpha is defined for a 30 fps frame; scale it by elapsed time.
-            factor = 1.0 - (1.0 - alpha) ** (max(gap, 1) / (1000.0 / 30.0))
+            factor = 1.0 - (1.0 - self.alpha) ** (dt * 30.0)
 
+        self._raw = target
         self.value = (ax + (bx - ax) * factor, ay + (by - ay) * factor)
         self._last_ms = now_ms
         return self.value
+
+    def _snap(self, target: tuple[float, float], now_ms: int | None) -> tuple[float, float]:
+        self.reset()
+        self.value = self._raw = target
+        self._last_ms = self._seen_ms = now_ms
+        return target
 
 
 def detect_pointer(

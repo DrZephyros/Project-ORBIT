@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; media-src mediastream:" />
+    <title>ORBIT voice</title>
+    <style>
+      html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
+      body { overflow: hidden; display: flex; align-items: flex-end; justify-content: center; font: 500 13px 'Segoe UI', system-ui, sans-serif; color: #eef2ff; }
+      #card { width: calc(100% - 28px); box-sizing: border-box; min-width: 0; margin-bottom: 14px; padding: 8px 18px 10px; border-radius: 26px; background: rgba(8, 9, 18, 0.86); border: 1px solid rgba(255, 255, 255, 0.1); box-shadow: 0 8px 28px rgba(60, 90, 255, 0.28); text-align: center; animation: rise .22s ease-out; }
+      canvas { display: block; width: 100%; height: 82px; }
+      #card.text canvas { display: none; }
+      #label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: .85; }
+      #card.text #label { padding: 8px 0; }
+      @keyframes rise { from { transform: translateY(16px); opacity: 0; } }
+    </style>
+  </head>
+  <body>
+    <div id="card"><canvas id="wave"></canvas><div id="label">Starting microphone…</div></div>
+    <script src="wave.js"></script>
+    <script src="voice.js"></script>
+  </body>
+</html>

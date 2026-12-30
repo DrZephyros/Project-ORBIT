@@ -13,6 +13,7 @@
     "start": "electron ."
   },
   "dependencies": {
+    "@huggingface/transformers": "^4.4.0",
     "@orbit/shared": "*",
     "electron-store": "^10.0.0",
     "ws": "^8.18.0"

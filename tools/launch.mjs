@@ -272,7 +272,14 @@ function checkNode() {
 }
 
 function checkInstalled() {
-  if (!existsSync(join(root, 'node_modules'))) {
+  // The voice package is checked by name: a checkout updated from an older
+  // version has `node_modules` but not this.
+  const present = () => existsSync(join(root, 'node_modules', '@huggingface', 'transformers'));
+  if (!present() && !process.argv.includes('--check')) {
+    note('  Installing project dependencies (first run only)...');
+    spawnSync('npm install', { cwd: root, stdio: 'inherit', shell: true });
+  }
+  if (!present()) {
     fail('dependencies missing');
     note('  Run: npm install');
     return false;
@@ -362,12 +369,7 @@ function findPython() {
   ].filter(Boolean);
 
   const probe = 'import mediapipe, cv2, websockets';
-  // Among interpreters that can run the camera, prefer one that can also
-  // dictate: the newest Python is often the one faster-whisper cannot install on.
-  const dictationProbe =
-    'import importlib.util as u,sys;sys.exit(0 if u.find_spec("faster_whisper") and u.find_spec("sounddevice") else 1)';
   const tried = [];
-  let fallback = null;
 
   for (const candidate of candidates) {
     const { command, args } = candidate;
@@ -377,24 +379,33 @@ function findPython() {
     tried.push(command);
     if (result.status === 0) {
       const version = run(command, [...args, '-c', 'import sys;print(".".join(map(str,sys.version_info[:2])))']);
-      const found = { path: command, version: (version.stdout ?? '').trim() || '?', tried, explicit: Boolean(explicit) };
-      if (explicit || run(command, [...args, '-c', dictationProbe], { stdio: 'ignore' }).status === 0) {
-        return found;
-      }
-      fallback ??= found;
+      return { path: command, version: (version.stdout ?? '').trim() || '?', tried, explicit: Boolean(explicit) };
     }
   }
-  if (fallback) return fallback;
   return { path: null, version: null, tried, explicit: Boolean(explicit) };
 }
 
+/** First run: install the camera packages into whichever Python is present. */
+function installGestureDependencies() {
+  if (process.env.ORBIT_PYTHON || process.argv.includes('--check')) return false;
+  for (const [command, ...args] of [['python'], ['py', '-3'], ['python3']]) {
+    const usable = run(command, [...args, '-c', 'import sys;sys.exit(sys.version_info < (3, 10))'], { stdio: 'ignore' });
+    if (usable.status !== 0) continue;
+    note('  Installing the camera packages (first run only)...');
+    const file = fileURLToPath(new URL('../services/gestures/requirements.txt', import.meta.url));
+    const install = spawnSync(command, [...args, '-m', 'pip', 'install', '-r', file], { stdio: 'inherit' });
+    return install.status === 0;
+  }
+  return false;
+}
+
 function checkPython() {
-  const found = findPython();
+  let found = findPython();
+  if (!found.path && installGestureDependencies()) found = findPython();
   if (found.path) {
     done(`Python ${found.version} with camera dependencies`);
     // Pin the interpreter so the Electron app uses the same one we verified.
     process.env.ORBIT_PYTHON = found.path;
-    ensureDictation(found.path);
     return true;
   }
 
@@ -414,25 +425,6 @@ function checkPython() {
   note('  ORBIT will still start, but the camera will be unavailable.');
   note('');
   return false;
-}
-
-/**
- * Dictation runs a local Whisper model, so it needs no third-party app. Install
- * its two packages the first time, so a new user has nothing to set up.
- */
-function ensureDictation(python) {
-  const probe = ['-c', 'import faster_whisper, sounddevice'];
-  const have = () => run(python, probe, { stdio: 'ignore' }).status === 0;
-  if (!have() && !process.argv.includes('--check')) {
-    note('  Installing offline dictation (first run only)...');
-    spawnSync(python, ['-m', 'pip', 'install', 'faster-whisper', 'sounddevice'], { stdio: 'inherit' });
-  }
-  if (have()) done('Offline dictation ready (hold the cup at your mouth to talk)');
-  else {
-    note(`  Dictation unavailable. Run: "${python}" -m pip install faster-whisper sounddevice`);
-    note('  If that fails on Python 3.15, install Python 3.12 or 3.13 with the packages in');
-    note('  services/gestures/requirements.txt, and point ORBIT_PYTHON at it.');
-  }
 }
 
 // ---------------------------------------------------------------------------

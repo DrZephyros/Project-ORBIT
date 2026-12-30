@@ -17,7 +17,6 @@ Environment:
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import os
 import re
@@ -33,7 +32,7 @@ from typing import Any
 # desktop app surfaces this text directly to the user.
 MISSING_DEPS_HINT = (
     "Install the gesture dependencies with:\n"
-    "    pip install mediapipe opencv-python websockets\n"
+    "    python -m pip install -r services/gestures/requirements.txt\n"
 )
 
 try:
@@ -90,7 +89,6 @@ except ModuleNotFoundError as exc:
     sys.stderr.write(f"error: missing Python package '{exc.name}'.\n{MISSING_DEPS_HINT}")
     raise SystemExit(2) from exc
 
-from orbit_gestures.dictation import Dictation, warm_up  # noqa: E402
 
 PORT = int(os.environ.get("ORBIT_GESTURE_PORT", "8790"))
 CAMERA_INDEX = int(os.environ.get("ORBIT_CAMERA_INDEX", "0"))
@@ -356,8 +354,6 @@ class GestureService:
             GestureConfig(cooldown_ms=1500, lost_tracking_grace_ms=400)
         )
         self.clients: set[ServerConnection] = set()
-        self._dictation: Dictation | None = None
-        self._dictation_tasks: set[asyncio.Task[None]] = set()
         # Non-blocking send path.
         #
         # `broadcast` used to `await ws.send(...)` inside the frame loop, so a
@@ -547,9 +543,6 @@ class GestureService:
             pass
         finally:
             self.clients.discard(ws)
-            # Nobody is left to release the talk button: close the microphone.
-            if not self.clients and self._dictation is not None:
-                self._dictation.cancel_all()
 
     async def on_command(self, raw: str | bytes) -> None:
         try:
@@ -568,47 +561,10 @@ class GestureService:
             events = self.machine.disarm(now)
         elif kind == "gesture.windows":
             self.machine.set_window_count(msg.get("count"))
-        elif isinstance(kind, str) and kind.startswith("dictation."):
-            self._on_dictation(kind, msg)
         elif kind == "gaze.calibrate":
             events = self._calibrate_gaze(now, str(msg.get("target") or LAPTOP))
         for event in events:
             await self.broadcast(self._event_payload(event))
-
-    def _on_dictation(self, kind: str, msg: dict[str, Any]) -> None:
-        """Record, or receive, speech for the desktop's hold-to-talk."""
-        ident = msg.get("id")
-        if not isinstance(ident, int):
-            return
-        if self._dictation is None:
-            self._dictation = Dictation()
-        if kind == "dictation.record":
-            self._dictation.begin(ident, str(msg.get("source") or "laptop"))
-        elif kind == "dictation.chunk":
-            try:
-                self._dictation.chunk(ident, base64.b64decode(str(msg.get("data") or ""), validate=True))
-            except ValueError:
-                pass
-        elif kind == "dictation.cancel":
-            self._dictation.cancel(ident)
-        elif kind == "dictation.finish":
-            # Transcribing takes a second or so: never hold up the command loop.
-            task = asyncio.create_task(self._finish_dictation(ident))
-            self._dictation_tasks.add(task)
-            task.add_done_callback(self._dictation_tasks.discard)
-
-    async def _finish_dictation(self, ident: int) -> None:
-        detail = await self._dictation.finish(ident)
-        await self.broadcast(
-            {
-                "type": "event",
-                "kind": "dictation.result",
-                "phase": "inactive",
-                "message": "Dictation finished.",
-                "at": int(time.time() * 1000),
-                "detail": detail,
-            }
-        )
 
     def _calibrate_gaze(self, now_ms: int, target: str) -> list[GestureEvent]:
         """Record where the head is pointing right now as one of the two screens.
@@ -881,7 +837,13 @@ class GestureService:
         with the last in-zone point; nothing else is, so a pinch still presses
         where the cursor already is. See the call site for why each part matters.
         """
-        frozen = self.pointer if self.pointer is not None else (pointer.x, pointer.y)
+        # `self.pointer` is None for a frame after the hand was lost; the filter
+        # still knows where the cursor is, and the raw hand must not move it.
+        held = self.pointer
+        if held is None:
+            smoother = getattr(self, "smoother", None)
+            held = smoother.value if smoother is not None else None
+        frozen = held if held is not None else (pointer.x, pointer.y)
         gated = dataclass_replace(
             pointer,
             x=frozen[0],
@@ -2431,7 +2393,6 @@ def raise_process_priority() -> str:
 async def main() -> None:
     print(f"[orbit-gestures] scheduler: {raise_process_priority()}", file=sys.stderr)
     service = GestureService()
-    warm_up()
     try:
         async with serve(service.handler, "127.0.0.1", PORT, max_size=2 * 1024 * 1024):
             print(f"[orbit-gestures] listening on ws://127.0.0.1:{PORT}", file=sys.stderr)

@@ -21,11 +21,15 @@ words are typed into the focused text field, or copied to the clipboard if
 there is none. It works facing the laptop (laptop microphone) and facing the
 iPad (iPad microphone), and the iPad also has a **Hold to talk** button.
 
-Speech is transcribed on the laptop with Whisper (`faster-whisper`). No
-dictation app, hotkey or cloud account is needed. `npm start` installs it the
-first time, and the model (about 150 MB) downloads on first launch; after that
-it works offline. Set `ORBIT_WHISPER_MODEL` to `small.en` for more accuracy, or
-`base` for other languages.
+A soundwave appears at the bottom of the screen while you talk.
+
+Speech is transcribed on the laptop by Whisper, running **inside the app**: no
+Python packages, dictation app, hotkey or cloud account. The model (about 80 MB)
+downloads on first launch; after that it works offline. Set
+`ORBIT_WHISPER_MODEL` to `small.en` for more accuracy, or `base` for other
+languages.
+
+**Python** is only used for camera gestures, and any version from 3.10 up works.
 
 ## Control the laptop from the iPad
 

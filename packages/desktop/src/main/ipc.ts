@@ -26,7 +26,9 @@ import {
 } from './carry-routing.js';
 import { TouchControl } from './touch-control.js';
 import { Dictation } from './dictation.js';
+import type { Speech } from './speech/index.js';
 import { segmentDuration, segmentPoint } from './drag-segment.js';
+import { CursorMotion } from './cursor-motion.js';
 import { screenPointForHand } from './hand-mapping.js';
 import { captionDragOriginOnRestore, clampWindowDrag, pinnedOwnRect } from './window-drag-bounds.js';
 import { needsOwnProbe, probeCovers, probeDenies, type OwnPointProbe } from './own-point.js';
@@ -40,6 +42,7 @@ interface Deps {
   desktopCapturer: typeof desktopCapturerModule;
   gestures: GestureBridge;
   systemPointer: SystemPointer;
+  speech: Speech;
 }
 
 /** Source ids the renderer is allowed to capture, one at a time. */
@@ -147,7 +150,7 @@ const CAPTION_BUTTON_WIDTH = 46;
  */
 const WINDOW_CYCLE_MAX_MS = 20_000;
 
-export function registerIpc({ client, settings, getWindow, desktopCapturer, gestures, systemPointer }: Deps): void {
+export function registerIpc({ client, settings, getWindow, desktopCapturer, gestures, systemPointer, speech }: Deps): void {
   const emit = (channel: string, ...args: unknown[]): void => {
     const win = getWindow();
     if (win && !win.isDestroyed()) win.webContents.send(channel, ...args);
@@ -348,7 +351,7 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
   });
   /** Hold-to-talk dictation from either device. */
   const dictation = new Dictation({
-    send: (message) => gestures.send(message),
+    send: (message) => speech.handle(message),
     hasTextField: () => systemPointer.hasFocusedTextField(),
     type: (text) => systemPointer.typeText(text),
     copy: (text) => clipboard.writeText(text),
@@ -356,11 +359,10 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
       log.info('ipc', `Dictation ${status.state} (${source}).`);
       emit(EV.gestureEvent, { type: 'gesture', kind: 'dictation.status', detail: { ...status, source } });
       client.send({ t: 'desktop.dictation', status });
-      if (status.state === 'listening') gestureHud().flash('Listening', 'Release to type');
-      else if (status.state === 'copied') gestureHud().flash('Copied', 'Paste where you want it');
-      else if (status.state === 'error') gestureHud().flash('Dictation', status.message ?? 'Failed');
+      speech.show(status);
     },
   });
+  speech.onResult(({ id, text, error }) => void dictation.result(id, text, error));
   client.on('control', (action) => touch.handle(action));
   client.on('dictationAudio', (phase, data, panelId) => {
     // Words spoken at a shared window belong in that window.
@@ -738,63 +740,36 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
    * the inference latency, and the service's `PointerSmoother` has already
    * filtered the target.
    */
-  const cursor = {
-    fromX: 0,
-    fromY: 0,
-    toX: 0,
-    toY: 0,
-    x: 0,
-    y: 0,
-    startedAt: 0,
-    segmentMs: 0,
-    lastSampleAt: 0,
-    live: false,
-    timer: null as NodeJS.Timeout | null,
+  const motion = new CursorMotion();
+  let cursorTimer: NodeJS.Timeout | null = null;
+
+  const clearCursorTimer = (): void => {
+    if (cursorTimer !== null) {
+      clearInterval(cursorTimer);
+      cursorTimer = null;
+    }
   };
 
   const stopCursorLoop = (): void => {
-    if (cursor.timer !== null) {
-      clearInterval(cursor.timer);
-      cursor.timer = null;
-    }
-    cursor.live = false;
+    clearCursorTimer();
+    motion.stop();
   };
 
-  const stepCursor = (now = Date.now()): void => {
-    if (!cursor.live) {
-      stopCursorLoop();
-      return;
-    }
-    const point = segmentPoint(
-      { x: cursor.fromX, y: cursor.fromY },
-      { x: cursor.toX, y: cursor.toY },
-      cursor.startedAt,
-      cursor.segmentMs,
-      now,
-    );
-    cursor.x = point.x;
-    cursor.y = point.y;
-    systemPointer.move(point.x, point.y);
-    if (point.t >= 1) stopCursorLoop();
+  const stepCursor = (): void => {
+    const point = motion.step(Date.now());
+    if (point) systemPointer.move(point.x, point.y);
+    // Finished, not stopped: the next sample continues from here.
+    if (!motion.active) clearCursorTimer();
   };
 
   /** Send the OS cursor towards a screen point, drawing the trip at 60 Hz. */
   const aimCursor = (x: number, y: number): void => {
-    const now = Date.now();
-    const gap = cursor.lastSampleAt === 0 ? 60 : now - cursor.lastSampleAt;
-    cursor.lastSampleAt = now;
-    cursor.fromX = cursor.live ? cursor.x : x;
-    cursor.fromY = cursor.live ? cursor.y : y;
-    cursor.toX = x;
-    cursor.toY = y;
-    cursor.startedAt = now;
-    cursor.segmentMs = segmentDuration(gap);
-    cursor.live = true;
-    if (cursor.timer === null) {
-      cursor.timer = setInterval(() => stepCursor(), WINDOW_DRAG_TICK_MS);
-      cursor.timer.unref?.();
+    motion.aim({ x, y }, Date.now(), screen.getCursorScreenPoint());
+    if (cursorTimer === null) {
+      cursorTimer = setInterval(stepCursor, WINDOW_DRAG_TICK_MS);
+      cursorTimer.unref?.();
     }
-    stepCursor(now);
+    stepCursor();
   };
 
   /**
@@ -2602,11 +2577,10 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
       endOwnCaptionDrag();
       endOwnResize();
       endWindowCycle('gesture service stopped');
-      // A held push-to-talk chord must not outlive the service that pressed it.
-      // Unlike the old Win+H tap, Ctrl+Space is *down* for the whole cup, and a
-      // service that died mid-sentence would otherwise leave Ctrl stuck on the
-      // keyboard with the microphone still recording.
-      dictation.reset();
+      // The cup that was being held can no longer be released. The iPad's
+      // dictation and anything already being transcribed do not depend on the
+      // gesture service and carry on.
+      dictation.cancel('laptop');
       // Its monotonic clock restarts with the process, so an old marker would
       // otherwise be replayed (or a real one ignored) on the next connection.
       lastPeaceToggle = 0;
@@ -3157,11 +3131,6 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
         emit(EV.gestureEvent, msg);
         dictation.stop('laptop');
       }
-      return;
-    }
-
-    if (kind === 'dictation.result') {
-      void dictation.result(Number(detail['id']), String(detail['text'] ?? ''), detail['error'] ? String(detail['error']) : undefined);
       return;
     }
 

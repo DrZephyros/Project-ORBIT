@@ -1,7 +1,7 @@
 /**
  * Hold-to-talk dictation, from either device, with no external app.
  *
- * The gesture service records (laptop microphone) or receives (iPad microphone)
+ * The speech engine records (laptop microphone) or receives (iPad microphone)
  * the audio and turns it into text with a local Whisper model. This controller
  * owns who is talking and where the words go.
  *
@@ -12,7 +12,7 @@ import type { DictationPhase, DictationStatus } from '@orbit/shared';
 export type DictationSource = 'laptop' | 'tablet';
 
 export interface DictationDeps {
-  /** Send a command to the gesture service; false when it is not connected. */
+  /** Send a command to the speech engine; false when it cannot take it. */
   send: (message: Record<string, unknown>) => boolean;
   /** Whether a text field has keyboard focus right now. */
   hasTextField: () => Promise<boolean>;
@@ -50,7 +50,7 @@ export class Dictation {
     const id = ++this.nextId;
     if (!this.deps.send({ t: 'dictation.record', id, source })) {
       this.deps.report(
-        { state: 'error', message: 'Dictation needs the gesture service. Start gestures on the laptop.' },
+        { state: 'error', message: 'Dictation is not available right now.' },
         source,
       );
       return false;
@@ -77,7 +77,7 @@ export class Dictation {
     this.current = null;
     clearTimeout(job.timer);
     if (!this.deps.send({ t: 'dictation.finish', id: job.id })) {
-      this.deps.report({ state: 'error', message: 'The gesture service stopped.' }, source);
+      this.deps.report({ state: 'error', message: 'The speech engine stopped.' }, source);
       return;
     }
     job.timer = this.timeout(() => {
@@ -137,7 +137,7 @@ export class Dictation {
     }
   }
 
-  /** The service died: nothing in flight will ever answer. */
+  /** Nothing in flight will ever answer. */
   reset(): void {
     for (const job of [this.current, ...this.pending.values()]) {
       if (!job) continue;

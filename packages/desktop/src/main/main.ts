@@ -2,6 +2,7 @@ import { app, BrowserWindow, desktopCapturer, screen, session, shell } from 'ele
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { registerIpc } from './ipc.js';
+import { createSpeech, type Speech } from './speech/index.js';
 import { OrbitClient } from './client.js';
 import { Settings } from './settings.js';
 import { GestureBridge } from './gestures.js';
@@ -27,6 +28,7 @@ let mainWindow: BrowserWindow | null = null;
 let client: OrbitClient | null = null;
 let gestures: GestureBridge | null = null;
 let systemPointer: SystemPointer | null = null;
+let speech: Speech | null = null;
 
 app.commandLine.appendSwitch('force_high_performance_gpu');
 // Media keys and background audio keep working while a panel is shared.
@@ -118,6 +120,7 @@ function createWindow(): void {
     carryIndicator().destroy();
     gestureHud().destroy();
     peaceHud().destroy();
+    speech?.closeOverlay();
     mainWindow = null;
   });
 
@@ -235,7 +238,8 @@ app.whenReady().then(() => {
   });
   systemPointer = pointer;
 
-  registerIpc({ client, settings, getWindow: () => mainWindow, desktopCapturer, gestures, systemPointer: pointer });
+  speech = createSpeech();
+  registerIpc({ client, settings, getWindow: () => mainWindow, desktopCapturer, gestures, systemPointer: pointer, speech });
 
   createWindow();
 
@@ -272,6 +276,7 @@ app.on('before-quit', () => {
   carryIndicator().destroy();
   gestureHud().destroy();
   peaceHud().destroy();
+  speech?.dispose();
   client?.dispose();
   gestures?.stop();
   systemPointer?.dispose();

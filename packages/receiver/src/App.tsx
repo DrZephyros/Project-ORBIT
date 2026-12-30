@@ -7,6 +7,7 @@ import { PairingScreen } from './components/PairingScreen.js';
 import { StandbyScreen } from './components/StandbyScreen.js';
 import { Workspace, type LiveOverlays } from './components/Workspace.js';
 import { TouchControl, TalkButton } from './components/TouchControl.js';
+import { VoiceWave } from './components/VoiceWave.js';
 import { useTalk } from './lib/useTalk.js';
 import { unlockAudio } from './lib/talk.js';
 import type { RemoteTouch } from './lib/useWindowTouch.js';
@@ -663,6 +664,7 @@ export function App() {
           </>
         )}
       </div>
+      <VoiceWave state={talk.status.state} level={talk.level} />
     </>
   );
 }

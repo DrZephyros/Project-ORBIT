@@ -57,3 +57,11 @@ It is dual-licensed BSD-3-Clause or GPL-2.0. ORBIT elects **BSD-3-Clause**, whic
 is compatible with this project's MIT license and with closed distribution. If
 that election is ever changed, `node-forge` must be replaced before ORBIT can be
 shipped under MIT — GPL-2.0 and MIT are not compatible in that direction.
+
+## Offline dictation
+
+| Package / model | License |
+|---|---|
+| `@huggingface/transformers` (transformers.js) | Apache-2.0 |
+| `onnxruntime-node` | MIT |
+| Whisper `base.en` (OpenAI; ONNX export, downloaded on first launch) | MIT |

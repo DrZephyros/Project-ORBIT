@@ -1,0 +1,3748 @@
+From 1b67a2bc94d41e2c53424e50cad8ded6e0ab2c1c Mon Sep 17 00:00:00 2001
+From: ORBIT fix <orbit-fix@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 09:04:13 +0000
+Subject: [PATCH] Fix teleporting cursor; offline in-app dictation with
+ soundwave; drop extra Python requirements
+
+---
+ DEVLOG.md                                     |   67 ++
+ README.md                                     |   14 +-
+ THIRD-PARTY.md                                |    8 +
+ package-lock.json                             | 1036 ++++++++++++++---
+ packages/desktop/package.json                 |    3 +-
+ packages/desktop/src/main/cursor-motion.ts    |   74 ++
+ packages/desktop/src/main/dictation.ts        |   10 +-
+ packages/desktop/src/main/gestures.ts         |    4 +-
+ packages/desktop/src/main/ipc.ts              |   95 +-
+ packages/desktop/src/main/main.ts             |    7 +-
+ packages/desktop/src/main/speech/audio.ts     |   44 +
+ packages/desktop/src/main/speech/engine.ts    |  104 ++
+ packages/desktop/src/main/speech/index.ts     |  199 ++++
+ packages/desktop/src/main/speech/worker.ts    |  106 ++
+ .../src/preload/voice/voice-preload.cjs       |   12 +
+ packages/desktop/src/preload/voice/voice.html |   23 +
+ packages/desktop/src/preload/voice/voice.js   |   84 ++
+ packages/desktop/src/preload/voice/wave.js    |   88 ++
+ packages/desktop/test/cursor-motion.test.mjs  |   59 +
+ packages/desktop/test/speech.test.mjs         |   83 ++
+ .../desktop/test/touch-dictation.test.mjs     |   14 +-
+ packages/receiver/src/App.tsx                 |    2 +
+ .../receiver/src/components/VoiceWave.tsx     |   30 +
+ packages/receiver/src/lib/useTalk.ts          |   16 +-
+ packages/receiver/src/styles.css              |   22 +
+ services/gestures/orbit_gestures/dictation.py |  188 ---
+ services/gestures/orbit_gestures/geometry.py  |  137 ++-
+ services/gestures/requirements.txt            |   10 +-
+ services/gestures/serve.py                    |   55 +-
+ services/gestures/tests/test_dictation.py     |   92 --
+ services/gestures/tests/test_phantom_hands.py |    7 -
+ .../gestures/tests/test_pointer_stability.py  |   50 +
+ tools/launch.mjs                              |   58 +-
+ 33 files changed, 2147 insertions(+), 654 deletions(-)
+ create mode 100644 packages/desktop/src/main/cursor-motion.ts
+ create mode 100644 packages/desktop/src/main/speech/audio.ts
+ create mode 100644 packages/desktop/src/main/speech/engine.ts
+ create mode 100644 packages/desktop/src/main/speech/index.ts
+ create mode 100644 packages/desktop/src/main/speech/worker.ts
+ create mode 100644 packages/desktop/src/preload/voice/voice-preload.cjs
+ create mode 100644 packages/desktop/src/preload/voice/voice.html
+ create mode 100644 packages/desktop/src/preload/voice/voice.js
+ create mode 100644 packages/desktop/src/preload/voice/wave.js
+ create mode 100644 packages/desktop/test/cursor-motion.test.mjs
+ create mode 100644 packages/desktop/test/speech.test.mjs
+ create mode 100644 packages/receiver/src/components/VoiceWave.tsx
+ delete mode 100644 services/gestures/orbit_gestures/dictation.py
+ delete mode 100644 services/gestures/tests/test_dictation.py
+ create mode 100644 services/gestures/tests/test_pointer_stability.py
+
+diff --git a/DEVLOG.md b/DEVLOG.md
+index 59cfaa9..17fc6a6 100644
+--- a/DEVLOG.md
++++ b/DEVLOG.md
+@@ -8,6 +8,73 @@ Newest entries first.
+ 
+ ---
+ 
++## 2026-12-30 — Teleporting cursor, dead dictation, and a soundwave
++
++Reported: the cursor "moves in the net direction of my hand but it teleports
++everywhere"; dictation "doesn't function at all"; drop the extra Python
++requirements; show a Siri-like wave while dictating.
++
++No runtime log is in the repository (`*.log` is ignored), so this is based on the
++code, the devlog and reproductions. The live log is at
++`%APPDATA%\<app>\orbit\logs\orbit.log` (ORBIT can open the folder).
++
++### Cursor: two causes
++
++1. **Desktop interpolator (main cause).** `aimCursor` started each 60 Hz segment
++   from the *new target* whenever the previous segment had finished - that is,
++   whenever a sample arrived slightly later than the one before. Simulated on a
++   600 px/s sweep with 40-110 ms samples: steps up to **64 px**, 15 over 30 px.
++   Now `main/cursor-motion.ts` always starts from the last drawn point. Same
++   sweep: **12 px** maximum, none over 30.
++2. **Service filter.** Speed was estimated from the filter's own lag, so jitter
++   read as movement (still-hand steps up to 0.030 of the screen). A rejected
++   jump also did not advance the clock, so ~250 ms later it snapped there
++   anyway. Now a One-Euro filter (still-hand steps ~0.007) plus a two-frame
++   confirmation for implausible jumps.
++
++### Dictation
++
++It depended on `faster-whisper` in whichever Python the app picked, and the app
++picked interpreters by checking only the camera packages. (`sounddevice` comes
++with MediaPipe; `faster-whisper` does not.) That is the likeliest reason it did
++nothing on the user's machine - not confirmed from a log.
++
++Replaced: Whisper now runs in an Electron utility process (`transformers.js`,
++`main/speech/`), and the laptop microphone is captured by a small click-through,
++never-focused overlay window that also draws the soundwave. The iPad shows a
++wave too. `dictation.py` and the launcher's pip step for it are gone. Python is
++now only for gestures: any 3.10+.
++
++### Found while testing
++
++* `requirements.txt` listed `opencv-python` next to MediaPipe's own
++  `opencv-contrib-python`; both provide `cv2` and overwrite each other. Removed.
++* An updated checkout would not get new npm packages (launcher only checked that
++  `node_modules` existed). It now installs when the voice package is missing.
++* Camera packages are now installed automatically on first launch.
++* The out-of-zone cursor freeze fell back to the raw hand for one frame after a
++  lost hand. It now uses the filter's held position.
++
++### Verified (Linux container, not the Windows laptop)
++
++* Python **290** passed; desktop **61**; server **27**; receiver **10**;
++  `npm run build` and `npm run typecheck` clean; latency probe PASS.
++* Real gesture service on MediaPipe 1.5.0 fed hand photographs through a fake
++  camera: hand detection, pointer stream, pinch press/release and peace-sign
++  disarm all fired.
++* Real Electron with a fake microphone playing a speech sample: overlay capture ->
++  Whisper -> "And so my fellow America asked not what your country can do for
++  you, ask what you can do for your country." (one word off).
++
++### Not verified
++
++* Anything that calls Windows: cursor, clicks, scroll, window drag, switcher,
++  desktop switch, typing the dictated words, overlay focus behaviour.
++* A live hand, a real microphone, and the iPad in Safari.
++* First-run model download through a proxy or offline (needs internet once).
++
++---
++
+ ## 2026-12-15 — Gesture latency: removing debounces that stacked
+ 
+ Reported: "there is a delay when I three pinch to shift windows and I leave it,
+diff --git a/README.md b/README.md
+index 4f70b84..48be7e4 100644
+--- a/README.md
++++ b/README.md
+@@ -21,11 +21,15 @@ words are typed into the focused text field, or copied to the clipboard if
+ there is none. It works facing the laptop (laptop microphone) and facing the
+ iPad (iPad microphone), and the iPad also has a **Hold to talk** button.
+ 
+-Speech is transcribed on the laptop with Whisper (`faster-whisper`). No
+-dictation app, hotkey or cloud account is needed. `npm start` installs it the
+-first time, and the model (about 150 MB) downloads on first launch; after that
+-it works offline. Set `ORBIT_WHISPER_MODEL` to `small.en` for more accuracy, or
+-`base` for other languages.
++A soundwave appears at the bottom of the screen while you talk.
++
++Speech is transcribed on the laptop by Whisper, running **inside the app**: no
++Python packages, dictation app, hotkey or cloud account. The model (about 80 MB)
++downloads on first launch; after that it works offline. Set
++`ORBIT_WHISPER_MODEL` to `small.en` for more accuracy, or `base` for other
++languages.
++
++**Python** is only used for camera gestures, and any version from 3.10 up works.
+ 
+ ## Control the laptop from the iPad
+ 
+diff --git a/THIRD-PARTY.md b/THIRD-PARTY.md
+index e429923..5321366 100644
+--- a/THIRD-PARTY.md
++++ b/THIRD-PARTY.md
+@@ -57,3 +57,11 @@ It is dual-licensed BSD-3-Clause or GPL-2.0. ORBIT elects **BSD-3-Clause**, whic
+ is compatible with this project's MIT license and with closed distribution. If
+ that election is ever changed, `node-forge` must be replaced before ORBIT can be
+ shipped under MIT — GPL-2.0 and MIT are not compatible in that direction.
++
++## Offline dictation
++
++| Package / model | License |
++|---|---|
++| `@huggingface/transformers` (transformers.js) | Apache-2.0 |
++| `onnxruntime-node` | MIT |
++| Whisper `base.en` (OpenAI; ONNX export, downloaded on first launch) | MIT |
+diff --git a/package-lock.json b/package-lock.json
+index 0c8ff83..5f6f3e8 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -325,6 +325,16 @@
+         "global-agent": "^3.0.0"
+       }
+     },
++    "node_modules/@emnapi/runtime": {
++      "version": "1.11.3",
++      "resolved": "https://registry.npmjs.org/@emnapi/runtime/-/runtime-1.11.3.tgz",
++      "integrity": "sha512-Xz4Tpyki7XyrpbUK1jR1AhdAdaXyhhY4lZ3neLodmhpuWfy2PAQN5B46sAiU4liOXGLkHypn/qU+jvfWSCYYLA==",
++      "license": "MIT",
++      "optional": true,
++      "dependencies": {
++        "tslib": "^2.4.0"
++      }
++    },
+     "node_modules/@esbuild/aix-ppc64": {
+       "version": "0.28.2",
+       "resolved": "https://registry.npmjs.org/@esbuild/aix-ppc64/-/aix-ppc64-0.28.2.tgz",
+@@ -713,112 +723,640 @@
+         "sunos"
+       ],
+       "engines": {
+-        "node": ">=18"
++        "node": ">=18"
++      }
++    },
++    "node_modules/@esbuild/win32-arm64": {
++      "version": "0.28.2",
++      "resolved": "https://registry.npmjs.org/@esbuild/win32-arm64/-/win32-arm64-0.28.2.tgz",
++      "integrity": "sha512-PIhhEkE9uPBleRBrQEJpUn7MBnibZzbGzYWPmY3x+YoVg/95zbjB4CxPPOQ8l5tYYM4mMaCthF8/1DIfBQQyWQ==",
++      "cpu": [
++        "arm64"
++      ],
++      "dev": true,
++      "license": "MIT",
++      "optional": true,
++      "os": [
++        "win32"
++      ],
++      "engines": {
++        "node": ">=18"
++      }
++    },
++    "node_modules/@esbuild/win32-ia32": {
++      "version": "0.28.2",
++      "resolved": "https://registry.npmjs.org/@esbuild/win32-ia32/-/win32-ia32-0.28.2.tgz",
++      "integrity": "sha512-YmJbfTlvU7Sdn9BB+4PRES4oB6pxgS37MAONj+hBr/cpXS1aBPKXxNnDbu+QCWPj0o9dgyxeq79g6c5P8KeuYA==",
++      "cpu": [
++        "ia32"
++      ],
++      "dev": true,
++      "license": "MIT",
++      "optional": true,
++      "os": [
++        "win32"
++      ],
++      "engines": {
++        "node": ">=18"
++      }
++    },
++    "node_modules/@esbuild/win32-x64": {
++      "version": "0.28.2",
++      "resolved": "https://registry.npmjs.org/@esbuild/win32-x64/-/win32-x64-0.28.2.tgz",
++      "integrity": "sha512-5ebpxr3nWMzrL/rnUI755Jkuee0bHL/Gq0WTF9lvcpv73wAp5eu8MfBUgWK9bhWvZjj7yX8etf/8tI8Ney695g==",
++      "cpu": [
++        "x64"
++      ],
++      "dev": true,
++      "license": "MIT",
++      "optional": true,
++      "os": [
++        "win32"
++      ],
++      "engines": {
++        "node": ">=18"
++      }
++    },
++    "node_modules/@hapi/address": {
++      "version": "5.1.1",
++      "resolved": "https://registry.npmjs.org/@hapi/address/-/address-5.1.1.tgz",
++      "integrity": "sha512-A+po2d/dVoY7cYajycYI43ZbYMXukuopIsqCjh5QzsBCipDtdofHntljDlpccMjIfTy6UOkg+5KPriwYch2bXA==",
++      "dev": true,
++      "license": "BSD-3-Clause",
++      "dependencies": {
++        "@hapi/hoek": "^11.0.2"
++      },
++      "engines": {
++        "node": ">=14.0.0"
++      }
++    },
++    "node_modules/@hapi/formula": {
++      "version": "3.0.2",
++      "resolved": "https://registry.npmjs.org/@hapi/formula/-/formula-3.0.2.tgz",
++      "integrity": "sha512-hY5YPNXzw1He7s0iqkRQi+uMGh383CGdyyIGYtB+W5N3KHPXoqychklvHhKCC9M3Xtv0OCs/IHw+r4dcHtBYWw==",
++      "dev": true,
++      "license": "BSD-3-Clause"
++    },
++    "node_modules/@hapi/hoek": {
++      "version": "11.0.7",
++      "resolved": "https://registry.npmjs.org/@hapi/hoek/-/hoek-11.0.7.tgz",
++      "integrity": "sha512-HV5undWkKzcB4RZUusqOpcgxOaq6VOAH7zhhIr2g3G8NF/MlFO75SjOr2NfuSx0Mh40+1FqCkagKLJRykUWoFQ==",
++      "dev": true,
++      "license": "BSD-3-Clause"
++    },
++    "node_modules/@hapi/pinpoint": {
++      "version": "2.0.1",
++      "resolved": "https://registry.npmjs.org/@hapi/pinpoint/-/pinpoint-2.0.1.tgz",
++      "integrity": "sha512-EKQmr16tM8s16vTT3cA5L0kZZcTMU5DUOZTuvpnY738m+jyP3JIUj+Mm1xc1rsLkGBQ/gVnfKYPwOmPg1tUR4Q==",
++      "dev": true,
++      "license": "BSD-3-Clause"
++    },
++    "node_modules/@hapi/tlds": {
++      "version": "1.1.7",
++      "resolved": "https://registry.npmjs.org/@hapi/tlds/-/tlds-1.1.7.tgz",
++      "integrity": "sha512-MgNjRwy9Ti92yVAixLmDc8dd1bJIKwO9qlWCfFQRwRmUEDPQHYn4G6hwPFvFGUTzAa0FsS+inMjLin7GnyBRhA==",
++      "dev": true,
++      "license": "BSD-3-Clause",
++      "engines": {
++        "node": ">=14.0.0"
++      }
++    },
++    "node_modules/@hapi/topo": {
++      "version": "6.0.2",
++      "resolved": "https://registry.npmjs.org/@hapi/topo/-/topo-6.0.2.tgz",
++      "integrity": "sha512-KR3rD5inZbGMrHmgPxsJ9dbi6zEK+C3ZwUwTa+eMwWLz7oijWUTWD2pMSNNYJAU6Qq+65NkxXjqHr/7LM2Xkqg==",
++      "dev": true,
++      "license": "BSD-3-Clause",
++      "dependencies": {
++        "@hapi/hoek": "^11.0.2"
++      }
++    },
++    "node_modules/@huggingface/jinja": {
++      "version": "0.5.13",
++      "resolved": "https://registry.npmjs.org/@huggingface/jinja/-/jinja-0.5.13.tgz",
++      "integrity": "sha512-jM17MqFily1iyT/1LD3r5w8/CZiyapVB0+7vOw48PfVtzyKsXStmHE4jVTyDAD05Tqv3un1xrS9ILUU1ugQAYQ==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=18"
++      }
++    },
++    "node_modules/@huggingface/tokenizers": {
++      "version": "0.3.0",
++      "resolved": "https://registry.npmjs.org/@huggingface/tokenizers/-/tokenizers-0.3.0.tgz",
++      "integrity": "sha512-QcDF5ptcpX7hy2UBY2cMfNXnixwlvnIfEb8KQQU+UrrpPJZ9DCCuD5aBYfhrAQB0Q/IL7R3aOOXKoCWEUUJkUA==",
++      "license": "Apache-2.0"
++    },
++    "node_modules/@huggingface/transformers": {
++      "version": "4.4.0",
++      "resolved": "https://registry.npmjs.org/@huggingface/transformers/-/transformers-4.4.0.tgz",
++      "integrity": "sha512-QVUBzFXaUDpzPHCCNmSVSEUX/zWByHlJe4R0ci6uQaio0j8DAhHpzLjTESIfL6s5BMyIajmjTpc4YHPndVXOsw==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@huggingface/jinja": "^0.5.13",
++        "@huggingface/tokenizers": "^0.3.0",
++        "onnxruntime-node": "1.31.1",
++        "onnxruntime-web": "1.31.1",
++        "sharp": "^0.35.6"
++      }
++    },
++    "node_modules/@img/colour": {
++      "version": "1.1.0",
++      "resolved": "https://registry.npmjs.org/@img/colour/-/colour-1.1.0.tgz",
++      "integrity": "sha512-Td76q7j57o/tLVdgS746cYARfSyxk8iEfRxewL9h4OMzYhbW4TAcppl0mT4eyqXddh6L/jwoM75mo7ixa/pCeQ==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=18"
++      }
++    },
++    "node_modules/@img/sharp-darwin-arm64": {
++      "version": "0.35.6",
++      "resolved": "https://registry.npmjs.org/@img/sharp-darwin-arm64/-/sharp-darwin-arm64-0.35.6.tgz",
++      "integrity": "sha512-KYADSb7k/uEBsH4qROTt7d3Kyw/6EhJ7U3cfAnS3lNLahelMWpLkCNkkYQEcC0fvo2B5v4zbRS+iNvcARKS57A==",
++      "cpu": [
++        "arm64"
++      ],
++      "license": "Apache-2.0",
++      "optional": true,
++      "os": [
++        "darwin"
++      ],
++      "engines": {
++        "node": ">=20.9.0"
++      },
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      },
++      "optionalDependencies": {
++        "@img/sharp-libvips-darwin-arm64": "1.3.5"
++      }
++    },
++    "node_modules/@img/sharp-darwin-x64": {
++      "version": "0.35.6",
++      "resolved": "https://registry.npmjs.org/@img/sharp-darwin-x64/-/sharp-darwin-x64-0.35.6.tgz",
++      "integrity": "sha512-JmPryNzWaIMVgJp0wtGH9Cnzg2y9iZBCh0ZpydpjX81GrrJ6TV5fdZ2iqY/41dzXZNi7zUfNCrOEO/gyxb9WzA==",
++      "cpu": [
++        "x64"
++      ],
++      "license": "Apache-2.0",
++      "optional": true,
++      "os": [
++        "darwin"
++      ],
++      "engines": {
++        "node": ">=20.9.0"
++      },
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      },
++      "optionalDependencies": {
++        "@img/sharp-libvips-darwin-x64": "1.3.5"
++      }
++    },
++    "node_modules/@img/sharp-freebsd-wasm32": {
++      "version": "0.35.6",
++      "resolved": "https://registry.npmjs.org/@img/sharp-freebsd-wasm32/-/sharp-freebsd-wasm32-0.35.6.tgz",
++      "integrity": "sha512-LJKJXPzEEodPm/sxojGM3Hyw+ZRLEyiGWb7kbFSKp45Myu5z6Nz8AtXvPxRPYLqrovf57fVx2vMJjp8QpyK1kw==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "os": [
++        "freebsd"
++      ],
++      "dependencies": {
++        "@img/sharp-wasm32": "0.35.6"
++      },
++      "engines": {
++        "node": ">=20.9.0"
++      },
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      }
++    },
++    "node_modules/@img/sharp-libvips-darwin-arm64": {
++      "version": "1.3.5",
++      "resolved": "https://registry.npmjs.org/@img/sharp-libvips-darwin-arm64/-/sharp-libvips-darwin-arm64-1.3.5.tgz",
++      "integrity": "sha512-MJiGpG6czDeMzK6UdnrrCLYJEouGtLtsqiZZK8MOk0i+GPuKQ+lcpt7Hdi28h5Q0PLGpgTSm1AdWtAxSn6CD+A==",
++      "cpu": [
++        "arm64"
++      ],
++      "license": "LGPL-3.0-or-later",
++      "optional": true,
++      "os": [
++        "darwin"
++      ],
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      }
++    },
++    "node_modules/@img/sharp-libvips-darwin-x64": {
++      "version": "1.3.5",
++      "resolved": "https://registry.npmjs.org/@img/sharp-libvips-darwin-x64/-/sharp-libvips-darwin-x64-1.3.5.tgz",
++      "integrity": "sha512-jFJxbGYWkY2heVwjNBMGq0C3p/iXO185mnTXXHmMsSU++/gUJRKRaeyEkNXAMq4/G5S+0wgI9cgJi6uPI+N1xw==",
++      "cpu": [
++        "x64"
++      ],
++      "license": "LGPL-3.0-or-later",
++      "optional": true,
++      "os": [
++        "darwin"
++      ],
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      }
++    },
++    "node_modules/@img/sharp-libvips-linux-arm": {
++      "version": "1.3.5",
++      "resolved": "https://registry.npmjs.org/@img/sharp-libvips-linux-arm/-/sharp-libvips-linux-arm-1.3.5.tgz",
++      "integrity": "sha512-rxz62CIW3nu8nVQtjNzLsxU3I590vF3KyD5WIlGAxkFRAF8SRgCxuwJDxMUDFoRXDohHFuBO9l3KNOBY4FfPzQ==",
++      "cpu": [
++        "arm"
++      ],
++      "license": "LGPL-3.0-or-later",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      }
++    },
++    "node_modules/@img/sharp-libvips-linux-arm64": {
++      "version": "1.3.5",
++      "resolved": "https://registry.npmjs.org/@img/sharp-libvips-linux-arm64/-/sharp-libvips-linux-arm64-1.3.5.tgz",
++      "integrity": "sha512-uobFASVW42cKPBb+Vzk/ISzq9POzJ2BurZFvZqamTctzBxcAHc8mOBg3m+kxywHoDaOFziZeTg6uCcMv3s3vkA==",
++      "cpu": [
++        "arm64"
++      ],
++      "license": "LGPL-3.0-or-later",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      }
++    },
++    "node_modules/@img/sharp-libvips-linux-ppc64": {
++      "version": "1.3.5",
++      "resolved": "https://registry.npmjs.org/@img/sharp-libvips-linux-ppc64/-/sharp-libvips-linux-ppc64-1.3.5.tgz",
++      "integrity": "sha512-GGNQrxW1GlzSrAYU1s0e6Uf8w24xefGnqxdeC5nebMq/3vG5zhn1nejvUOEmCP97K2W8OnE3jkz+mJiYZonR9g==",
++      "cpu": [
++        "ppc64"
++      ],
++      "license": "LGPL-3.0-or-later",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      }
++    },
++    "node_modules/@img/sharp-libvips-linux-riscv64": {
++      "version": "1.3.5",
++      "resolved": "https://registry.npmjs.org/@img/sharp-libvips-linux-riscv64/-/sharp-libvips-linux-riscv64-1.3.5.tgz",
++      "integrity": "sha512-GPkVkpYZ0SUIntq4rVW5rdw9MDYCMHnRk4rk7jUb9kyBHaK4hZIyzaco5c4scbcOrihrx00ju2moYIVwaQb76g==",
++      "cpu": [
++        "riscv64"
++      ],
++      "license": "LGPL-3.0-or-later",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      }
++    },
++    "node_modules/@img/sharp-libvips-linux-s390x": {
++      "version": "1.3.5",
++      "resolved": "https://registry.npmjs.org/@img/sharp-libvips-linux-s390x/-/sharp-libvips-linux-s390x-1.3.5.tgz",
++      "integrity": "sha512-euEyiYAiYzQsQaMiD2ozdHIhv6z7zpQAQ/+DF4U+rK+WX5O/HOtoUG4gzE9RDG3SnH14fjmb0doIETOmSXIXnQ==",
++      "cpu": [
++        "s390x"
++      ],
++      "license": "LGPL-3.0-or-later",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      }
++    },
++    "node_modules/@img/sharp-libvips-linux-x64": {
++      "version": "1.3.5",
++      "resolved": "https://registry.npmjs.org/@img/sharp-libvips-linux-x64/-/sharp-libvips-linux-x64-1.3.5.tgz",
++      "integrity": "sha512-3VGDsRGFGVidz6AIeLWYxNlo6yZizVkEr0O3dgex6rsNHtCm6jgIj6bseSfOamn8Nq/Hcw6JZ9TxTT5ASjy+Sg==",
++      "cpu": [
++        "x64"
++      ],
++      "license": "LGPL-3.0-or-later",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      }
++    },
++    "node_modules/@img/sharp-libvips-linuxmusl-arm64": {
++      "version": "1.3.5",
++      "resolved": "https://registry.npmjs.org/@img/sharp-libvips-linuxmusl-arm64/-/sharp-libvips-linuxmusl-arm64-1.3.5.tgz",
++      "integrity": "sha512-9HL8D3phclHet2O7tYDc2iCvXWwK53K2Aq8vAhyRP0sGlaaPkNrjPSIHB0Zv70OV/k2XEOfM/R/TOQZf5YqTuA==",
++      "cpu": [
++        "arm64"
++      ],
++      "license": "LGPL-3.0-or-later",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      }
++    },
++    "node_modules/@img/sharp-libvips-linuxmusl-x64": {
++      "version": "1.3.5",
++      "resolved": "https://registry.npmjs.org/@img/sharp-libvips-linuxmusl-x64/-/sharp-libvips-linuxmusl-x64-1.3.5.tgz",
++      "integrity": "sha512-jqKulDPZucLJvnGhItA8h48eIiV8NbN5pPhYfv2KOYAA7JhuKSLIyrkhXcSoOpeTGpp6M9ALEPWR3WSD1lWTFg==",
++      "cpu": [
++        "x64"
++      ],
++      "license": "LGPL-3.0-or-later",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      }
++    },
++    "node_modules/@img/sharp-linux-arm": {
++      "version": "0.35.6",
++      "resolved": "https://registry.npmjs.org/@img/sharp-linux-arm/-/sharp-linux-arm-0.35.6.tgz",
++      "integrity": "sha512-Bt+upJ9wz8U77LRFAX+Js8m4YV77rSJzQaproiujWp+iuGixrb5K7fiB45r4z6Ggr2bNKtwOTAAYz/QwfLtGjw==",
++      "cpu": [
++        "arm"
++      ],
++      "license": "Apache-2.0",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "engines": {
++        "node": ">=20.9.0"
++      },
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      },
++      "optionalDependencies": {
++        "@img/sharp-libvips-linux-arm": "1.3.5"
++      }
++    },
++    "node_modules/@img/sharp-linux-arm64": {
++      "version": "0.35.6",
++      "resolved": "https://registry.npmjs.org/@img/sharp-linux-arm64/-/sharp-linux-arm64-0.35.6.tgz",
++      "integrity": "sha512-XcdFuf3VFqBnbe6GzK2HJVrm4qxZFjvVt7MUO3+kIY2vVVt92/6RgnFlyYPr2jIMMYh2L0u3y6Cu51W+vlDeXg==",
++      "cpu": [
++        "arm64"
++      ],
++      "license": "Apache-2.0",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "engines": {
++        "node": ">=20.9.0"
++      },
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      },
++      "optionalDependencies": {
++        "@img/sharp-libvips-linux-arm64": "1.3.5"
++      }
++    },
++    "node_modules/@img/sharp-linux-ppc64": {
++      "version": "0.35.6",
++      "resolved": "https://registry.npmjs.org/@img/sharp-linux-ppc64/-/sharp-linux-ppc64-0.35.6.tgz",
++      "integrity": "sha512-kjOL3DyNNtMZp/yMMNjak5F0LrAB0tdkI23mq5vLBqKBbT/z4+Xm3BIt588j/1OIuj2/zT37B6HuuL65KLDUJQ==",
++      "cpu": [
++        "ppc64"
++      ],
++      "license": "Apache-2.0",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "engines": {
++        "node": ">=20.9.0"
++      },
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      },
++      "optionalDependencies": {
++        "@img/sharp-libvips-linux-ppc64": "1.3.5"
++      }
++    },
++    "node_modules/@img/sharp-linux-riscv64": {
++      "version": "0.35.6",
++      "resolved": "https://registry.npmjs.org/@img/sharp-linux-riscv64/-/sharp-linux-riscv64-0.35.6.tgz",
++      "integrity": "sha512-Py3xmzx9Kdfon125Y8mhUxty+8HT002EZvXpO/5ChlBUssL7/wTsdioqe90ssgcKUacBIY6XPWDCNy3ga3vO7g==",
++      "cpu": [
++        "riscv64"
++      ],
++      "license": "Apache-2.0",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "engines": {
++        "node": ">=20.9.0"
++      },
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      },
++      "optionalDependencies": {
++        "@img/sharp-libvips-linux-riscv64": "1.3.5"
++      }
++    },
++    "node_modules/@img/sharp-linux-s390x": {
++      "version": "0.35.6",
++      "resolved": "https://registry.npmjs.org/@img/sharp-linux-s390x/-/sharp-linux-s390x-0.35.6.tgz",
++      "integrity": "sha512-zaUowlVkx7BNhLh4FwTiR3rPK24BzgdS31V2FBdYZPVPqCjevlWj+UyoEvAjUEsaVAIBBWvJ3ykExLgMAIz/rQ==",
++      "cpu": [
++        "s390x"
++      ],
++      "license": "Apache-2.0",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "engines": {
++        "node": ">=20.9.0"
++      },
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      },
++      "optionalDependencies": {
++        "@img/sharp-libvips-linux-s390x": "1.3.5"
++      }
++    },
++    "node_modules/@img/sharp-linux-x64": {
++      "version": "0.35.6",
++      "resolved": "https://registry.npmjs.org/@img/sharp-linux-x64/-/sharp-linux-x64-0.35.6.tgz",
++      "integrity": "sha512-z3/TzV7HWy04uyYKJwZPoUIbiKeFhDZCfDbnSs8QidcXNT+EIWm5TqveYCRqcpN3prdZsG4rp58ImdPZXmeKQQ==",
++      "cpu": [
++        "x64"
++      ],
++      "license": "Apache-2.0",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "engines": {
++        "node": ">=20.9.0"
++      },
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      },
++      "optionalDependencies": {
++        "@img/sharp-libvips-linux-x64": "1.3.5"
++      }
++    },
++    "node_modules/@img/sharp-linuxmusl-arm64": {
++      "version": "0.35.6",
++      "resolved": "https://registry.npmjs.org/@img/sharp-linuxmusl-arm64/-/sharp-linuxmusl-arm64-0.35.6.tgz",
++      "integrity": "sha512-1Zm1Fls7MArY5PYUDb9NXjm12oKCmhMoT0gd2u+gIzzXURtEe00Z7iBOYmgHmeSOk2vnQt1mQ73wvnRoWLT5Ag==",
++      "cpu": [
++        "arm64"
++      ],
++      "license": "Apache-2.0",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "engines": {
++        "node": ">=20.9.0"
++      },
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      },
++      "optionalDependencies": {
++        "@img/sharp-libvips-linuxmusl-arm64": "1.3.5"
++      }
++    },
++    "node_modules/@img/sharp-linuxmusl-x64": {
++      "version": "0.35.6",
++      "resolved": "https://registry.npmjs.org/@img/sharp-linuxmusl-x64/-/sharp-linuxmusl-x64-0.35.6.tgz",
++      "integrity": "sha512-PW4giS1EckJ9xRssMaqByoapbipIlHqeisneFxzyMfe6DzWm7l0n7P/6pYXisNKVG0YCLpGi2O7SHlap0qn7Fg==",
++      "cpu": [
++        "x64"
++      ],
++      "license": "Apache-2.0",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "engines": {
++        "node": ">=20.9.0"
++      },
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      },
++      "optionalDependencies": {
++        "@img/sharp-libvips-linuxmusl-x64": "1.3.5"
++      }
++    },
++    "node_modules/@img/sharp-wasm32": {
++      "version": "0.35.6",
++      "resolved": "https://registry.npmjs.org/@img/sharp-wasm32/-/sharp-wasm32-0.35.6.tgz",
++      "integrity": "sha512-rHnklXQRJbyqcbSXK6mKSep9M9XM70xtiYQfwmlgzlWDgXutzvDXRL8Si2lYleuypW1VENqZoupsiKJEaS0kjg==",
++      "license": "Apache-2.0 AND LGPL-3.0-or-later AND MIT",
++      "optional": true,
++      "dependencies": {
++        "@emnapi/runtime": "^1.11.3"
++      },
++      "engines": {
++        "node": ">=20.9.0"
++      },
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      }
++    },
++    "node_modules/@img/sharp-webcontainers-wasm32": {
++      "version": "0.35.6",
++      "resolved": "https://registry.npmjs.org/@img/sharp-webcontainers-wasm32/-/sharp-webcontainers-wasm32-0.35.6.tgz",
++      "integrity": "sha512-N7Bw58M1wpNGLdW7i0PQ79Mrp9btFePJEee68kD1ucxBcMbEwbQHGrzClqDZ1S7eNDK5LuSqs661VwW9LilAlA==",
++      "cpu": [
++        "wasm32"
++      ],
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@img/sharp-wasm32": "0.35.6"
++      },
++      "engines": {
++        "node": ">=20.9.0"
++      },
++      "funding": {
++        "url": "https://opencollective.com/libvips"
+       }
+     },
+-    "node_modules/@esbuild/win32-arm64": {
+-      "version": "0.28.2",
+-      "resolved": "https://registry.npmjs.org/@esbuild/win32-arm64/-/win32-arm64-0.28.2.tgz",
+-      "integrity": "sha512-PIhhEkE9uPBleRBrQEJpUn7MBnibZzbGzYWPmY3x+YoVg/95zbjB4CxPPOQ8l5tYYM4mMaCthF8/1DIfBQQyWQ==",
++    "node_modules/@img/sharp-win32-arm64": {
++      "version": "0.35.6",
++      "resolved": "https://registry.npmjs.org/@img/sharp-win32-arm64/-/sharp-win32-arm64-0.35.6.tgz",
++      "integrity": "sha512-KpzGhqW+gri4DQI2qWNSWFluXyX6Ads+9I+zAvfTzBJGPV77M8fx7pNSrt/U9LiYpgQwLFxINl0QpKckYD5h3A==",
+       "cpu": [
+         "arm64"
+       ],
+-      "dev": true,
+-      "license": "MIT",
++      "license": "Apache-2.0 AND LGPL-3.0-or-later",
+       "optional": true,
+       "os": [
+         "win32"
+       ],
+       "engines": {
+-        "node": ">=18"
++        "node": ">=20.9.0"
++      },
++      "funding": {
++        "url": "https://opencollective.com/libvips"
+       }
+     },
+-    "node_modules/@esbuild/win32-ia32": {
+-      "version": "0.28.2",
+-      "resolved": "https://registry.npmjs.org/@esbuild/win32-ia32/-/win32-ia32-0.28.2.tgz",
+-      "integrity": "sha512-YmJbfTlvU7Sdn9BB+4PRES4oB6pxgS37MAONj+hBr/cpXS1aBPKXxNnDbu+QCWPj0o9dgyxeq79g6c5P8KeuYA==",
++    "node_modules/@img/sharp-win32-ia32": {
++      "version": "0.35.6",
++      "resolved": "https://registry.npmjs.org/@img/sharp-win32-ia32/-/sharp-win32-ia32-0.35.6.tgz",
++      "integrity": "sha512-c/6yly6sQDY0C4f95WJ798K6pkzVETMrxCoWeaZAS7G/GKdQAgJXZZ410KhTle0xsmVYn1APJgiuSERRIgX4FQ==",
+       "cpu": [
+         "ia32"
+       ],
+-      "dev": true,
+-      "license": "MIT",
++      "license": "Apache-2.0 AND LGPL-3.0-or-later",
+       "optional": true,
+       "os": [
+         "win32"
+       ],
+       "engines": {
+-        "node": ">=18"
++        "node": "^20.9.0"
++      },
++      "funding": {
++        "url": "https://opencollective.com/libvips"
+       }
+     },
+-    "node_modules/@esbuild/win32-x64": {
+-      "version": "0.28.2",
+-      "resolved": "https://registry.npmjs.org/@esbuild/win32-x64/-/win32-x64-0.28.2.tgz",
+-      "integrity": "sha512-5ebpxr3nWMzrL/rnUI755Jkuee0bHL/Gq0WTF9lvcpv73wAp5eu8MfBUgWK9bhWvZjj7yX8etf/8tI8Ney695g==",
++    "node_modules/@img/sharp-win32-x64": {
++      "version": "0.35.6",
++      "resolved": "https://registry.npmjs.org/@img/sharp-win32-x64/-/sharp-win32-x64-0.35.6.tgz",
++      "integrity": "sha512-EUgDbmorr4LYwGXHxhioVad3HkCu3kFVuuDzIQqEKrk6XwOCxXEIgqQchMdZpzfb1rnWLa/jDlC2ZLU5hz6zNQ==",
+       "cpu": [
+         "x64"
+       ],
+-      "dev": true,
+-      "license": "MIT",
++      "license": "Apache-2.0 AND LGPL-3.0-or-later",
+       "optional": true,
+       "os": [
+         "win32"
+       ],
+       "engines": {
+-        "node": ">=18"
+-      }
+-    },
+-    "node_modules/@hapi/address": {
+-      "version": "5.1.1",
+-      "resolved": "https://registry.npmjs.org/@hapi/address/-/address-5.1.1.tgz",
+-      "integrity": "sha512-A+po2d/dVoY7cYajycYI43ZbYMXukuopIsqCjh5QzsBCipDtdofHntljDlpccMjIfTy6UOkg+5KPriwYch2bXA==",
+-      "dev": true,
+-      "license": "BSD-3-Clause",
+-      "dependencies": {
+-        "@hapi/hoek": "^11.0.2"
++        "node": ">=20.9.0"
+       },
+-      "engines": {
+-        "node": ">=14.0.0"
+-      }
+-    },
+-    "node_modules/@hapi/formula": {
+-      "version": "3.0.2",
+-      "resolved": "https://registry.npmjs.org/@hapi/formula/-/formula-3.0.2.tgz",
+-      "integrity": "sha512-hY5YPNXzw1He7s0iqkRQi+uMGh383CGdyyIGYtB+W5N3KHPXoqychklvHhKCC9M3Xtv0OCs/IHw+r4dcHtBYWw==",
+-      "dev": true,
+-      "license": "BSD-3-Clause"
+-    },
+-    "node_modules/@hapi/hoek": {
+-      "version": "11.0.7",
+-      "resolved": "https://registry.npmjs.org/@hapi/hoek/-/hoek-11.0.7.tgz",
+-      "integrity": "sha512-HV5undWkKzcB4RZUusqOpcgxOaq6VOAH7zhhIr2g3G8NF/MlFO75SjOr2NfuSx0Mh40+1FqCkagKLJRykUWoFQ==",
+-      "dev": true,
+-      "license": "BSD-3-Clause"
+-    },
+-    "node_modules/@hapi/pinpoint": {
+-      "version": "2.0.1",
+-      "resolved": "https://registry.npmjs.org/@hapi/pinpoint/-/pinpoint-2.0.1.tgz",
+-      "integrity": "sha512-EKQmr16tM8s16vTT3cA5L0kZZcTMU5DUOZTuvpnY738m+jyP3JIUj+Mm1xc1rsLkGBQ/gVnfKYPwOmPg1tUR4Q==",
+-      "dev": true,
+-      "license": "BSD-3-Clause"
+-    },
+-    "node_modules/@hapi/tlds": {
+-      "version": "1.1.7",
+-      "resolved": "https://registry.npmjs.org/@hapi/tlds/-/tlds-1.1.7.tgz",
+-      "integrity": "sha512-MgNjRwy9Ti92yVAixLmDc8dd1bJIKwO9qlWCfFQRwRmUEDPQHYn4G6hwPFvFGUTzAa0FsS+inMjLin7GnyBRhA==",
+-      "dev": true,
+-      "license": "BSD-3-Clause",
+-      "engines": {
+-        "node": ">=14.0.0"
+-      }
+-    },
+-    "node_modules/@hapi/topo": {
+-      "version": "6.0.2",
+-      "resolved": "https://registry.npmjs.org/@hapi/topo/-/topo-6.0.2.tgz",
+-      "integrity": "sha512-KR3rD5inZbGMrHmgPxsJ9dbi6zEK+C3ZwUwTa+eMwWLz7oijWUTWD2pMSNNYJAU6Qq+65NkxXjqHr/7LM2Xkqg==",
+-      "dev": true,
+-      "license": "BSD-3-Clause",
+-      "dependencies": {
+-        "@hapi/hoek": "^11.0.2"
++      "funding": {
++        "url": "https://opencollective.com/libvips"
+       }
+     },
+     "node_modules/@jridgewell/gen-mapping": {
+@@ -893,6 +1431,63 @@
+       "resolved": "packages/shared",
+       "link": true
+     },
++    "node_modules/@protobufjs/aspromise": {
++      "version": "1.1.2",
++      "resolved": "https://registry.npmjs.org/@protobufjs/aspromise/-/aspromise-1.1.2.tgz",
++      "integrity": "sha512-j+gKExEuLmKwvz3OgROXtrJ2UG2x8Ch2YZUxahh+s1F2HZ+wAceUNLkvy6zKCPVRkU++ZWQrdxsUeQXmcg4uoQ==",
++      "license": "BSD-3-Clause"
++    },
++    "node_modules/@protobufjs/base64": {
++      "version": "1.1.2",
++      "resolved": "https://registry.npmjs.org/@protobufjs/base64/-/base64-1.1.2.tgz",
++      "integrity": "sha512-AZkcAA5vnN/v4PDqKyMR5lx7hZttPDgClv83E//FMNhR2TMcLUhfRUBHCmSl0oi9zMgDDqRUJkSxO3wm85+XLg==",
++      "license": "BSD-3-Clause"
++    },
++    "node_modules/@protobufjs/codegen": {
++      "version": "2.0.5",
++      "resolved": "https://registry.npmjs.org/@protobufjs/codegen/-/codegen-2.0.5.tgz",
++      "integrity": "sha512-zgXFLzW3Ap33e6d0Wlj4MGIm6Ce8O89n/apUaGNB/jx+hw+ruWEp7EwGUshdLKVRCxZW12fp9r40E1mQrf/34g==",
++      "license": "BSD-3-Clause"
++    },
++    "node_modules/@protobufjs/eventemitter": {
++      "version": "1.1.1",
++      "resolved": "https://registry.npmjs.org/@protobufjs/eventemitter/-/eventemitter-1.1.1.tgz",
++      "integrity": "sha512-vW1GmwMZNnL+gMRaovlh9yZX74kc+TTU3FObkkurpMaRtBfLP3ldjS9KQWlwZgraRE0+dheEEoAxdzcJQ8eXZg==",
++      "license": "BSD-3-Clause"
++    },
++    "node_modules/@protobufjs/fetch": {
++      "version": "1.1.1",
++      "resolved": "https://registry.npmjs.org/@protobufjs/fetch/-/fetch-1.1.1.tgz",
++      "integrity": "sha512-GpptLrs57adMSuHi3VNj0mAF8dwh36LMaYF6XyJ6JMWlVsc+t42tm1HSEDmOs3A8fC9yyeisgLhsTVQokOZ0zw==",
++      "license": "BSD-3-Clause",
++      "dependencies": {
++        "@protobufjs/aspromise": "^1.1.1"
++      }
++    },
++    "node_modules/@protobufjs/float": {
++      "version": "1.0.2",
++      "resolved": "https://registry.npmjs.org/@protobufjs/float/-/float-1.0.2.tgz",
++      "integrity": "sha512-Ddb+kVXlXst9d+R9PfTIxh1EdNkgoRe5tOX6t01f1lYWOvJnSPDBlG241QLzcyPdoNTsblLUdujGSE4RzrTZGQ==",
++      "license": "BSD-3-Clause"
++    },
++    "node_modules/@protobufjs/path": {
++      "version": "1.1.2",
++      "resolved": "https://registry.npmjs.org/@protobufjs/path/-/path-1.1.2.tgz",
++      "integrity": "sha512-6JOcJ5Tm08dOHAbdR3GrvP+yUUfkjG5ePsHYczMFLq3ZmMkAD98cDgcT2iA1lJ9NVwFd4tH/iSSoe44YWkltEA==",
++      "license": "BSD-3-Clause"
++    },
++    "node_modules/@protobufjs/pool": {
++      "version": "1.1.0",
++      "resolved": "https://registry.npmjs.org/@protobufjs/pool/-/pool-1.1.0.tgz",
++      "integrity": "sha512-0kELaGSIDBKvcgS4zkjz1PeddatrjYcmMWOlAuAPwAeccUrPHdUqo/J6LiymHHEiJT5NrF1UVwxY14f+fy4WQw==",
++      "license": "BSD-3-Clause"
++    },
++    "node_modules/@protobufjs/utf8": {
++      "version": "1.1.2",
++      "resolved": "https://registry.npmjs.org/@protobufjs/utf8/-/utf8-1.1.2.tgz",
++      "integrity": "sha512-b1UQwcEZ4yCnMCD8DAL1VlbvBJE9/IX4FTIp7BG1xYpf29SLazLSrqUkj4w7Y5y7cCVP6E5tcqqcI0xemPkHug==",
++      "license": "BSD-3-Clause"
++    },
+     "node_modules/@rolldown/pluginutils": {
+       "version": "1.0.0-beta.27",
+       "resolved": "https://registry.npmjs.org/@rolldown/pluginutils/-/pluginutils-1.0.0-beta.27.tgz",
+@@ -1006,9 +1601,6 @@
+         "arm"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -1023,9 +1615,6 @@
+         "arm"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -1040,9 +1629,6 @@
+         "arm64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -1057,9 +1643,6 @@
+         "arm64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -1074,9 +1657,6 @@
+         "loong64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -1091,9 +1671,6 @@
+         "loong64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -1108,9 +1685,6 @@
+         "ppc64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -1125,9 +1699,6 @@
+         "ppc64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -1142,9 +1713,6 @@
+         "riscv64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -1159,9 +1727,6 @@
+         "riscv64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -1176,9 +1741,6 @@
+         "s390x"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -1193,9 +1755,6 @@
+         "x64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -1210,9 +1769,6 @@
+         "x64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -1422,7 +1978,6 @@
+       "version": "22.20.5",
+       "resolved": "https://registry.npmjs.org/@types/node/-/node-22.20.5.tgz",
+       "integrity": "sha512-U2+DNr+wSjpsTS/wZGYHq7GcwfuSmKiKvoPvK22zwTlRhU91yOniN4qRR5KhIjvif7ysw/dz/hKmfDH0Ris4aA==",
+-      "dev": true,
+       "license": "MIT",
+       "dependencies": {
+         "undici-types": "~6.21.0"
+@@ -1528,6 +2083,15 @@
+         "vite": "^4.2.0 || ^5.0.0 || ^6.0.0 || ^7.0.0"
+       }
+     },
++    "node_modules/adm-zip": {
++      "version": "0.6.3",
++      "resolved": "https://registry.npmjs.org/adm-zip/-/adm-zip-0.6.3.tgz",
++      "integrity": "sha512-f3vcU7RXMwe4j+wyQuFDukdS7intYeaFXfvMf5SfnxjwCmCt3QafEGvrsQvOcyK9SWPyJGXlib4NzxMPKNa1Bg==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=14.0"
++      }
++    },
+     "node_modules/agent-base": {
+       "version": "6.0.2",
+       "resolved": "https://registry.npmjs.org/agent-base/-/agent-base-6.0.2.tgz",
+@@ -2027,9 +2591,7 @@
+       "version": "1.1.4",
+       "resolved": "https://registry.npmjs.org/define-data-property/-/define-data-property-1.1.4.tgz",
+       "integrity": "sha512-rBMvIzlpA8v6E+SJZoo++HAYqsLrkg7MSfIinMPFhmkorw7X+dOXVJQs+QT69zGkzMyfDnIMN2Wid1+NbL3T+A==",
+-      "dev": true,
+       "license": "MIT",
+-      "optional": true,
+       "dependencies": {
+         "es-define-property": "^1.0.0",
+         "es-errors": "^1.3.0",
+@@ -2046,9 +2608,7 @@
+       "version": "1.2.1",
+       "resolved": "https://registry.npmjs.org/define-properties/-/define-properties-1.2.1.tgz",
+       "integrity": "sha512-8QmQKqEASLd5nx0U1B1okLElbUuuttJ/AnYmRXbbbGDWh6uS208EjD4Xqq/I9wK7u0v6O08XhTWnt5XtEbR6Dg==",
+-      "dev": true,
+       "license": "MIT",
+-      "optional": true,
+       "dependencies": {
+         "define-data-property": "^1.0.1",
+         "has-property-descriptors": "^1.0.0",
+@@ -2071,6 +2631,15 @@
+         "node": ">=0.4.0"
+       }
+     },
++    "node_modules/detect-libc": {
++      "version": "2.1.2",
++      "resolved": "https://registry.npmjs.org/detect-libc/-/detect-libc-2.1.2.tgz",
++      "integrity": "sha512-Btj2BOOO83o3WyH59e8MgXsxEQVcarkUOpEYrubB0urwnN10yQ364rsiByU11nZlqWYZm05i/of7io4mzihBtQ==",
++      "license": "Apache-2.0",
++      "engines": {
++        "node": ">=8"
++      }
++    },
+     "node_modules/detect-node": {
+       "version": "2.1.0",
+       "resolved": "https://registry.npmjs.org/detect-node/-/detect-node-2.1.0.tgz",
+@@ -2197,7 +2766,6 @@
+       "version": "1.0.1",
+       "resolved": "https://registry.npmjs.org/es-define-property/-/es-define-property-1.0.1.tgz",
+       "integrity": "sha512-e3nRfgfUZ4rNGL232gUgX06QNyyez04KdjFrF+LTRoOXmrOgFKDg4BCdsjW8EnT69eqdYGmRpJwiPVYNrCaW3g==",
+-      "dev": true,
+       "license": "MIT",
+       "engines": {
+         "node": ">= 0.4"
+@@ -2207,7 +2775,6 @@
+       "version": "1.3.0",
+       "resolved": "https://registry.npmjs.org/es-errors/-/es-errors-1.3.0.tgz",
+       "integrity": "sha512-Zf5H2Kxt2xjTvbJvP2ZWLEICxA6j+hAmMzIlypy4xcBg1vKVnx89Wy0GbS+kf5cwCVFFzdCFh2XSCFNULS6csw==",
+-      "dev": true,
+       "license": "MIT",
+       "engines": {
+         "node": ">= 0.4"
+@@ -2306,9 +2873,7 @@
+       "version": "4.0.0",
+       "resolved": "https://registry.npmjs.org/escape-string-regexp/-/escape-string-regexp-4.0.0.tgz",
+       "integrity": "sha512-TtpcNJ3XAzx3Gq8sWRzJaVajRs0uVxA2YAkdb1jm2YkPz4G6egUFAyA3n5vtEIZefPk5Wa4UXbKuS5fKkJWdgA==",
+-      "dev": true,
+       "license": "MIT",
+-      "optional": true,
+       "engines": {
+         "node": ">=10"
+       },
+@@ -2382,6 +2947,12 @@
+         "node": ">=8"
+       }
+     },
++    "node_modules/flatbuffers": {
++      "version": "25.9.23",
++      "resolved": "https://registry.npmjs.org/flatbuffers/-/flatbuffers-25.9.23.tgz",
++      "integrity": "sha512-MI1qs7Lo4Syw0EOzUl0xjs2lsoeqFku44KpngfIduHBYvzm8h2+7K8YMQh1JtVVVrUvhLpNwqVi4DERegUJhPQ==",
++      "license": "Apache-2.0"
++    },
+     "node_modules/follow-redirects": {
+       "version": "1.16.3",
+       "resolved": "https://registry.npmjs.org/follow-redirects/-/follow-redirects-1.16.3.tgz",
+@@ -2571,9 +3142,7 @@
+       "version": "1.0.4",
+       "resolved": "https://registry.npmjs.org/globalthis/-/globalthis-1.0.4.tgz",
+       "integrity": "sha512-DpLKbNU4WylpxJykQujfCcwYWiV/Jhm50Goo0wrVILAv5jOr9d+H+UR3PhSCD2rCCEIg0uc+G+muBTwD54JhDQ==",
+-      "dev": true,
+       "license": "MIT",
+-      "optional": true,
+       "dependencies": {
+         "define-properties": "^1.2.1",
+         "gopd": "^1.0.1"
+@@ -2589,7 +3158,6 @@
+       "version": "1.2.0",
+       "resolved": "https://registry.npmjs.org/gopd/-/gopd-1.2.0.tgz",
+       "integrity": "sha512-ZUKRh6/kUFoAiTAtTYPZJ3hw9wNxx+BIBOijnlG9PnrJsCcSjs1wyyD6vJpaYtgnzDrKYRSqf3OO6Rfa93xsRg==",
+-      "dev": true,
+       "license": "MIT",
+       "engines": {
+         "node": ">= 0.4"
+@@ -2631,6 +3199,12 @@
+       "dev": true,
+       "license": "ISC"
+     },
++    "node_modules/guid-typescript": {
++      "version": "1.0.9",
++      "resolved": "https://registry.npmjs.org/guid-typescript/-/guid-typescript-1.0.9.tgz",
++      "integrity": "sha512-Y8T4vYhEfwJOTbouREvG+3XDsjr8E3kIr7uf+JZ0BYloFsttiHU0WfvANVsR7TxNUJa/WpCnw/Ino/p+DeBhBQ==",
++      "license": "ISC"
++    },
+     "node_modules/has-flag": {
+       "version": "4.0.0",
+       "resolved": "https://registry.npmjs.org/has-flag/-/has-flag-4.0.0.tgz",
+@@ -2645,9 +3219,7 @@
+       "version": "1.0.2",
+       "resolved": "https://registry.npmjs.org/has-property-descriptors/-/has-property-descriptors-1.0.2.tgz",
+       "integrity": "sha512-55JNKuIW+vq4Ke1BjOTjM2YctQIvCT7GFzHwmfZPGo5wnrgkid0YQtnAleFSqumZm4az3n2BS+erby5ipJdgrg==",
+-      "dev": true,
+       "license": "MIT",
+-      "optional": true,
+       "dependencies": {
+         "es-define-property": "^1.0.0"
+       },
+@@ -2858,6 +3430,12 @@
+       "dev": true,
+       "license": "MIT"
+     },
++    "node_modules/long": {
++      "version": "5.3.2",
++      "resolved": "https://registry.npmjs.org/long/-/long-5.3.2.tgz",
++      "integrity": "sha512-mNAgZ1GmyNhD7AuqnTG3/VQ26o760+ZYBPKjPvugO8+nLbYfX6TVpJPseBvopbdY+qpZ/lKUnmEc1LeZYS3QAA==",
++      "license": "Apache-2.0"
++    },
+     "node_modules/loose-envify": {
+       "version": "1.4.0",
+       "resolved": "https://registry.npmjs.org/loose-envify/-/loose-envify-1.4.0.tgz",
+@@ -3031,9 +3609,7 @@
+       "version": "1.1.1",
+       "resolved": "https://registry.npmjs.org/object-keys/-/object-keys-1.1.1.tgz",
+       "integrity": "sha512-NuAESUOUMrlIXOfHKzD6bpPu3tYt3xvjNdRIQ+FeT0lNb4K8WR70CaDxhuNguS2XG+GjkyMwOzsN5ZktImfhLA==",
+-      "dev": true,
+       "license": "MIT",
+-      "optional": true,
+       "engines": {
+         "node": ">= 0.4"
+       }
+@@ -3048,6 +3624,112 @@
+         "wrappy": "1"
+       }
+     },
++    "node_modules/onnxruntime-common": {
++      "version": "1.31.1",
++      "resolved": "https://registry.npmjs.org/onnxruntime-common/-/onnxruntime-common-1.31.1.tgz",
++      "integrity": "sha512-F+nnYNiQtmNJ95V6R/isBJqiVpdANCrsMEg1OaF+Bkbl3GAtzWLR7Ng17Ld0QtYtYJyotOHPJzOQn1Y6PLZjpg==",
++      "license": "MIT"
++    },
++    "node_modules/onnxruntime-node": {
++      "version": "1.31.1",
++      "resolved": "https://registry.npmjs.org/onnxruntime-node/-/onnxruntime-node-1.31.1.tgz",
++      "integrity": "sha512-ijnSghbDHVWaQ2nDPmVccPlCHI8kH1Mx1aJ4a/qzRP16bBcVs4E3EqZQKZCkhWnbqN1tuQWxagimFtDpbPYYQw==",
++      "hasInstallScript": true,
++      "license": "MIT",
++      "os": [
++        "win32",
++        "darwin",
++        "linux"
++      ],
++      "dependencies": {
++        "adm-zip": "^0.6.0",
++        "global-agent": "^4.1.3",
++        "onnxruntime-common": "1.31.1"
++      }
++    },
++    "node_modules/onnxruntime-node/node_modules/global-agent": {
++      "version": "4.1.11",
++      "resolved": "https://registry.npmjs.org/global-agent/-/global-agent-4.1.11.tgz",
++      "integrity": "sha512-QNT+6BLq0al4K+FsOd/pYdU16Uc9WrT9TV0JOc5cbnlq8ouvrRT/izYMG6LDcYxUGxWNnMQUYYFn6itjUShYRg==",
++      "license": "BSD-3-Clause",
++      "dependencies": {
++        "globalthis": "^1.0.2",
++        "matcher": "^4.0.0",
++        "semver": "^7.3.5",
++        "serialize-error": "^8.1.0"
++      },
++      "engines": {
++        "node": ">=10.0"
++      }
++    },
++    "node_modules/onnxruntime-node/node_modules/matcher": {
++      "version": "4.0.0",
++      "resolved": "https://registry.npmjs.org/matcher/-/matcher-4.0.0.tgz",
++      "integrity": "sha512-S6x5wmcDmsDRRU/c2dkccDwQPXoFczc5+HpQ2lON8pnvHlnvHAHj5WlLVvw6n6vNyHuVugYrFohYxbS+pvFpKQ==",
++      "license": "MIT",
++      "dependencies": {
++        "escape-string-regexp": "^4.0.0"
++      },
++      "engines": {
++        "node": ">=10"
++      },
++      "funding": {
++        "url": "https://github.com/sponsors/sindresorhus"
++      }
++    },
++    "node_modules/onnxruntime-node/node_modules/semver": {
++      "version": "7.8.6",
++      "resolved": "https://registry.npmjs.org/semver/-/semver-7.8.6.tgz",
++      "integrity": "sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==",
++      "license": "ISC",
++      "bin": {
++        "semver": "bin/semver.js"
++      },
++      "engines": {
++        "node": ">=10"
++      }
++    },
++    "node_modules/onnxruntime-node/node_modules/serialize-error": {
++      "version": "8.1.0",
++      "resolved": "https://registry.npmjs.org/serialize-error/-/serialize-error-8.1.0.tgz",
++      "integrity": "sha512-3NnuWfM6vBYoy5gZFvHiYsVbafvI9vZv/+jlIigFn4oP4zjNPK3LhcY0xSCgeb1a5L8jO71Mit9LlNoi2UfDDQ==",
++      "license": "MIT",
++      "dependencies": {
++        "type-fest": "^0.20.2"
++      },
++      "engines": {
++        "node": ">=10"
++      },
++      "funding": {
++        "url": "https://github.com/sponsors/sindresorhus"
++      }
++    },
++    "node_modules/onnxruntime-node/node_modules/type-fest": {
++      "version": "0.20.2",
++      "resolved": "https://registry.npmjs.org/type-fest/-/type-fest-0.20.2.tgz",
++      "integrity": "sha512-Ne+eE4r0/iWnpAxD852z3A+N0Bt5RN//NjJwRd2VFHEmrywxf5vsZlh4R6lixl6B+wz/8d+maTSAkN1FIkI3LQ==",
++      "license": "(MIT OR CC0-1.0)",
++      "engines": {
++        "node": ">=10"
++      },
++      "funding": {
++        "url": "https://github.com/sponsors/sindresorhus"
++      }
++    },
++    "node_modules/onnxruntime-web": {
++      "version": "1.31.1",
++      "resolved": "https://registry.npmjs.org/onnxruntime-web/-/onnxruntime-web-1.31.1.tgz",
++      "integrity": "sha512-5GeH+bWQ+HxM10z7erGlsWqryrwMbSvm/1tkIsKTT48g0fI19VXVVC435t4t7VsPdSQeS7NmuZPXrQ73k82URw==",
++      "license": "MIT",
++      "dependencies": {
++        "flatbuffers": "^25.1.24",
++        "guid-typescript": "^1.0.9",
++        "long": "^5.2.3",
++        "onnxruntime-common": "1.31.1",
++        "platform": "^1.3.6",
++        "protobufjs": "^7.2.4"
++      }
++    },
+     "node_modules/p-cancelable": {
+       "version": "2.1.1",
+       "resolved": "https://registry.npmjs.org/p-cancelable/-/p-cancelable-2.1.1.tgz",
+@@ -3117,6 +3799,12 @@
+       "dev": true,
+       "license": "ISC"
+     },
++    "node_modules/platform": {
++      "version": "1.3.6",
++      "resolved": "https://registry.npmjs.org/platform/-/platform-1.3.6.tgz",
++      "integrity": "sha512-fnWVljUchTro6RiCFvCXBbNhJc2NijN7oIQxbwsyL0buWJPG85v81ehlHI9fXrJsMNgTofEoWIQeClKpgxFLrg==",
++      "license": "MIT"
++    },
+     "node_modules/pngjs": {
+       "version": "5.0.0",
+       "resolved": "https://registry.npmjs.org/pngjs/-/pngjs-5.0.0.tgz",
+@@ -3165,6 +3853,29 @@
+         "node": ">=0.4.0"
+       }
+     },
++    "node_modules/protobufjs": {
++      "version": "7.6.6",
++      "resolved": "https://registry.npmjs.org/protobufjs/-/protobufjs-7.6.6.tgz",
++      "integrity": "sha512-dYDWdjSl5RNb7SgPxGQcRU+GtvP7s2fpkrY0r432PcOIaZ0/rBcxEZnQN67iJhFuQiVw754JDoPruPCNdGsbjg==",
++      "hasInstallScript": true,
++      "license": "BSD-3-Clause",
++      "dependencies": {
++        "@protobufjs/aspromise": "^1.1.2",
++        "@protobufjs/base64": "^1.1.2",
++        "@protobufjs/codegen": "^2.0.5",
++        "@protobufjs/eventemitter": "^1.1.1",
++        "@protobufjs/fetch": "^1.1.1",
++        "@protobufjs/float": "^1.0.2",
++        "@protobufjs/path": "^1.1.2",
++        "@protobufjs/pool": "^1.1.0",
++        "@protobufjs/utf8": "^1.1.1",
++        "@types/node": ">=13.7.0",
++        "long": "^5.3.2"
++      },
++      "engines": {
++        "node": ">=12.0.0"
++      }
++    },
+     "node_modules/proxy-from-env": {
+       "version": "2.1.0",
+       "resolved": "https://registry.npmjs.org/proxy-from-env/-/proxy-from-env-2.1.0.tgz",
+@@ -3500,6 +4211,67 @@
+       "integrity": "sha512-KiKBS8AnWGEyLzofFfmvKwpdPzqiy16LvQfK3yv/fVH7Bj13/wl3JSR1J+rfgRE9q7xUJK4qvgS8raSOeLUehw==",
+       "license": "ISC"
+     },
++    "node_modules/sharp": {
++      "version": "0.35.6",
++      "resolved": "https://registry.npmjs.org/sharp/-/sharp-0.35.6.tgz",
++      "integrity": "sha512-6MTx2/BiKtKIqmYG49Rovjaw9pSk/CM8w4Dy6gMCPFKw+ZpK/icwIJQnEGlkIzCR+HS4arUBzxNM6sE9CgNyeA==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@img/colour": "^1.1.0",
++        "detect-libc": "^2.1.2",
++        "semver": "^7.8.6"
++      },
++      "engines": {
++        "node": ">=20.9.0"
++      },
++      "funding": {
++        "url": "https://opencollective.com/libvips"
++      },
++      "optionalDependencies": {
++        "@img/sharp-darwin-arm64": "0.35.6",
++        "@img/sharp-darwin-x64": "0.35.6",
++        "@img/sharp-freebsd-wasm32": "0.35.6",
++        "@img/sharp-libvips-darwin-arm64": "1.3.5",
++        "@img/sharp-libvips-darwin-x64": "1.3.5",
++        "@img/sharp-libvips-linux-arm": "1.3.5",
++        "@img/sharp-libvips-linux-arm64": "1.3.5",
++        "@img/sharp-libvips-linux-ppc64": "1.3.5",
++        "@img/sharp-libvips-linux-riscv64": "1.3.5",
++        "@img/sharp-libvips-linux-s390x": "1.3.5",
++        "@img/sharp-libvips-linux-x64": "1.3.5",
++        "@img/sharp-libvips-linuxmusl-arm64": "1.3.5",
++        "@img/sharp-libvips-linuxmusl-x64": "1.3.5",
++        "@img/sharp-linux-arm": "0.35.6",
++        "@img/sharp-linux-arm64": "0.35.6",
++        "@img/sharp-linux-ppc64": "0.35.6",
++        "@img/sharp-linux-riscv64": "0.35.6",
++        "@img/sharp-linux-s390x": "0.35.6",
++        "@img/sharp-linux-x64": "0.35.6",
++        "@img/sharp-linuxmusl-arm64": "0.35.6",
++        "@img/sharp-linuxmusl-x64": "0.35.6",
++        "@img/sharp-webcontainers-wasm32": "0.35.6",
++        "@img/sharp-win32-arm64": "0.35.6",
++        "@img/sharp-win32-ia32": "0.35.6",
++        "@img/sharp-win32-x64": "0.35.6"
++      },
++      "peerDependenciesMeta": {
++        "@types/node": {
++          "optional": true
++        }
++      }
++    },
++    "node_modules/sharp/node_modules/semver": {
++      "version": "7.8.6",
++      "resolved": "https://registry.npmjs.org/semver/-/semver-7.8.6.tgz",
++      "integrity": "sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==",
++      "license": "ISC",
++      "bin": {
++        "semver": "bin/semver.js"
++      },
++      "engines": {
++        "node": ">=10"
++      }
++    },
+     "node_modules/shell-quote": {
+       "version": "1.12.0",
+       "resolved": "https://registry.npmjs.org/shell-quote/-/shell-quote-1.12.0.tgz",
+@@ -3615,7 +4387,7 @@
+       "version": "2.9.1",
+       "resolved": "https://registry.npmjs.org/tslib/-/tslib-2.9.1.tgz",
+       "integrity": "sha512-a4Ux9VKuIMHsOS7ENbEq6hK2ZGYIT27Rtl0E4eD9KqwxhKiQeMZE/9xb3IdYwWaSOyIBQLExhQgXDTYoiCxnWA==",
+-      "dev": true,
++      "devOptional": true,
+       "license": "0BSD"
+     },
+     "node_modules/tsx": {
+@@ -3679,7 +4451,6 @@
+       "version": "6.21.0",
+       "resolved": "https://registry.npmjs.org/undici-types/-/undici-types-6.21.0.tgz",
+       "integrity": "sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ==",
+-      "dev": true,
+       "license": "MIT"
+     },
+     "node_modules/universalify": {
+@@ -4352,6 +5123,7 @@
+       "name": "@orbit/desktop",
+       "version": "0.1.0",
+       "dependencies": {
++        "@huggingface/transformers": "^4.4.0",
+         "@orbit/shared": "*",
+         "electron-store": "^10.0.0",
+         "ws": "^8.18.0"
+diff --git a/packages/desktop/package.json b/packages/desktop/package.json
+index ccab028..fa191f8 100644
+--- a/packages/desktop/package.json
++++ b/packages/desktop/package.json
+@@ -13,6 +13,7 @@
+     "start": "electron ."
+   },
+   "dependencies": {
++    "@huggingface/transformers": "^4.4.0",
+     "@orbit/shared": "*",
+     "electron-store": "^10.0.0",
+     "ws": "^8.18.0"
+@@ -31,4 +32,4 @@
+     "vite": "^5.4.11",
+     "wait-on": "^8.0.1"
+   }
+-}
+\ No newline at end of file
++}
+diff --git a/packages/desktop/src/main/cursor-motion.ts b/packages/desktop/src/main/cursor-motion.ts
+new file mode 100644
+index 0000000..6fc3504
+--- /dev/null
++++ b/packages/desktop/src/main/cursor-motion.ts
+@@ -0,0 +1,74 @@
++/**
++ * Drawing the OS cursor between hand samples.
++ *
++ * Camera samples arrive at 10-30 Hz and unevenly; the cursor is drawn at 60 Hz.
++ * Every sample starts a straight segment **from wherever the cursor was last
++ * drawn**. The previous version started from the new target whenever the last
++ * segment had already finished, which happens for every sample that arrives even
++ * slightly later than the one before it - so the cursor alternated between
++ * gliding and teleporting.
++ */
++import { segmentDuration, segmentPoint } from './drag-segment.js';
++
++export interface Point {
++  x: number;
++  y: number;
++}
++
++/** After this long without a sample the last drawn point is no longer trusted. */
++export const MOTION_STALE_MS = 300;
++/**
++ * A segment lasts a little longer than the expected sample interval, so that
++ * ordinary jitter in arrival time does not leave the cursor standing still
++ * between two samples (stop-and-go motion).
++ */
++export const SEGMENT_STRETCH = 1.15;
++
++export class CursorMotion {
++  private from: Point = { x: 0, y: 0 };
++  private to: Point = { x: 0, y: 0 };
++  private drawn: Point | null = null;
++  private startedAt = 0;
++  private durationMs = 0;
++  private lastSampleAt = 0;
++  /** Running average of the sample interval. */
++  private interval = 50;
++  active = false;
++
++  /**
++   * A new hand sample. `actual` is where the OS cursor is right now; it is used
++   * only when there is no recent drawn position (a hand that has just appeared).
++   */
++  aim(target: Point, now: number, actual: Point | null = null): void {
++    const gap = this.lastSampleAt === 0 ? Number.POSITIVE_INFINITY : now - this.lastSampleAt;
++    const fresh = this.drawn !== null && gap <= MOTION_STALE_MS;
++    // Sample the segment in flight first, so nothing drawn so far is lost.
++    if (this.active) this.step(now);
++    if (gap <= MOTION_STALE_MS) this.interval = this.interval * 0.6 + gap * 0.4;
++    this.lastSampleAt = now;
++    const start = (fresh ? this.drawn : (actual ?? this.drawn)) ?? target;
++    this.from = { x: start.x, y: start.y };
++    this.drawn = { ...this.from };
++    this.to = { x: target.x, y: target.y };
++    this.startedAt = now;
++    this.durationMs = segmentDuration(this.interval * SEGMENT_STRETCH);
++    this.active = true;
++  }
++
++  /** The point to draw at `now`, or null when there is nothing left to draw. */
++  step(now: number): Point | null {
++    if (!this.active) return null;
++    const p = segmentPoint(this.from, this.to, this.startedAt, this.durationMs, now);
++    this.drawn = { x: p.x, y: p.y };
++    if (p.t >= 1) this.active = false;
++    return this.drawn;
++  }
++
++  /** Something else owns the cursor now: forget where it was. */
++  stop(): void {
++    this.active = false;
++    this.drawn = null;
++    this.lastSampleAt = 0;
++    this.interval = 50;
++  }
++}
+diff --git a/packages/desktop/src/main/dictation.ts b/packages/desktop/src/main/dictation.ts
+index 2a2a89e..3e93786 100644
+--- a/packages/desktop/src/main/dictation.ts
++++ b/packages/desktop/src/main/dictation.ts
+@@ -1,7 +1,7 @@
+ /**
+  * Hold-to-talk dictation, from either device, with no external app.
+  *
+- * The gesture service records (laptop microphone) or receives (iPad microphone)
++ * The speech engine records (laptop microphone) or receives (iPad microphone)
+  * the audio and turns it into text with a local Whisper model. This controller
+  * owns who is talking and where the words go.
+  *
+@@ -12,7 +12,7 @@ import type { DictationPhase, DictationStatus } from '@orbit/shared';
+ export type DictationSource = 'laptop' | 'tablet';
+ 
+ export interface DictationDeps {
+-  /** Send a command to the gesture service; false when it is not connected. */
++  /** Send a command to the speech engine; false when it cannot take it. */
+   send: (message: Record<string, unknown>) => boolean;
+   /** Whether a text field has keyboard focus right now. */
+   hasTextField: () => Promise<boolean>;
+@@ -50,7 +50,7 @@ export class Dictation {
+     const id = ++this.nextId;
+     if (!this.deps.send({ t: 'dictation.record', id, source })) {
+       this.deps.report(
+-        { state: 'error', message: 'Dictation needs the gesture service. Start gestures on the laptop.' },
++        { state: 'error', message: 'Dictation is not available right now.' },
+         source,
+       );
+       return false;
+@@ -77,7 +77,7 @@ export class Dictation {
+     this.current = null;
+     clearTimeout(job.timer);
+     if (!this.deps.send({ t: 'dictation.finish', id: job.id })) {
+-      this.deps.report({ state: 'error', message: 'The gesture service stopped.' }, source);
++      this.deps.report({ state: 'error', message: 'The speech engine stopped.' }, source);
+       return;
+     }
+     job.timer = this.timeout(() => {
+@@ -137,7 +137,7 @@ export class Dictation {
+     }
+   }
+ 
+-  /** The service died: nothing in flight will ever answer. */
++  /** Nothing in flight will ever answer. */
+   reset(): void {
+     for (const job of [this.current, ...this.pending.values()]) {
+       if (!job) continue;
+diff --git a/packages/desktop/src/main/gestures.ts b/packages/desktop/src/main/gestures.ts
+index 0235ab0..adca5c9 100644
+--- a/packages/desktop/src/main/gestures.ts
++++ b/packages/desktop/src/main/gestures.ts
+@@ -418,7 +418,7 @@ export class GestureBridge extends EventEmitter {
+     const python = await this.findPython();
+     if (!python) {
+       this.fail(
+-        'Python 3 with the gesture dependencies was not found. Install Python 3.10+ and run: pip install mediapipe opencv-python websockets (see services/gestures/README.md).',
++        'Python 3 with the gesture dependencies was not found. Install Python 3.10+ and run: python -m pip install -r services/gestures/requirements.txt.',
+       );
+       return { ok: false, message: this.lastError! };
+     }
+@@ -517,7 +517,7 @@ export class GestureBridge extends EventEmitter {
+     const python = await this.findPython();
+     if (!python) {
+       this.fail(
+-        'Python 3 with the gesture dependencies was not found. Install Python 3.10+ and run: pip install mediapipe opencv-python websockets (see services/gestures/README.md).',
++        'Python 3 with the gesture dependencies was not found. Install Python 3.10+ and run: python -m pip install -r services/gestures/requirements.txt.',
+       );
+       return { ok: false, message: this.lastError! };
+     }
+diff --git a/packages/desktop/src/main/ipc.ts b/packages/desktop/src/main/ipc.ts
+index f7a2056..7690e00 100644
+--- a/packages/desktop/src/main/ipc.ts
++++ b/packages/desktop/src/main/ipc.ts
+@@ -26,7 +26,9 @@ import {
+ } from './carry-routing.js';
+ import { TouchControl } from './touch-control.js';
+ import { Dictation } from './dictation.js';
++import type { Speech } from './speech/index.js';
+ import { segmentDuration, segmentPoint } from './drag-segment.js';
++import { CursorMotion } from './cursor-motion.js';
+ import { screenPointForHand } from './hand-mapping.js';
+ import { captionDragOriginOnRestore, clampWindowDrag, pinnedOwnRect } from './window-drag-bounds.js';
+ import { needsOwnProbe, probeCovers, probeDenies, type OwnPointProbe } from './own-point.js';
+@@ -40,6 +42,7 @@ interface Deps {
+   desktopCapturer: typeof desktopCapturerModule;
+   gestures: GestureBridge;
+   systemPointer: SystemPointer;
++  speech: Speech;
+ }
+ 
+ /** Source ids the renderer is allowed to capture, one at a time. */
+@@ -147,7 +150,7 @@ const CAPTION_BUTTON_WIDTH = 46;
+  */
+ const WINDOW_CYCLE_MAX_MS = 20_000;
+ 
+-export function registerIpc({ client, settings, getWindow, desktopCapturer, gestures, systemPointer }: Deps): void {
++export function registerIpc({ client, settings, getWindow, desktopCapturer, gestures, systemPointer, speech }: Deps): void {
+   const emit = (channel: string, ...args: unknown[]): void => {
+     const win = getWindow();
+     if (win && !win.isDestroyed()) win.webContents.send(channel, ...args);
+@@ -348,7 +351,7 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
+   });
+   /** Hold-to-talk dictation from either device. */
+   const dictation = new Dictation({
+-    send: (message) => gestures.send(message),
++    send: (message) => speech.handle(message),
+     hasTextField: () => systemPointer.hasFocusedTextField(),
+     type: (text) => systemPointer.typeText(text),
+     copy: (text) => clipboard.writeText(text),
+@@ -356,11 +359,10 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
+       log.info('ipc', `Dictation ${status.state} (${source}).`);
+       emit(EV.gestureEvent, { type: 'gesture', kind: 'dictation.status', detail: { ...status, source } });
+       client.send({ t: 'desktop.dictation', status });
+-      if (status.state === 'listening') gestureHud().flash('Listening', 'Release to type');
+-      else if (status.state === 'copied') gestureHud().flash('Copied', 'Paste where you want it');
+-      else if (status.state === 'error') gestureHud().flash('Dictation', status.message ?? 'Failed');
++      speech.show(status);
+     },
+   });
++  speech.onResult(({ id, text, error }) => void dictation.result(id, text, error));
+   client.on('control', (action) => touch.handle(action));
+   client.on('dictationAudio', (phase, data, panelId) => {
+     // Words spoken at a shared window belong in that window.
+@@ -738,63 +740,36 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
+    * the inference latency, and the service's `PointerSmoother` has already
+    * filtered the target.
+    */
+-  const cursor = {
+-    fromX: 0,
+-    fromY: 0,
+-    toX: 0,
+-    toY: 0,
+-    x: 0,
+-    y: 0,
+-    startedAt: 0,
+-    segmentMs: 0,
+-    lastSampleAt: 0,
+-    live: false,
+-    timer: null as NodeJS.Timeout | null,
++  const motion = new CursorMotion();
++  let cursorTimer: NodeJS.Timeout | null = null;
++
++  const clearCursorTimer = (): void => {
++    if (cursorTimer !== null) {
++      clearInterval(cursorTimer);
++      cursorTimer = null;
++    }
+   };
+ 
+   const stopCursorLoop = (): void => {
+-    if (cursor.timer !== null) {
+-      clearInterval(cursor.timer);
+-      cursor.timer = null;
+-    }
+-    cursor.live = false;
++    clearCursorTimer();
++    motion.stop();
+   };
+ 
+-  const stepCursor = (now = Date.now()): void => {
+-    if (!cursor.live) {
+-      stopCursorLoop();
+-      return;
+-    }
+-    const point = segmentPoint(
+-      { x: cursor.fromX, y: cursor.fromY },
+-      { x: cursor.toX, y: cursor.toY },
+-      cursor.startedAt,
+-      cursor.segmentMs,
+-      now,
+-    );
+-    cursor.x = point.x;
+-    cursor.y = point.y;
+-    systemPointer.move(point.x, point.y);
+-    if (point.t >= 1) stopCursorLoop();
++  const stepCursor = (): void => {
++    const point = motion.step(Date.now());
++    if (point) systemPointer.move(point.x, point.y);
++    // Finished, not stopped: the next sample continues from here.
++    if (!motion.active) clearCursorTimer();
+   };
+ 
+   /** Send the OS cursor towards a screen point, drawing the trip at 60 Hz. */
+   const aimCursor = (x: number, y: number): void => {
+-    const now = Date.now();
+-    const gap = cursor.lastSampleAt === 0 ? 60 : now - cursor.lastSampleAt;
+-    cursor.lastSampleAt = now;
+-    cursor.fromX = cursor.live ? cursor.x : x;
+-    cursor.fromY = cursor.live ? cursor.y : y;
+-    cursor.toX = x;
+-    cursor.toY = y;
+-    cursor.startedAt = now;
+-    cursor.segmentMs = segmentDuration(gap);
+-    cursor.live = true;
+-    if (cursor.timer === null) {
+-      cursor.timer = setInterval(() => stepCursor(), WINDOW_DRAG_TICK_MS);
+-      cursor.timer.unref?.();
+-    }
+-    stepCursor(now);
++    motion.aim({ x, y }, Date.now(), screen.getCursorScreenPoint());
++    if (cursorTimer === null) {
++      cursorTimer = setInterval(stepCursor, WINDOW_DRAG_TICK_MS);
++      cursorTimer.unref?.();
++    }
++    stepCursor();
+   };
+ 
+   /**
+@@ -2602,11 +2577,10 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
+       endOwnCaptionDrag();
+       endOwnResize();
+       endWindowCycle('gesture service stopped');
+-      // A held push-to-talk chord must not outlive the service that pressed it.
+-      // Unlike the old Win+H tap, Ctrl+Space is *down* for the whole cup, and a
+-      // service that died mid-sentence would otherwise leave Ctrl stuck on the
+-      // keyboard with the microphone still recording.
+-      dictation.reset();
++      // The cup that was being held can no longer be released. The iPad's
++      // dictation and anything already being transcribed do not depend on the
++      // gesture service and carry on.
++      dictation.cancel('laptop');
+       // Its monotonic clock restarts with the process, so an old marker would
+       // otherwise be replayed (or a real one ignored) on the next connection.
+       lastPeaceToggle = 0;
+@@ -3160,11 +3134,6 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
+       return;
+     }
+ 
+-    if (kind === 'dictation.result') {
+-      void dictation.result(Number(detail['id']), String(detail['text'] ?? ''), detail['error'] ? String(detail['error']) : undefined);
+-      return;
+-    }
+-
+     if (kind === 'pointer.click') {
+       // Legacy one-shot. Keep it consistent with press/release so a stale
+       // service build cannot disagree with the renderer about which screen
+diff --git a/packages/desktop/src/main/main.ts b/packages/desktop/src/main/main.ts
+index eda52af..ec8e89c 100644
+--- a/packages/desktop/src/main/main.ts
++++ b/packages/desktop/src/main/main.ts
+@@ -2,6 +2,7 @@ import { app, BrowserWindow, desktopCapturer, screen, session, shell } from 'ele
+ import { fileURLToPath } from 'node:url';
+ import { dirname, join } from 'node:path';
+ import { registerIpc } from './ipc.js';
++import { createSpeech, type Speech } from './speech/index.js';
+ import { OrbitClient } from './client.js';
+ import { Settings } from './settings.js';
+ import { GestureBridge } from './gestures.js';
+@@ -27,6 +28,7 @@ let mainWindow: BrowserWindow | null = null;
+ let client: OrbitClient | null = null;
+ let gestures: GestureBridge | null = null;
+ let systemPointer: SystemPointer | null = null;
++let speech: Speech | null = null;
+ 
+ app.commandLine.appendSwitch('force_high_performance_gpu');
+ // Media keys and background audio keep working while a panel is shared.
+@@ -118,6 +120,7 @@ function createWindow(): void {
+     carryIndicator().destroy();
+     gestureHud().destroy();
+     peaceHud().destroy();
++    speech?.closeOverlay();
+     mainWindow = null;
+   });
+ 
+@@ -235,7 +238,8 @@ app.whenReady().then(() => {
+   });
+   systemPointer = pointer;
+ 
+-  registerIpc({ client, settings, getWindow: () => mainWindow, desktopCapturer, gestures, systemPointer: pointer });
++  speech = createSpeech();
++  registerIpc({ client, settings, getWindow: () => mainWindow, desktopCapturer, gestures, systemPointer: pointer, speech });
+ 
+   createWindow();
+ 
+@@ -272,6 +276,7 @@ app.on('before-quit', () => {
+   carryIndicator().destroy();
+   gestureHud().destroy();
+   peaceHud().destroy();
++  speech?.dispose();
+   client?.dispose();
+   gestures?.stop();
+   systemPointer?.dispose();
+diff --git a/packages/desktop/src/main/speech/audio.ts b/packages/desktop/src/main/speech/audio.ts
+new file mode 100644
+index 0000000..001e352
+--- /dev/null
++++ b/packages/desktop/src/main/speech/audio.ts
+@@ -0,0 +1,44 @@
++/** Pure audio helpers for dictation: 16 kHz mono PCM16 in, numbers out. */
++
++export const SAMPLE_RATE = 16_000;
++export const BYTES_PER_SECOND = SAMPLE_RATE * 2;
++export const MAX_BYTES = BYTES_PER_SECOND * 95;
++export const MIN_BYTES = BYTES_PER_SECOND / 4;
++
++/** Loudest 30 ms window below this RMS is silence (about -46 dBFS). */
++const SPEECH_RMS = 0.005;
++
++export function pcm16ToFloat32(pcm: Uint8Array): Float32Array {
++  const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
++  const out = new Float32Array(Math.floor(pcm.byteLength / 2));
++  for (let i = 0; i < out.length; i += 1) out[i] = view.getInt16(i * 2, true) / 32768;
++  return out;
++}
++
++export function rms(samples: Float32Array, start = 0, end = samples.length): number {
++  let sum = 0;
++  for (let i = start; i < end; i += 1) sum += samples[i]! * samples[i]!;
++  return end > start ? Math.sqrt(sum / (end - start)) : 0;
++}
++
++/** Whisper invents words for silence, so silence never reaches it. */
++export function isSilent(samples: Float32Array): boolean {
++  const window = Math.round(SAMPLE_RATE * 0.03);
++  for (let at = 0; at < samples.length; at += window) {
++    if (rms(samples, at, Math.min(samples.length, at + window)) >= SPEECH_RMS) return false;
++  }
++  return true;
++}
++
++/** Loudness of one chunk as 0..1, for the soundwave. */
++export function level(pcm: Uint8Array): number {
++  return Math.min(1, Math.sqrt(rms(pcm16ToFloat32(pcm))) * 1.8);
++}
++
++/** Drop Whisper's non-speech tags such as "[BLANK_AUDIO]" or "(music)". */
++export function cleanTranscript(text: string): string {
++  return text
++    .replace(/\[[^\]]*\]|\([^)]*(?:music|audio|silence|noise|applause|laughs?|coughs?|sighs?)[^)]*\)|\*[^*]*\*/gi, ' ')
++    .replace(/\s+/g, ' ')
++    .trim();
++}
+diff --git a/packages/desktop/src/main/speech/engine.ts b/packages/desktop/src/main/speech/engine.ts
+new file mode 100644
+index 0000000..b21a64b
+--- /dev/null
++++ b/packages/desktop/src/main/speech/engine.ts
+@@ -0,0 +1,104 @@
++/**
++ * Records and transcribes for the `Dictation` controller.
++ *
++ * The laptop microphone is captured by the voice overlay window; the iPad streams
++ * its own. No Electron imports: the recorder and the transcriber are injected.
++ */
++import { level, MAX_BYTES, MIN_BYTES, pcm16ToFloat32 } from './audio.js';
++
++export interface Recorder {
++  /** Start the laptop microphone. Audio and errors come back via the engine. */
++  start(id: number): void;
++  /** Stop it, resolving once the last audio has been delivered. */
++  stop(id: number): Promise<void>;
++}
++
++export interface Transcriber {
++  transcribe(id: number, audio: Float32Array): Promise<{ text: string; error?: string }>;
++}
++
++export interface SpeechResult {
++  id: number;
++  text: string;
++  error?: string;
++}
++
++interface Recording {
++  source: string;
++  chunks: Uint8Array[];
++  bytes: number;
++  error?: string;
++}
++
++/** Keep listening this long after the release, so the last word is not clipped. */
++export const TAIL_MS = 250;
++
++export class SpeechEngine {
++  private recordings = new Map<number, Recording>();
++  private finishing = new Map<number, Recording>();
++  onResult: (result: SpeechResult) => void = () => {};
++  /** Loudness 0..1 of iPad audio, for the soundwave. */
++  onLevel: (value: number) => void = () => {};
++
++  constructor(
++    private readonly recorder: Recorder,
++    private readonly transcriber: Transcriber,
++    private readonly tailMs = TAIL_MS,
++  ) {}
++
++  /** A `dictation.*` command from the controller. */
++  handle(message: Record<string, unknown>): boolean {
++    const id = Number(message['id']);
++    if (!Number.isInteger(id)) return false;
++    if (message['t'] === 'dictation.record') {
++      const source = String(message['source'] ?? 'laptop');
++      this.recordings.set(id, { source, chunks: [], bytes: 0 });
++      if (source === 'laptop') this.recorder.start(id);
++    } else if (message['t'] === 'dictation.chunk') {
++      const data = Buffer.from(String(message['data'] ?? ''), 'base64');
++      this.audio(id, data);
++      this.onLevel(level(data));
++    } else if (message['t'] === 'dictation.cancel') {
++      if (this.recordings.get(id)?.source === 'laptop') void this.recorder.stop(id);
++      this.recordings.delete(id);
++    } else if (message['t'] === 'dictation.finish') {
++      void this.finish(id);
++    } else {
++      return false;
++    }
++    return true;
++  }
++
++  audio(id: number, chunk: Uint8Array): void {
++    const recording = this.recordings.get(id) ?? this.finishing.get(id);
++    if (!recording || recording.bytes >= MAX_BYTES) return;
++    recording.chunks.push(chunk);
++    recording.bytes += chunk.byteLength;
++  }
++
++  microphoneError(id: number, reason: string): void {
++    const recording = this.recordings.get(id) ?? this.finishing.get(id);
++    if (recording) recording.error = `Microphone unavailable: ${reason}`;
++  }
++
++  private async finish(id: number): Promise<void> {
++    const recording = this.recordings.get(id);
++    if (!recording) return this.onResult({ id, text: '', error: 'Nothing was recorded.' });
++    this.recordings.delete(id);
++    this.finishing.set(id, recording);
++    try {
++      if (recording.source === 'laptop') {
++        await new Promise((resolve) => setTimeout(resolve, this.tailMs));
++        await this.recorder.stop(id);
++      }
++      if (recording.error) return this.onResult({ id, text: '', error: recording.error });
++      if (recording.bytes < MIN_BYTES) return this.onResult({ id, text: '' });
++      const audio = pcm16ToFloat32(Buffer.concat(recording.chunks));
++      this.onResult({ id, ...(await this.transcriber.transcribe(id, audio)) });
++    } catch (error) {
++      this.onResult({ id, text: '', error: `Transcription failed: ${String(error)}` });
++    } finally {
++      this.finishing.delete(id);
++    }
++  }
++}
+diff --git a/packages/desktop/src/main/speech/index.ts b/packages/desktop/src/main/speech/index.ts
+new file mode 100644
+index 0000000..969f6d4
+--- /dev/null
++++ b/packages/desktop/src/main/speech/index.ts
+@@ -0,0 +1,199 @@
++/**
++ * The Electron side of dictation: the overlay window (microphone + soundwave)
++ * and the Whisper utility process, wired to a `SpeechEngine`.
++ */
++import { app, BrowserWindow, ipcMain, screen, utilityProcess, type UtilityProcess } from 'electron';
++import { dirname, join } from 'node:path';
++import { fileURLToPath } from 'node:url';
++import type { DictationStatus } from '@orbit/shared';
++import { log } from '../log.js';
++import { SpeechEngine, type SpeechResult } from './engine.js';
++import type { WorkerReply, WorkerRequest } from './worker.js';
++
++/** What `registerIpc` needs from speech; tests substitute a stub. */
++export interface Speech {
++  handle(message: Record<string, unknown>): boolean;
++  onResult(listener: (result: SpeechResult) => void): void;
++  /** Reflect the dictation state on screen. */
++  show(status: DictationStatus): void;
++  /** Destroy the overlay window (it is recreated on the next dictation). */
++  closeOverlay(): void;
++  dispose(): void;
++}
++
++const WIDTH = 460;
++const HEIGHT = 170;
++const HIDE_AFTER_MS = 2600;
++
++export function createSpeech(): Speech {
++  const here = dirname(fileURLToPath(import.meta.url));
++  const assets = join(here, '../../preload/voice');
++  let win: BrowserWindow | null = null;
++  let ready: Promise<void> = Promise.resolve();
++  let worker: UtilityProcess | null = null;
++  let modelReady = false;
++  let percent = 0;
++  let state: DictationStatus['state'] = 'idle';
++  let hideTimer: NodeJS.Timeout | null = null;
++  let disposed = false;
++  const waiting = new Map<number, (r: { text: string; error?: string }) => void>();
++  const stopping = new Map<number, () => void>();
++
++  const window = (): BrowserWindow => {
++    if (win && !win.isDestroyed()) return win;
++    win = new BrowserWindow({
++      width: WIDTH,
++      height: HEIGHT,
++      frame: false,
++      transparent: true,
++      resizable: false,
++      movable: false,
++      minimizable: false,
++      maximizable: false,
++      skipTaskbar: true,
++      // Never takes focus: the words must land in the field being dictated into.
++      focusable: false,
++      hasShadow: false,
++      show: false,
++      backgroundColor: '#00000000',
++      webPreferences: {
++        preload: join(assets, 'voice-preload.cjs'),
++        contextIsolation: true,
++        nodeIntegration: false,
++        sandbox: true,
++        backgroundThrottling: false,
++        autoplayPolicy: 'no-user-gesture-required',
++      },
++    });
++    win.setIgnoreMouseEvents(true);
++    win.setAlwaysOnTop(true, 'screen-saver');
++    ready = win.loadFile(join(assets, 'voice.html')).catch((error) => {
++      log.error('speech', `Voice overlay failed to load: ${String(error)}`);
++    });
++    return win;
++  };
++
++  const send = (channel: string, value: unknown): void => {
++    const target = window();
++    void ready.then(() => {
++      if (!target.isDestroyed()) target.webContents.send(`orbit:voice-${channel}`, value);
++    });
++  };
++
++  const reveal = (): void => {
++    const target = window();
++    const { workArea } = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
++    target.setBounds({
++      x: Math.round(workArea.x + (workArea.width - WIDTH) / 2),
++      y: workArea.y + workArea.height - HEIGHT - 8,
++      width: WIDTH,
++      height: HEIGHT,
++    });
++    target.showInactive();
++  };
++
++  const loadingText = (): string => `Loading voice model (first run)… ${percent}%`;
++
++  const startWorker = (): UtilityProcess => {
++    if (worker) return worker;
++    const child = utilityProcess.fork(join(here, 'worker.js'), [], {
++      serviceName: 'orbit-speech',
++      env: { ...process.env, ORBIT_MODEL_DIR: join(app.getPath('userData'), 'speech-models') } as Record<string, string>,
++    });
++    child.on('message', (message: WorkerReply) => {
++      if (message.type === 'progress') {
++        percent = message.percent;
++        if (!modelReady && state === 'transcribing') send('state', { state: 'loading', message: loadingText() });
++      } else if (message.type === 'ready') {
++        modelReady = true;
++        log.info('speech', 'Voice model ready.');
++      } else if (message.type === 'load-error') {
++        log.warn('speech', `Voice model did not load: ${message.message}`);
++      } else {
++        waiting.get(message.id)?.(message);
++        waiting.delete(message.id);
++      }
++    });
++    child.on('exit', (code) => {
++      if (worker === child) worker = null;
++      modelReady = false;
++      if (!disposed) log.warn('speech', `Speech process exited (${code}).`);
++      for (const resolve of waiting.values()) resolve({ text: '', error: 'The speech process stopped. Try again.' });
++      waiting.clear();
++    });
++    worker = child;
++    child.postMessage({ type: 'load' } satisfies WorkerRequest);
++    return child;
++  };
++
++  const engine = new SpeechEngine(
++    {
++      start: (id) => send('start', id),
++      stop: (id) =>
++        new Promise<void>((resolve) => {
++          const done = (): void => {
++            clearTimeout(timer);
++            stopping.delete(id);
++            resolve();
++          };
++          const timer = setTimeout(done, 800);
++          stopping.set(id, done);
++          send('stop', id);
++        }),
++    },
++    {
++      transcribe: (id, audio) =>
++        new Promise((resolve) => {
++          waiting.set(id, resolve);
++          startWorker().postMessage({ type: 'transcribe', id, audio } satisfies WorkerRequest);
++        }),
++    },
++  );
++  engine.onLevel = (value) => send('level', value);
++
++  const fromOverlay = (sender: Electron.WebContents): boolean => !!win && !win.isDestroyed() && sender === win.webContents;
++  ipcMain.on('orbit:voice-audio', (e, id: number, buffer: ArrayBuffer) => {
++    if (fromOverlay(e.sender)) engine.audio(id, new Uint8Array(buffer));
++  });
++  ipcMain.on('orbit:voice-stopped', (e, id: number) => {
++    if (fromOverlay(e.sender)) stopping.get(id)?.();
++  });
++  ipcMain.on('orbit:voice-error', (e, id: number, reason: string) => {
++    if (fromOverlay(e.sender)) engine.microphoneError(id, String(reason));
++  });
++
++  // Ready the overlay and the model up front, so the first sentence is not slow.
++  window();
++  startWorker();
++
++  return {
++    handle: (message) => engine.handle(message),
++    onResult: (listener) => {
++      engine.onResult = listener;
++    },
++    show: (status) => {
++      if (disposed) return;
++      state = status.state;
++      if (hideTimer) clearTimeout(hideTimer);
++      hideTimer = null;
++      if (status.state === 'idle') return void win?.hide();
++      if (status.state === 'transcribing' && !modelReady) send('state', { state: 'loading', message: loadingText() });
++      else send('state', status);
++      reveal();
++      if (status.state !== 'listening' && status.state !== 'transcribing') {
++        hideTimer = setTimeout(() => win?.hide(), HIDE_AFTER_MS);
++      }
++    },
++    closeOverlay: () => {
++      if (win && !win.isDestroyed()) win.destroy();
++      win = null;
++    },
++    dispose: () => {
++      disposed = true;
++      if (hideTimer) clearTimeout(hideTimer);
++      worker?.kill();
++      if (win && !win.isDestroyed()) win.destroy();
++      win = null;
++    },
++  };
++}
+diff --git a/packages/desktop/src/main/speech/worker.ts b/packages/desktop/src/main/speech/worker.ts
+new file mode 100644
+index 0000000..d71a143
+--- /dev/null
++++ b/packages/desktop/src/main/speech/worker.ts
+@@ -0,0 +1,106 @@
++/**
++ * Offline Whisper, in its own process so that transcribing can never stall the
++ * cursor on the main thread. No Python is involved.
++ *
++ * Runs as an Electron utility process (`process.parentPort`) or as a plain Node
++ * child process (`process.send`), which is how the tests drive it.
++ */
++import { cleanTranscript, isSilent, SAMPLE_RATE } from './audio.js';
++
++export type WorkerRequest =
++  | { type: 'load' }
++  | { type: 'transcribe'; id: number; audio: Float32Array };
++
++export type WorkerReply =
++  | { type: 'progress'; percent: number }
++  | { type: 'ready' }
++  | { type: 'load-error'; message: string }
++  | { type: 'result'; id: number; text: string; error?: string };
++
++const MODEL = process.env['ORBIT_WHISPER_MODEL'] || 'base.en';
++const MODEL_ID = MODEL.includes('/') ? MODEL : `onnx-community/whisper-${MODEL}`;
++
++type Transcriber = (audio: Float32Array, options?: Record<string, unknown>) => Promise<unknown>;
++
++const parentPort = (process as unknown as {
++  parentPort?: {
++    postMessage(m: unknown): void;
++    on(event: 'message', listener: (e: { data: WorkerRequest }) => void): void;
++  };
++}).parentPort;
++
++const reply = (message: WorkerReply): void => {
++  if (parentPort) parentPort.postMessage(message);
++  else process.send?.(message);
++};
++
++let loading: Promise<Transcriber> | null = null;
++
++function load(): Promise<Transcriber> {
++  loading ??= (async () => {
++    const { pipeline, env } = await import('@huggingface/transformers');
++    const cache = process.env['ORBIT_MODEL_DIR'];
++    if (cache) env.cacheDir = cache;
++    // Overall download progress across the model's files, by bytes.
++    const files = new Map<string, { loaded: number; total: number }>();
++    let shown = -1;
++    const transcriber = await pipeline('automatic-speech-recognition', MODEL_ID, {
++      dtype: { encoder_model: 'q8', decoder_model_merged: 'q8' },
++      progress_callback: (p: { status: string; file?: string; loaded?: number; total?: number }) => {
++        if (p.status !== 'progress' || !p.file || !p.total) return;
++        files.set(p.file, { loaded: p.loaded ?? 0, total: p.total });
++        let done = 0;
++        let total = 0;
++        for (const f of files.values()) {
++          done += f.loaded;
++          total += f.total;
++        }
++        // Small config files finish first and would read as "100%".
++        if (total < 5_000_000) return;
++        const percent = Math.floor((done / total) * 100);
++        if (percent !== shown) reply({ type: 'progress', percent: (shown = percent) });
++      },
++    });
++    reply({ type: 'ready' });
++    return transcriber as unknown as Transcriber;
++  })().catch((error: unknown) => {
++    loading = null; // A failed download is retried next time.
++    throw error;
++  });
++  return loading;
++}
++
++const describe = (error: unknown): string => (error instanceof Error ? error.message : String(error));
++
++async function handle(request: WorkerRequest): Promise<void> {
++  if (request.type === 'load') {
++    await load().catch((e) => reply({ type: 'load-error', message: describe(e) }));
++    return;
++  }
++  const { id, audio } = request;
++  try {
++    if (isSilent(audio)) return reply({ type: 'result', id, text: '' });
++    const transcriber = await load();
++    const output = (await transcriber(
++      audio,
++      audio.length > SAMPLE_RATE * 29 ? { chunk_length_s: 30, stride_length_s: 5 } : {},
++    )) as { text?: string };
++    reply({ type: 'result', id, text: cleanTranscript(output.text ?? '') });
++  } catch (e) {
++    reply({
++      type: 'result',
++      id,
++      text: '',
++      error: `Voice model unavailable (first use needs internet): ${describe(e)}`,
++    });
++  }
++}
++
++// One at a time, so results keep the order in which they were said.
++let queue: Promise<void> = Promise.resolve();
++const enqueue = (request: WorkerRequest): void => {
++  queue = queue.then(() => handle(request));
++};
++
++if (parentPort) parentPort.on('message', (e) => enqueue(e.data));
++else process.on('message', (m) => enqueue(m as WorkerRequest));
+diff --git a/packages/desktop/src/preload/voice/voice-preload.cjs b/packages/desktop/src/preload/voice/voice-preload.cjs
+new file mode 100644
+index 0000000..ea3586b
+--- /dev/null
++++ b/packages/desktop/src/preload/voice/voice-preload.cjs
+@@ -0,0 +1,12 @@
++const { contextBridge, ipcRenderer } = require('electron');
++
++contextBridge.exposeInMainWorld('orbitVoice', {
++  on(name, handler) {
++    if (['start', 'stop', 'level', 'state'].includes(name)) {
++      ipcRenderer.on(`orbit:voice-${name}`, (_event, value) => handler(value));
++    }
++  },
++  audio: (id, buffer) => ipcRenderer.send('orbit:voice-audio', id, buffer),
++  stopped: (id) => ipcRenderer.send('orbit:voice-stopped', id),
++  error: (id, reason) => ipcRenderer.send('orbit:voice-error', id, reason),
++});
+diff --git a/packages/desktop/src/preload/voice/voice.html b/packages/desktop/src/preload/voice/voice.html
+new file mode 100644
+index 0000000..2851a7e
+--- /dev/null
++++ b/packages/desktop/src/preload/voice/voice.html
+@@ -0,0 +1,23 @@
++<!doctype html>
++<html lang="en">
++  <head>
++    <meta charset="utf-8" />
++    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; media-src mediastream:" />
++    <title>ORBIT voice</title>
++    <style>
++      html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
++      body { overflow: hidden; display: flex; align-items: flex-end; justify-content: center; font: 500 13px 'Segoe UI', system-ui, sans-serif; color: #eef2ff; }
++      #card { width: calc(100% - 28px); box-sizing: border-box; min-width: 0; margin-bottom: 14px; padding: 8px 18px 10px; border-radius: 26px; background: rgba(8, 9, 18, 0.86); border: 1px solid rgba(255, 255, 255, 0.1); box-shadow: 0 8px 28px rgba(60, 90, 255, 0.28); text-align: center; animation: rise .22s ease-out; }
++      canvas { display: block; width: 100%; height: 82px; }
++      #card.text canvas { display: none; }
++      #label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: .85; }
++      #card.text #label { padding: 8px 0; }
++      @keyframes rise { from { transform: translateY(16px); opacity: 0; } }
++    </style>
++  </head>
++  <body>
++    <div id="card"><canvas id="wave"></canvas><div id="label">Starting microphone…</div></div>
++    <script src="wave.js"></script>
++    <script src="voice.js"></script>
++  </body>
++</html>
+diff --git a/packages/desktop/src/preload/voice/voice.js b/packages/desktop/src/preload/voice/voice.js
+new file mode 100644
+index 0000000..beac86d
+--- /dev/null
++++ b/packages/desktop/src/preload/voice/voice.js
+@@ -0,0 +1,84 @@
++/* Microphone capture (16 kHz mono PCM16) and the dictation overlay UI. */
++(function () {
++  const bridge = window.orbitVoice;
++  const card = document.getElementById('card');
++  const label = document.getElementById('label');
++  const wave = window.createSiriWave(document.getElementById('wave'));
++  let capture = null; // { id, stream, context, node }
++  let wanted = 0; // id of the recording that should be running
++
++  function release() {
++    if (!capture) return;
++    const { stream, context, node } = capture;
++    capture = null;
++    node.onaudioprocess = null;
++    node.disconnect();
++    stream.getTracks().forEach((t) => t.stop());
++    void context.close();
++  }
++
++  async function start(id) {
++    wanted = id;
++    release();
++    let stream = null;
++    try {
++      stream = await navigator.mediaDevices.getUserMedia({
++        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
++      });
++      // Released while the microphone was still opening.
++      if (wanted !== id) return stream.getTracks().forEach((t) => t.stop());
++      const context = new AudioContext({ sampleRate: 16000 });
++      await context.resume();
++      if (wanted !== id) {
++        stream.getTracks().forEach((t) => t.stop());
++        return void context.close();
++      }
++      const source = context.createMediaStreamSource(stream);
++      const node = context.createScriptProcessor(1024, 1, 1);
++      node.onaudioprocess = (event) => {
++        const input = event.inputBuffer.getChannelData(0);
++        const pcm = new Int16Array(input.length);
++        let sum = 0;
++        for (let i = 0; i < input.length; i++) {
++          const s = Math.max(-1, Math.min(1, input[i]));
++          pcm[i] = s * 32767;
++          sum += s * s;
++        }
++        wave.level(Math.sqrt(Math.sqrt(sum / input.length)) * 1.8);
++        bridge.audio(id, pcm.buffer);
++      };
++      source.connect(node);
++      node.connect(context.destination); // Output stays silent; this drives the node.
++      capture = { id, stream, context, node };
++      if (label.textContent === 'Starting microphone…') label.textContent = 'Listening — release to type';
++    } catch (error) {
++      if (stream) stream.getTracks().forEach((t) => t.stop());
++      const reason = error && error.name === 'NotAllowedError'
++        ? 'blocked. Allow it in Windows Settings → Privacy → Microphone'
++        : String((error && error.message) || error);
++      label.textContent = 'Microphone ' + reason;
++      bridge.error(id, reason);
++    }
++  }
++
++  bridge.on('start', start);
++  bridge.on('stop', (id) => {
++    if (wanted === id) wanted = 0;
++    if (capture && capture.id === id) release();
++    bridge.stopped(id);
++  });
++  bridge.on('level', (value) => wave.level(value));
++  bridge.on('state', ({ state, message }) => {
++    const moving = state === 'listening' || state === 'transcribing' || state === 'loading';
++    card.className = moving ? '' : 'text';
++    wave.mode(state === 'listening' ? 'listening' : 'thinking');
++    if (state === 'listening') label.textContent = message || 'Listening — release to type';
++    else if (state === 'transcribing') label.textContent = 'Transcribing…';
++    else if (state === 'loading') label.textContent = message;
++    else if (state === 'typed') label.textContent = '✓ ' + message;
++    else if (state === 'copied') label.textContent = '📋 Copied: ' + message;
++    else if (state === 'error') label.textContent = message;
++    if (moving) wave.start();
++    else wave.stop();
++  });
++})();
+diff --git a/packages/desktop/src/preload/voice/wave.js b/packages/desktop/src/preload/voice/wave.js
+new file mode 100644
+index 0000000..5ec94e0
+--- /dev/null
++++ b/packages/desktop/src/preload/voice/wave.js
+@@ -0,0 +1,88 @@
++/* The soundwave shown while dictating. A classic script: it runs from file://. */
++(function () {
++  const LAYERS = [
++    { color: '0, 209, 255', freq: 1.6, speed: 1.0, amp: 1.0 },
++    { color: '255, 61, 172', freq: 2.1, speed: -1.35, amp: 0.82 },
++    { color: '122, 92, 255', freq: 2.7, speed: 1.7, amp: 0.68 },
++    { color: '64, 255, 176', freq: 1.2, speed: -0.8, amp: 0.55 },
++  ];
++
++  window.createSiriWave = function createSiriWave(canvas) {
++    const ctx = canvas.getContext('2d');
++    let target = 0;
++    let shown = 0;
++    let phase = 0;
++    let frame = 0;
++    let last = 0;
++    let mode = 'listening';
++
++    function draw(now) {
++      const dt = Math.min(0.05, (now - (last || now)) / 1000);
++      last = now;
++      const ratio = window.devicePixelRatio || 1;
++      const w = canvas.clientWidth;
++      const h = canvas.clientHeight;
++      if (canvas.width !== Math.round(w * ratio) || canvas.height !== Math.round(h * ratio)) {
++        canvas.width = Math.round(w * ratio);
++        canvas.height = Math.round(h * ratio);
++      }
++      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
++      ctx.clearRect(0, 0, w, h);
++
++      // Fast attack, slow release, so syllables read as pulses.
++      const wanted = mode === 'listening' ? 0.12 + target * 0.88 : 0.16 + 0.06 * Math.sin(now / 220);
++      shown += (wanted - shown) * (wanted > shown ? 0.35 : 0.1);
++      phase += dt * (mode === 'listening' ? 7 + shown * 6 : 4);
++
++      ctx.globalCompositeOperation = 'lighter';
++      for (const layer of LAYERS) {
++        ctx.beginPath();
++        const points = [];
++        for (let px = 0; px <= w; px += 3) {
++          const x = (px / w) * 4 - 2; // -2..2
++          const envelope = Math.pow(4 / (4 + Math.pow(x * 1.9, 4)), 2);
++          const y =
++            Math.sin(x * layer.freq * Math.PI - phase * layer.speed + layer.freq * 2.3) *
++            envelope * shown * layer.amp * (h * 0.6) * (0.75 + 0.25 * Math.sin(phase * 0.37 * layer.freq));
++          points.push([px, y]);
++        }
++        ctx.moveTo(0, h / 2);
++        for (const [px, y] of points) ctx.lineTo(px, h / 2 - y);
++        for (let i = points.length - 1; i >= 0; i--) ctx.lineTo(points[i][0], h / 2 + points[i][1]);
++        ctx.closePath();
++        ctx.fillStyle = `rgba(${layer.color}, 0.32)`;
++        ctx.shadowColor = `rgba(${layer.color}, 0.9)`;
++        ctx.shadowBlur = 14;
++        ctx.fill();
++      }
++      ctx.shadowBlur = 0;
++      const line = ctx.createLinearGradient(0, 0, w, 0);
++      line.addColorStop(0, 'rgba(255,255,255,0)');
++      line.addColorStop(0.5, 'rgba(255,255,255,0.85)');
++      line.addColorStop(1, 'rgba(255,255,255,0)');
++      ctx.fillStyle = line;
++      ctx.fillRect(0, h / 2 - 0.75, w, 1.5);
++      ctx.globalCompositeOperation = 'source-over';
++      frame = requestAnimationFrame(draw);
++    }
++
++    return {
++      start() {
++        if (!frame) {
++          last = 0;
++          frame = requestAnimationFrame(draw);
++        }
++      },
++      stop() {
++        cancelAnimationFrame(frame);
++        frame = 0;
++      },
++      level(value) {
++        target = Math.max(0, Math.min(1, value));
++      },
++      mode(value) {
++        mode = value;
++      },
++    };
++  };
++})();
+diff --git a/packages/desktop/test/cursor-motion.test.mjs b/packages/desktop/test/cursor-motion.test.mjs
+new file mode 100644
+index 0000000..2c46014
+--- /dev/null
++++ b/packages/desktop/test/cursor-motion.test.mjs
+@@ -0,0 +1,59 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { CursorMotion } from '../dist/main/cursor-motion.js';
++
++/** Replay a steady sweep with jittery sample arrival; return every drawn step. */
++function sweep() {
++  let seed = 7;
++  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
++  const samples = [];
++  for (let t = 1000; t < 4000; ) samples.push((t += Math.round(40 + rnd() * 70)));
++  const motion = new CursorMotion();
++  const steps = [];
++  let drawn = null;
++  let i = 0;
++  for (let now = 1000; now <= samples.at(-1); now += 1) {
++    if (samples[i] === now) {
++      motion.aim({ x: now * 0.6, y: 0 }, now, drawn);
++      i += 1;
++    }
++    if (now % 16 !== 0) continue;
++    const p = motion.step(now);
++    if (!p) continue;
++    if (drawn) steps.push(p.x - drawn.x);
++    drawn = p;
++  }
++  return steps;
++}
++
++test('a steady hand sweep never teleports the cursor', () => {
++  const steps = sweep();
++  // 600 px/s is ~10 px per tick. The old interpolator stepped 64 px.
++  assert.ok(Math.max(...steps) < 30, `largest step ${Math.max(...steps)}`);
++  assert.ok(Math.min(...steps) >= -0.001, 'never moves backwards');
++});
++
++test('a sample arriving after the segment finished continues from the drawn point', () => {
++  const m = new CursorMotion();
++  m.aim({ x: 0, y: 0 }, 1000);
++  m.step(1200);
++  m.aim({ x: 100, y: 0 }, 1200);
++  assert.equal(m.step(1200).x, 0);
++});
++
++test('a reappearing hand glides from where the real cursor is', () => {
++  const m = new CursorMotion();
++  m.aim({ x: 0, y: 0 }, 1000);
++  m.step(1200);
++  m.aim({ x: 500, y: 0 }, 5000, { x: 300, y: 0 });
++  assert.equal(m.step(5000).x, 300);
++});
++
++test('stop forgets the old position', () => {
++  const m = new CursorMotion();
++  m.aim({ x: 0, y: 0 }, 1000);
++  m.stop();
++  assert.equal(m.step(1010), null);
++  m.aim({ x: 50, y: 0 }, 1020, { x: 40, y: 0 });
++  assert.equal(m.step(1020).x, 40);
++});
+diff --git a/packages/desktop/test/speech.test.mjs b/packages/desktop/test/speech.test.mjs
+new file mode 100644
+index 0000000..a58c2ac
+--- /dev/null
++++ b/packages/desktop/test/speech.test.mjs
+@@ -0,0 +1,83 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { cleanTranscript, isSilent, level, pcm16ToFloat32 } from '../dist/main/speech/audio.js';
++import { SpeechEngine } from '../dist/main/speech/engine.js';
++
++/** `seconds` of a 220 Hz tone as 16 kHz PCM16. */
++const tone = (seconds, amplitude = 0.3) => {
++  const out = Buffer.alloc(Math.round(16000 * seconds) * 2);
++  for (let i = 0; i < out.length / 2; i += 1) {
++    out.writeInt16LE(Math.round(Math.sin((i * 2 * Math.PI * 220) / 16000) * amplitude * 32767), i * 2);
++  }
++  return out;
++};
++
++function setup({ onStart = () => {} } = {}) {
++  const log = [];
++  const heard = [];
++  let done;
++  const result = new Promise((resolve) => (done = resolve));
++  const engine = new SpeechEngine(
++    { start: (id) => (log.push(['start', id]), onStart(engine, id)), stop: async (id) => void log.push(['stop', id]) },
++    { transcribe: async (_id, audio) => (heard.push(audio.length), { text: 'hello' }) },
++    1,
++  );
++  engine.onResult = done;
++  return { engine, log, heard, result };
++}
++
++test('the laptop microphone is recorded and transcribed', async () => {
++  const t = setup();
++  t.engine.handle({ t: 'dictation.record', id: 1, source: 'laptop' });
++  t.engine.audio(1, tone(1));
++  t.engine.handle({ t: 'dictation.finish', id: 1 });
++  t.engine.audio(1, tone(0.1)); // the tail still counts
++  assert.deepEqual(await t.result, { id: 1, text: 'hello' });
++  assert.deepEqual(t.heard, [17600]);
++  assert.deepEqual(t.log, [['start', 1], ['stop', 1]]);
++});
++
++test('iPad chunks arrive as base64 and never open the laptop microphone', async () => {
++  const t = setup();
++  const levels = [];
++  t.engine.onLevel = (v) => levels.push(v);
++  t.engine.handle({ t: 'dictation.record', id: 2, source: 'tablet' });
++  t.engine.handle({ t: 'dictation.chunk', id: 2, data: tone(0.5).toString('base64') });
++  t.engine.handle({ t: 'dictation.finish', id: 2 });
++  assert.equal((await t.result).text, 'hello');
++  assert.deepEqual(t.log, []);
++  assert.ok(levels[0] > 0.3);
++});
++
++test('a blocked microphone is reported, not swallowed', async () => {
++  const t = setup({ onStart: (engine, id) => engine.microphoneError(id, 'blocked') });
++  t.engine.handle({ t: 'dictation.record', id: 3, source: 'laptop' });
++  t.engine.handle({ t: 'dictation.finish', id: 3 });
++  assert.match((await t.result).error, /Microphone unavailable: blocked/);
++});
++
++test('cancel closes the microphone and transcribes nothing', async () => {
++  const t = setup();
++  t.engine.handle({ t: 'dictation.record', id: 4, source: 'laptop' });
++  t.engine.handle({ t: 'dictation.cancel', id: 4 });
++  t.engine.handle({ t: 'dictation.finish', id: 4 });
++  assert.match((await t.result).error, /Nothing was recorded/);
++  assert.deepEqual(t.heard, []);
++});
++
++test('a tap too short to hold a word gives no text', async () => {
++  const t = setup();
++  t.engine.handle({ t: 'dictation.record', id: 5, source: 'tablet' });
++  t.engine.handle({ t: 'dictation.chunk', id: 5, data: tone(0.1).toString('base64') });
++  t.engine.handle({ t: 'dictation.finish', id: 5 });
++  assert.deepEqual(await t.result, { id: 5, text: '' });
++});
++
++test('silence is detected and non-speech tags are removed', () => {
++  assert.equal(isSilent(new Float32Array(16000)), true);
++  assert.equal(isSilent(pcm16ToFloat32(tone(1))), false);
++  assert.equal(level(Buffer.alloc(320)), 0);
++  assert.equal(cleanTranscript(' [BLANK_AUDIO] '), '');
++  assert.equal(cleanTranscript('Hello (music) there *cough*'), 'Hello there');
++  assert.equal(cleanTranscript('Call me (tomorrow)'), 'Call me (tomorrow)');
++});
+diff --git a/packages/desktop/test/touch-dictation.test.mjs b/packages/desktop/test/touch-dictation.test.mjs
+index 2a90847..cc82a8b 100644
+--- a/packages/desktop/test/touch-dictation.test.mjs
++++ b/packages/desktop/test/touch-dictation.test.mjs
+@@ -37,10 +37,16 @@ function setup({ textField = true, touchControl = true } = {}) {
+     status: null,
+   });
+   const settings = { prefs: { systemPointer: true, touchControl, gestureArmedByDefault: false, allowList: {} } };
+-  registerIpc({ client, settings, gestures, systemPointer: pointer, getWindow: () => null, desktopCapturer: {} });
++  let answer = () => {};
++  const speech = {
++    handle: (msg) => (commands.push(msg), true),
++    onResult: (listener) => (answer = listener),
++    show: () => {},
++  };
++  registerIpc({ client, settings, gestures, speech, systemPointer: pointer, getWindow: () => null, desktopCapturer: {} });
+   client.emit('session', client.session);
+   calls.length = 0;
+-  return { calls, sent, commands, client, gestures };
++  return { calls, sent, commands, client, gestures, answer: (r) => answer(r) };
+ }
+ 
+ const names = (calls) => calls.map((c) => c[0]);
+@@ -116,7 +122,7 @@ test('cup on the laptop records, types into the focused field, never sends Ctrl+
+   assert.deepEqual(t.commands.map((c) => c.t), ['dictation.record']);
+   event('dictation.stop');
+   assert.deepEqual(t.commands.map((c) => c.t), ['dictation.record', 'dictation.finish']);
+-  event('dictation.result', { id: t.commands[0].id, text: ' hello world ' });
++  t.answer({ id: t.commands[0].id, text: ' hello world ' });
+   await tick();
+   assert.deepEqual(t.calls.filter((c) => c[0] === 'typeText'), [['typeText', 'hello world']]);
+ });
+@@ -130,7 +136,7 @@ test('iPad hold-to-talk is forwarded, and copied when no field has focus', async
+   t.gestures.emit('event', { type: 'gesture', kind: 'dictation.stop', detail: {} });
+   t.client.emit('dictationAudio', 'stop');
+   assert.deepEqual(t.commands.map((c) => c.t), ['dictation.record', 'dictation.chunk', 'dictation.finish']);
+-  t.gestures.emit('event', { type: 'gesture', kind: 'dictation.result', detail: { id: t.commands[0].id, text: 'note' } });
++  t.answer({ id: t.commands[0].id, text: 'note' });
+   await tick();
+   assert.equal(clipboard.text, 'note');
+   const states = t.sent.filter((m) => m.t === 'desktop.dictation').map((m) => m.status.state);
+diff --git a/packages/receiver/src/App.tsx b/packages/receiver/src/App.tsx
+index 2e9e6c2..af8fb74 100644
+--- a/packages/receiver/src/App.tsx
++++ b/packages/receiver/src/App.tsx
+@@ -7,6 +7,7 @@ import { PairingScreen } from './components/PairingScreen.js';
+ import { StandbyScreen } from './components/StandbyScreen.js';
+ import { Workspace, type LiveOverlays } from './components/Workspace.js';
+ import { TouchControl, TalkButton } from './components/TouchControl.js';
++import { VoiceWave } from './components/VoiceWave.js';
+ import { useTalk } from './lib/useTalk.js';
+ import { unlockAudio } from './lib/talk.js';
+ import type { RemoteTouch } from './lib/useWindowTouch.js';
+@@ -663,6 +664,7 @@ export function App() {
+           </>
+         )}
+       </div>
++      <VoiceWave state={talk.status.state} level={talk.level} />
+     </>
+   );
+ }
+diff --git a/packages/receiver/src/components/VoiceWave.tsx b/packages/receiver/src/components/VoiceWave.tsx
+new file mode 100644
+index 0000000..7ea7fa6
+--- /dev/null
++++ b/packages/receiver/src/components/VoiceWave.tsx
+@@ -0,0 +1,30 @@
++import type { DictationStatus } from '@orbit/shared';
++
++const LAYERS = [
++  { color: '#00d1ff', period: 1.1, scale: 1 },
++  { color: '#ff3dac', period: 1.6, scale: 0.8 },
++  { color: '#7a5cff', period: 0.9, scale: 0.65 },
++];
++
++/** The soundwave shown while dictating. `level` is the microphone loudness, 0..1. */
++export function VoiceWave({ state, level }: { state: DictationStatus['state']; level: number }) {
++  if (state !== 'listening' && state !== 'transcribing') return null;
++  const height = state === 'listening' ? 0.3 + level * 0.7 : 0.25;
++  return (
++    <div className="voice-wave" role="status" aria-label={state === 'listening' ? 'Listening' : 'Transcribing'}>
++      <svg viewBox="0 0 200 60" preserveAspectRatio="none" aria-hidden="true">
++        {LAYERS.map((layer) => (
++          <g key={layer.color} style={{ transform: `scaleY(${height * layer.scale})` }}>
++            {/* Two periods wide, so sliding by one loops seamlessly. */}
++            <path
++              fill={layer.color}
++              d="M0 30 Q25 0 50 30 T100 30 T150 30 T200 30 T250 30 T300 30 Q275 60 250 30 T200 30 T150 30 T100 30 T50 30 T0 30Z"
++              style={{ animationDuration: `${layer.period}s` }}
++            />
++          </g>
++        ))}
++      </svg>
++      <span>{state === 'listening' ? 'Listening…' : 'Transcribing…'}</span>
++    </div>
++  );
++}
+diff --git a/packages/receiver/src/lib/useTalk.ts b/packages/receiver/src/lib/useTalk.ts
+index 16ae42d..6bf2ad8 100644
+--- a/packages/receiver/src/lib/useTalk.ts
++++ b/packages/receiver/src/lib/useTalk.ts
+@@ -12,6 +12,7 @@ export function useTalk(send: (msg: ClientMessage) => boolean, panelId: () => st
+   // Messages of one recording must not overtake the previous one's `stop`.
+   const previous = useRef<Promise<unknown>>(Promise.resolve());
+   const clear = useRef<ReturnType<typeof setTimeout> | null>(null);
++  const [level, setLevel] = useState(0);
+ 
+   const show = useCallback((next: DictationStatus) => {
+     if (clear.current) clearTimeout(clear.current);
+@@ -23,11 +24,13 @@ export function useTalk(send: (msg: ClientMessage) => boolean, panelId: () => st
+ 
+   const begin = useCallback(() => {
+     if (job.current) return;
++    setLevel(0);
+     show({ state: 'listening' });
+     const recording = previous.current.then(() => {
+       const target = panelId();
+       send({ t: 'receiver.dictation', phase: 'start', ...(target ? { panelId: target } : {}), at: Date.now() });
+       return record((data) => {
++        setLevel(loudness(data));
+         send({ t: 'receiver.dictation', phase: 'chunk', data, at: Date.now() });
+       }).catch((err: unknown) => {
+         send({ t: 'receiver.dictation', phase: 'cancel', at: Date.now() });
+@@ -49,5 +52,16 @@ export function useTalk(send: (msg: ClientMessage) => boolean, panelId: () => st
+     });
+   }, [send]);
+ 
+-  return { status, begin, end, report: show };
++  return { status, level, begin, end, report: show };
++}
++
++/** Loudness 0..1 of one base64 PCM16 chunk, for the soundwave. */
++function loudness(data: string): number {
++  const bytes = atob(data);
++  let sum = 0;
++  for (let i = 0; i + 1 < bytes.length; i += 2) {
++    const value = (((bytes.charCodeAt(i) | (bytes.charCodeAt(i + 1) << 8)) << 16) >> 16) / 32768;
++    sum += value * value;
++  }
++  return bytes.length < 2 ? 0 : Math.min(1, Math.sqrt(Math.sqrt(sum / (bytes.length / 2))) * 1.8);
+ }
+diff --git a/packages/receiver/src/styles.css b/packages/receiver/src/styles.css
+index f9a17b5..f720e48 100644
+--- a/packages/receiver/src/styles.css
++++ b/packages/receiver/src/styles.css
+@@ -1310,3 +1310,25 @@ button {
+ @media (max-height: 520px) { .control-pad span { display: none; } }
+ /* Keep the standby hint clear of the quick bar on narrow screens. */
+ @media (max-width: 1000px) { .standby-foot { margin-bottom: 64px; } }
++
++/* Dictation soundwave */
++.voice-wave {
++  position: fixed;
++  left: 50%;
++  bottom: calc(96px + env(safe-area-inset-bottom));
++  z-index: 60;
++  width: min(440px, 86vw);
++  padding: 10px 20px;
++  border-radius: 28px;
++  background: rgba(8, 9, 18, 0.88);
++  box-shadow: 0 10px 40px rgba(60, 90, 255, 0.35);
++  color: #eef2ff;
++  text-align: center;
++  font-size: 13px;
++  transform: translateX(-50%);
++  pointer-events: none;
++}
++.voice-wave svg { display: block; width: 100%; height: 70px; overflow: hidden; }
++.voice-wave g { transform-origin: 0 30px; transition: transform 120ms ease-out; mix-blend-mode: screen; opacity: 0.75; }
++.voice-wave path { animation: voice-slide linear infinite; }
++@keyframes voice-slide { to { transform: translateX(-100px); } }
+diff --git a/services/gestures/orbit_gestures/dictation.py b/services/gestures/orbit_gestures/dictation.py
+deleted file mode 100644
+index 38f2690..0000000
+--- a/services/gestures/orbit_gestures/dictation.py
++++ /dev/null
+@@ -1,188 +0,0 @@
+-"""Hold-to-talk dictation with a local Whisper model.
+-
+-No external dictation app and no cloud service. The laptop records its own
+-microphone while the cup is held; the iPad streams its microphone here. Both are
+-turned into text by the same offline model.
+-
+-Audio is held in memory only and dropped as soon as it has been transcribed.
+-"""
+-
+-from __future__ import annotations
+-
+-import asyncio
+-import importlib.util
+-import os
+-import sys
+-import threading
+-from typing import Any, Callable
+-
+-SAMPLE_RATE = 16_000
+-# 16-bit mono.
+-BYTES_PER_SECOND = SAMPLE_RATE * 2
+-MAX_BYTES = BYTES_PER_SECOND * 95
+-MIN_BYTES = BYTES_PER_SECOND // 4
+-# Keep listening this long after the release, so the last word is not clipped.
+-TAIL_SECONDS = 0.25
+-MODEL_NAME = os.environ.get("ORBIT_WHISPER_MODEL", "base.en")
+-
+-_model: Any = None
+-_model_lock = threading.Lock()
+-
+-
+-def _load_model() -> Any:
+-    global _model
+-    with _model_lock:
+-        if _model is None:
+-            from faster_whisper import WhisperModel
+-
+-            _model = WhisperModel(MODEL_NAME, device="cpu", compute_type="int8")
+-        return _model
+-
+-
+-def missing_backend(names: tuple[str, ...] = ("faster_whisper", "sounddevice")) -> str | None:
+-    """Why dictation cannot work on this interpreter, or None when it can.
+-
+-    Names the interpreter, because a machine often has several and the package
+-    is usually installed into a different one from the one running ORBIT.
+-    """
+-    missing = [name for name in names if importlib.util.find_spec(name) is None]
+-    if not missing:
+-        return None
+-    packages = " ".join(name.replace("_", "-") for name in missing)
+-    message = (
+-        f"Dictation is not installed. Run: \"{sys.executable}\" -m pip install {packages}"
+-    )
+-    if sys.version_info >= (3, 15) and "faster_whisper" in missing:
+-        # faster-whisper needs onnxruntime, which has no 3.15 wheel yet.
+-        message += " (if that fails on Python 3.15, use Python 3.12 or 3.13 and set ORBIT_PYTHON)"
+-    return message
+-
+-
+-def warm_up() -> None:
+-    """Load (and on first run download) the model without blocking anything."""
+-
+-    reason = missing_backend(("faster_whisper",))
+-    if reason is not None:
+-        print(f"[orbit-gestures] {reason}", file=sys.stderr)
+-        return
+-
+-    def run() -> None:
+-        try:
+-            _load_model()
+-            print(f"[orbit-gestures] dictation ready (whisper {MODEL_NAME})", file=sys.stderr)
+-        except Exception as exc:  # reported again on first use
+-            print(f"[orbit-gestures] dictation unavailable: {exc}", file=sys.stderr)
+-
+-    threading.Thread(target=run, name="orbit-whisper-load", daemon=True).start()
+-
+-
+-def transcribe(pcm: bytes) -> str:
+-    """Text for 16 kHz mono PCM16 audio. Silence gives an empty string."""
+-    import numpy as np
+-
+-    audio = np.frombuffer(pcm[: len(pcm) - len(pcm) % 2], dtype=np.int16).astype(np.float32) / 32768.0
+-    segments, _info = _load_model().transcribe(
+-        audio,
+-        beam_size=1,
+-        # Whisper invents words for silence; the voice filter removes it first.
+-        vad_filter=True,
+-        language="en" if MODEL_NAME.endswith(".en") else None,
+-        condition_on_previous_text=False,
+-    )
+-    return " ".join(segment.text.strip() for segment in segments).strip()
+-
+-
+-def open_microphone(on_audio: Callable[[bytes], None]) -> Any:
+-    """Start recording the default microphone; returns the running stream."""
+-    import sounddevice
+-
+-    stream = sounddevice.RawInputStream(
+-        samplerate=SAMPLE_RATE,
+-        channels=1,
+-        dtype="int16",
+-        callback=lambda data, _frames, _time, _status: on_audio(bytes(data)),
+-    )
+-    stream.start()
+-    return stream
+-
+-
+-class Recording:
+-    def __init__(self) -> None:
+-        self.data = bytearray()
+-        self.stream: Any = None
+-        self.error: str | None = None
+-
+-    def add(self, chunk: bytes) -> None:
+-        if len(self.data) < MAX_BYTES:
+-            self.data.extend(chunk)
+-
+-    def close(self) -> None:
+-        stream, self.stream = self.stream, None
+-        if stream is None:
+-            return
+-        try:
+-            stream.stop()
+-            stream.close()
+-        except Exception:
+-            pass
+-
+-
+-class Dictation:
+-    def __init__(
+-        self,
+-        microphone: Callable[[Callable[[bytes], None]], Any] = open_microphone,
+-        engine: Callable[[bytes], str] = transcribe,
+-        tail_seconds: float = TAIL_SECONDS,
+-    ) -> None:
+-        self._microphone = microphone
+-        self._engine = engine
+-        self._tail = tail_seconds
+-        self._recordings: dict[int, Recording] = {}
+-        # One transcription at a time, so results keep the order they were said.
+-        self._lock = asyncio.Lock()
+-
+-    def begin(self, ident: int, source: str) -> None:
+-        recording = Recording()
+-        self._recordings[ident] = recording
+-        if source != "laptop":
+-            return
+-        try:
+-            recording.stream = self._microphone(recording.add)
+-        except Exception as exc:
+-            recording.error = f"Microphone unavailable: {exc}"
+-
+-    def chunk(self, ident: int, data: bytes) -> None:
+-        recording = self._recordings.get(ident)
+-        if recording is not None:
+-            recording.add(data)
+-
+-    def cancel(self, ident: int) -> None:
+-        recording = self._recordings.pop(ident, None)
+-        if recording is not None:
+-            recording.close()
+-
+-    def cancel_all(self) -> None:
+-        for ident in list(self._recordings):
+-            self.cancel(ident)
+-
+-    async def finish(self, ident: int) -> dict[str, Any]:
+-        """The result detail for one recording: its text, or why there is none."""
+-        recording = self._recordings.pop(ident, None)
+-        if recording is None:
+-            return {"id": ident, "text": "", "error": "Nothing was recorded."}
+-        if recording.stream is not None:
+-            await asyncio.sleep(self._tail)
+-            recording.close()
+-        if recording.error:
+-            return {"id": ident, "text": "", "error": recording.error}
+-        if len(recording.data) < MIN_BYTES:
+-            return {"id": ident, "text": ""}
+-        try:
+-            async with self._lock:
+-                text = await asyncio.to_thread(self._engine, bytes(recording.data))
+-        except ImportError as exc:
+-            reason = missing_backend() or f"Dictation backend failed to load: {exc}"
+-            return {"id": ident, "text": "", "error": reason}
+-        except Exception as exc:
+-            return {"id": ident, "text": "", "error": f"Transcription failed: {exc}"}
+-        return {"id": ident, "text": text}
+diff --git a/services/gestures/orbit_gestures/geometry.py b/services/gestures/orbit_gestures/geometry.py
+index b4662c2..35be2f6 100644
+--- a/services/gestures/orbit_gestures/geometry.py
++++ b/services/gestures/orbit_gestures/geometry.py
+@@ -183,33 +183,6 @@ POINTER_GAIN = _env_float("ORBIT_POINTER_GAIN", 0.62)
+ # position is far steadier than a derived normal, so this can be light.
+ # Lower = more responsive, higher = steadier. Tuned down with the gain bump.
+ POINTER_SMOOTHING = 0.30
+-# Adaptive smoothing: the filter is heavier when the hand is nearly still and
+-# lighter when it is moving fast.
+-#
+-# A single alpha has to choose between two opposite problems: low enough to hide
+-# landmark jitter while aiming at something small, high enough not to feel like the
+-# cursor is dragging behind the hand. Those are not the same requirement, and the
+-# hand itself says which one is in play - it is still when it aims and fast when it
+-# travels. Speed therefore picks the alpha.
+-# Raised 0.38 → 0.55: at 0.38 the first frames of a movement only moved the
+-# cursor about a third of the way to the hand, which reads as input lag on every
+-# gesture that starts from rest. 0.55 keeps the jitter-damping while letting the
+-# cursor leave with the hand.
+-#
+-# The fast end was 0.95 (almost no filtering), then 0.78. Reported after that:
+-# "it should flow like liquid as opposed to teleporting in a very fast pace",
+-# and then "still reduce the sensitivity and speed". 0.72 keeps a travelling
+-# hand closely followed but takes the last quarter of the gap over several
+-# frames, so a quick sweep glides in rather than snapping; 0.45 at rest gives
+-# the cursor a calm anchor when aiming at small targets.
+-POINTER_SMOOTHING_SLOW = 0.45
+-POINTER_SMOOTHING_FAST = 0.72
+-# Speed is measured in screen-fractions per 33 ms frame. Below SLOW_SPEED the
+-# filter is at its heaviest; above FAST_SPEED it is nearly off.
+-# Lowered 0.003 → 0.0015 so an ordinary aiming movement is already treated as
+-# fast instead of sitting in the heavily-smoothed band.
+-POINTER_SLOW_SPEED = 0.0015
+-POINTER_FAST_SPEED = 0.040
+ 
+ # A cursor jump larger than this between frames (in screen fraction) is treated
+ # as a landmark glitch rather than real movement. Raised so fast intentional
+@@ -2498,8 +2471,20 @@ def pick_hand_index(
+     )[0]
+ 
+ 
++# One-Euro cursor filter. A resting hand is filtered at MIN_CUTOFF (steady), and
++# every screen-width per second of speed adds BETA hertz (responsive).
++POINTER_MIN_CUTOFF_HZ = 0.5
++POINTER_SPEED_BETA = 7.0
++POINTER_VELOCITY_CUTOFF_HZ = 0.5
++
++
++def _low_pass_factor(cutoff_hz: float, dt: float) -> float:
++    """How far a first-order low-pass moves towards its input in `dt` seconds."""
++    return 1.0 - 1.0 / (1.0 + 2.0 * 3.141592653589793 * cutoff_hz * dt)
++
++
+ class PointerSmoother:
+-    """Exponential smoothing for the cursor, with a hold on bad frames.
++    """Speed-adaptive (One-Euro) smoothing for the cursor, with a hold on bad frames.
+ 
+     Landmark position jitters, and a frame can arrive with incomplete landmarks.
+     Rather than freezing the cursor or letting it snap, a rejected frame keeps
+@@ -2520,24 +2505,30 @@ class PointerSmoother:
+         alpha: float | None = None,
+         max_jump: float = POINTER_MAX_JUMP,
+         max_gap_ms: int = 250,
+-        alpha_slow: float = POINTER_SMOOTHING_SLOW,
+-        alpha_fast: float = POINTER_SMOOTHING_FAST,
+     ) -> None:
+         # An explicit `alpha` means "smooth exactly this much", which is what the
+         # tests and any deliberate override want. With no alpha the filter adapts
+         # to the hand's own speed: heavy while aiming, light while travelling.
+         self.adaptive = alpha is None
+         self.alpha = POINTER_SMOOTHING if alpha is None else max(0.05, min(1.0, alpha))
+-        self.alpha_slow = max(0.05, min(1.0, min(alpha_slow, alpha_fast)))
+-        self.alpha_fast = max(self.alpha_slow, min(1.0, max(alpha_slow, alpha_fast)))
+         self.max_jump = max_jump
+         self.max_gap_ms = max_gap_ms
+         self.value: tuple[float, float] | None = None
+         self._last_ms: int | None = None
++        self._seen_ms: int | None = None
++        # The previous raw sample and its low-passed velocity (screen/s), for the
++        # adaptive filter; and a far-away sample waiting to be confirmed.
++        self._raw: tuple[float, float] | None = None
++        self._velocity = (0.0, 0.0)
++        self._suspect: tuple[float, float] | None = None
+ 
+     def reset(self) -> None:
+         self.value = None
+         self._last_ms = None
++        self._seen_ms = None
++        self._raw = None
++        self._velocity = (0.0, 0.0)
++        self._suspect = None
+ 
+     def update(
+         self,
+@@ -2549,9 +2540,7 @@ class PointerSmoother:
+             return self.value
+ 
+         if self.value is None:
+-            self.value = target
+-            self._last_ms = now_ms
+-            return self.value
++            return self._snap(target, now_ms)
+ 
+         ax, ay = self.value
+         bx, by = target
+@@ -2559,52 +2548,62 @@ class PointerSmoother:
+         # A long gap means tracking was lost and the hand has genuinely moved.
+         # Snap to the new position: the jump guard below is for glitches between
+         # consecutive frames, not for a hand that reappeared somewhere else.
+-        gap = None if now_ms is None or self._last_ms is None else now_ms - self._last_ms
++        gap = None if now_ms is None or self._seen_ms is None else now_ms - self._seen_ms
++        self._seen_ms = now_ms
+         if gap is not None and gap > self.max_gap_ms:
+-            self.value = target
+-            self._last_ms = now_ms
+-            return self.value
+-
+-        # Reject a physically impossible jump. A hand cannot cross a third of the
+-        # screen between two frames; a landmark glitch can.
+-        #
+-        # The allowance scales with the real gap between samples, because the
+-        # stream is the landmarker's rate and that is 10-27 Hz, not 30: at 10 Hz
+-        # a deliberate sweep covers half a screen between samples and was being
+-        # discarded, which froze the cursor mid-sweep. The absolute ceiling is
+-        # what still catches a teleport, which is a jump of more than a screen in
+-        # one sample whatever the gap was.
+-        travel = ((bx - ax) ** 2 + (by - ay) ** 2) ** 0.5
++            return self._snap(target, now_ms)
++
++        # A sample that jumps further than a hand moves between two frames is
++        # held back until the next one agrees with it. One bad frame (a second
++        # "hand", a mislabelled one) is then invisible, while a real fast move
++        # costs a single frame.
++        px, py = self._raw if self._raw is not None else self.value
++        travel = ((bx - px) ** 2 + (by - py) ** 2) ** 0.5
+         allowance = self.max_jump
+         if gap is not None:
+             allowance = self.max_jump * min(max(gap, 1.0) / POINTER_JUMP_REFERENCE_MS, POINTER_JUMP_GAP_SCALE)
+-        if travel > allowance or travel > POINTER_MAX_JUMP_ABSOLUTE:
+-            return self.value
+-
+-        # How fast the hand is going, in screen-fractions per 33 ms frame, so the
+-        # choice does not depend on the frame rate.
+-        per_frame = travel if gap is None else travel * (1000.0 / 30.0) / max(gap, 1.0)
+-        alpha = self.alpha
++        allowance = min(allowance, POINTER_MAX_JUMP_ABSOLUTE)
++        if travel > allowance:
++            suspect = self._suspect
++            confirmed = suspect is not None and (
++                ((bx - suspect[0]) ** 2 + (by - suspect[1]) ** 2) ** 0.5 <= self.max_jump * 0.5
++            )
++            if not confirmed:
++                self._suspect = target
++                # `_seen_ms` has still advanced: otherwise a run of rejected
++                # frames looked like a long gap and snapped to the glitch anyway.
++                return self.value
++        self._suspect = None
++
++        # Ease over the whole time since the cursor last moved.
++        elapsed = None if now_ms is None or self._last_ms is None else now_ms - self._last_ms
++        dt = 1.0 / 30.0 if elapsed is None else max(elapsed, 1) / 1000.0
+         if self.adaptive:
+-            span = max(POINTER_FAST_SPEED - POINTER_SLOW_SPEED, 1e-6)
+-            t = (per_frame - POINTER_SLOW_SPEED) / span
+-            t = max(0.0, min(1.0, t))
+-            # A slight curve rather than a straight line: the middle of the range
+-            # should already feel responsive, leaving the heavy end for genuinely
+-            # still hands.
+-            alpha = self.alpha_slow + (self.alpha_fast - self.alpha_slow) * (t ** 0.7)
+-
+-        # Time-based easing: the same feel regardless of frame rate.
+-        if gap is None:
+-            factor = alpha
++            # One-Euro filter: the cutoff rises with the hand's own velocity.
++            # The velocity is taken between raw samples and low-passed, so jitter
++            # (which alternates in sign) averages out instead of reading as speed.
++            blend = _low_pass_factor(POINTER_VELOCITY_CUTOFF_HZ, dt)
++            vx, vy = self._velocity
++            vx += ((bx - px) / dt - vx) * blend
++            vy += ((by - py) / dt - vy) * blend
++            self._velocity = (vx, vy)
++            cutoff = POINTER_MIN_CUTOFF_HZ + POINTER_SPEED_BETA * (vx * vx + vy * vy) ** 0.5
++            factor = _low_pass_factor(cutoff, dt)
+         else:
+             # alpha is defined for a 30 fps frame; scale it by elapsed time.
+-            factor = 1.0 - (1.0 - alpha) ** (max(gap, 1) / (1000.0 / 30.0))
++            factor = 1.0 - (1.0 - self.alpha) ** (dt * 30.0)
+ 
++        self._raw = target
+         self.value = (ax + (bx - ax) * factor, ay + (by - ay) * factor)
+         self._last_ms = now_ms
+         return self.value
+ 
++    def _snap(self, target: tuple[float, float], now_ms: int | None) -> tuple[float, float]:
++        self.reset()
++        self.value = self._raw = target
++        self._last_ms = self._seen_ms = now_ms
++        return target
++
+ 
+ def detect_pointer(
+     hand: Sequence[object] | None,
+diff --git a/services/gestures/requirements.txt b/services/gestures/requirements.txt
+index 40bb85a..510c7e9 100644
+--- a/services/gestures/requirements.txt
++++ b/services/gestures/requirements.txt
+@@ -1,5 +1,7 @@
++# Gesture tracking only. Any Python 3.10 or newer works (MediaPipe ships
++# version-independent wheels). Dictation runs inside the app and needs no Python.
+ mediapipe
+-opencv-python
+-websockets
+-faster-whisper
+-sounddevice
++websockets>=13
++# Pulled in by MediaPipe; listed because the service imports cv2 directly.
++# Do not also install `opencv-python`: the two packages overwrite each other.
++opencv-contrib-python
+diff --git a/services/gestures/serve.py b/services/gestures/serve.py
+index 26cc229..49748ee 100644
+--- a/services/gestures/serve.py
++++ b/services/gestures/serve.py
+@@ -17,7 +17,6 @@ Environment:
+ from __future__ import annotations
+ 
+ import asyncio
+-import base64
+ import json
+ import os
+ import re
+@@ -33,7 +32,7 @@ from typing import Any
+ # desktop app surfaces this text directly to the user.
+ MISSING_DEPS_HINT = (
+     "Install the gesture dependencies with:\n"
+-    "    pip install mediapipe opencv-python websockets\n"
++    "    python -m pip install -r services/gestures/requirements.txt\n"
+ )
+ 
+ try:
+@@ -90,7 +89,6 @@ except ModuleNotFoundError as exc:
+     sys.stderr.write(f"error: missing Python package '{exc.name}'.\n{MISSING_DEPS_HINT}")
+     raise SystemExit(2) from exc
+ 
+-from orbit_gestures.dictation import Dictation, warm_up  # noqa: E402
+ 
+ PORT = int(os.environ.get("ORBIT_GESTURE_PORT", "8790"))
+ CAMERA_INDEX = int(os.environ.get("ORBIT_CAMERA_INDEX", "0"))
+@@ -356,8 +354,6 @@ class GestureService:
+             GestureConfig(cooldown_ms=1500, lost_tracking_grace_ms=400)
+         )
+         self.clients: set[ServerConnection] = set()
+-        self._dictation: Dictation | None = None
+-        self._dictation_tasks: set[asyncio.Task[None]] = set()
+         # Non-blocking send path.
+         #
+         # `broadcast` used to `await ws.send(...)` inside the frame loop, so a
+@@ -547,9 +543,6 @@ class GestureService:
+             pass
+         finally:
+             self.clients.discard(ws)
+-            # Nobody is left to release the talk button: close the microphone.
+-            if not self.clients and self._dictation is not None:
+-                self._dictation.cancel_all()
+ 
+     async def on_command(self, raw: str | bytes) -> None:
+         try:
+@@ -568,48 +561,11 @@ class GestureService:
+             events = self.machine.disarm(now)
+         elif kind == "gesture.windows":
+             self.machine.set_window_count(msg.get("count"))
+-        elif isinstance(kind, str) and kind.startswith("dictation."):
+-            self._on_dictation(kind, msg)
+         elif kind == "gaze.calibrate":
+             events = self._calibrate_gaze(now, str(msg.get("target") or LAPTOP))
+         for event in events:
+             await self.broadcast(self._event_payload(event))
+ 
+-    def _on_dictation(self, kind: str, msg: dict[str, Any]) -> None:
+-        """Record, or receive, speech for the desktop's hold-to-talk."""
+-        ident = msg.get("id")
+-        if not isinstance(ident, int):
+-            return
+-        if self._dictation is None:
+-            self._dictation = Dictation()
+-        if kind == "dictation.record":
+-            self._dictation.begin(ident, str(msg.get("source") or "laptop"))
+-        elif kind == "dictation.chunk":
+-            try:
+-                self._dictation.chunk(ident, base64.b64decode(str(msg.get("data") or ""), validate=True))
+-            except ValueError:
+-                pass
+-        elif kind == "dictation.cancel":
+-            self._dictation.cancel(ident)
+-        elif kind == "dictation.finish":
+-            # Transcribing takes a second or so: never hold up the command loop.
+-            task = asyncio.create_task(self._finish_dictation(ident))
+-            self._dictation_tasks.add(task)
+-            task.add_done_callback(self._dictation_tasks.discard)
+-
+-    async def _finish_dictation(self, ident: int) -> None:
+-        detail = await self._dictation.finish(ident)
+-        await self.broadcast(
+-            {
+-                "type": "event",
+-                "kind": "dictation.result",
+-                "phase": "inactive",
+-                "message": "Dictation finished.",
+-                "at": int(time.time() * 1000),
+-                "detail": detail,
+-            }
+-        )
+-
+     def _calibrate_gaze(self, now_ms: int, target: str) -> list[GestureEvent]:
+         """Record where the head is pointing right now as one of the two screens.
+ 
+@@ -881,7 +837,13 @@ class GestureService:
+         with the last in-zone point; nothing else is, so a pinch still presses
+         where the cursor already is. See the call site for why each part matters.
+         """
+-        frozen = self.pointer if self.pointer is not None else (pointer.x, pointer.y)
++        # `self.pointer` is None for a frame after the hand was lost; the filter
++        # still knows where the cursor is, and the raw hand must not move it.
++        held = self.pointer
++        if held is None:
++            smoother = getattr(self, "smoother", None)
++            held = smoother.value if smoother is not None else None
++        frozen = held if held is not None else (pointer.x, pointer.y)
+         gated = dataclass_replace(
+             pointer,
+             x=frozen[0],
+@@ -2431,7 +2393,6 @@ def raise_process_priority() -> str:
+ async def main() -> None:
+     print(f"[orbit-gestures] scheduler: {raise_process_priority()}", file=sys.stderr)
+     service = GestureService()
+-    warm_up()
+     try:
+         async with serve(service.handler, "127.0.0.1", PORT, max_size=2 * 1024 * 1024):
+             print(f"[orbit-gestures] listening on ws://127.0.0.1:{PORT}", file=sys.stderr)
+diff --git a/services/gestures/tests/test_dictation.py b/services/gestures/tests/test_dictation.py
+deleted file mode 100644
+index 8313dc1..0000000
+--- a/services/gestures/tests/test_dictation.py
++++ /dev/null
+@@ -1,92 +0,0 @@
+-import asyncio
+-import pathlib
+-import sys
+-
+-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+-
+-from orbit_gestures.dictation import BYTES_PER_SECOND, Dictation  # noqa: E402
+-
+-
+-class Stream:
+-    closed = False
+-
+-    def stop(self):
+-        pass
+-
+-    def close(self):
+-        self.closed = True
+-
+-
+-def run(coro):
+-    return asyncio.run(coro)
+-
+-
+-def make(engine=lambda pcm: f"{len(pcm)} bytes", microphone=None):
+-    return Dictation(microphone or (lambda add: Stream()), engine, tail_seconds=0)
+-
+-
+-def test_laptop_recording_uses_the_microphone_and_closes_it():
+-    stream = Stream()
+-
+-    def microphone(add):
+-        add(b"\0" * BYTES_PER_SECOND)
+-        return stream
+-
+-    d = make(microphone=microphone)
+-
+-    async def go():
+-        d.begin(1, "laptop")
+-        return await d.finish(1)
+-
+-    assert run(go()) == {"id": 1, "text": f"{BYTES_PER_SECOND} bytes"}
+-    assert stream.closed
+-
+-
+-def test_tablet_audio_arrives_in_chunks_without_opening_the_laptop_mic():
+-    def microphone(add):
+-        raise AssertionError("laptop mic must stay closed")
+-
+-    d = make(microphone=microphone)
+-
+-    async def go():
+-        d.begin(2, "tablet")
+-        d.chunk(2, b"\0" * 8000)
+-        d.chunk(2, b"\0" * 8000)
+-        return await d.finish(2)
+-
+-    assert run(go())["text"] == "16000 bytes"
+-
+-
+-def test_a_tap_too_short_to_hold_words_is_not_transcribed():
+-    d = make(engine=lambda pcm: "hallucination")
+-
+-    async def go():
+-        d.begin(3, "tablet")
+-        d.chunk(3, b"\0" * 100)
+-        return await d.finish(3)
+-
+-    assert run(go())["text"] == ""
+-
+-
+-def test_a_missing_microphone_is_reported():
+-    def microphone(add):
+-        raise OSError("no device")
+-
+-    d = make(microphone=microphone)
+-
+-    async def go():
+-        d.begin(4, "laptop")
+-        return await d.finish(4)
+-
+-    assert "no device" in run(go())["error"]
+-
+-
+-def test_cancel_discards_the_audio():
+-    d = make()
+-
+-    async def go():
+-        d.begin(5, "tablet")
+-        d.cancel(5)
+-        return await d.finish(5)
+-
+-    assert run(go())["error"]
+diff --git a/services/gestures/tests/test_phantom_hands.py b/services/gestures/tests/test_phantom_hands.py
+index fd2e4a5..4e5c5d2 100644
+--- a/services/gestures/tests/test_phantom_hands.py
++++ b/services/gestures/tests/test_phantom_hands.py
+@@ -16,7 +16,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+ import peace_hand_model as model  # noqa: E402
+ import serve  # noqa: E402
+-from orbit_gestures.dictation import missing_backend  # noqa: E402
+ from orbit_gestures.geometry import (  # noqa: E402
+     Point,
+     balled_fist,
+@@ -236,9 +235,3 @@ def test_a_naturally_angled_right_hand_sign_is_accepted() -> None:
+         world = mirrored(model.rotate(model.build_hand(model.V), 0, yaw, 0))
+         ok, palm, _ = peace_orientation(model.project(world), world, "Right")
+         assert ok is expected, f"yaw {yaw}: palm={palm:+.2f}"
+-
+-
+-def test_a_missing_dictation_backend_names_the_interpreter() -> None:
+-    reason = missing_backend(("orbit_no_such_module",))
+-    assert reason is not None
+-    assert sys.executable in reason and "pip install" in reason
+diff --git a/services/gestures/tests/test_pointer_stability.py b/services/gestures/tests/test_pointer_stability.py
+new file mode 100644
+index 0000000..9d57eeb
+--- /dev/null
++++ b/services/gestures/tests/test_pointer_stability.py
+@@ -0,0 +1,50 @@
++"""The cursor filter: steady when still, quick when moving, deaf to one bad frame."""
++
++import random
++
++from orbit_gestures.geometry import PointerSmoother
++
++
++def test_a_resting_hand_does_not_shake_the_cursor() -> None:
++    rng = random.Random(3)
++    smoother = PointerSmoother()
++    out = []
++    for i in range(200):
++        # ~0.4% of the camera frame of landmark noise, after the 2.2x gain.
++        raw = (0.5 + rng.gauss(0, 0.008), 0.5 + rng.gauss(0, 0.008))
++        out.append(smoother.update(raw, i * 40)[0])
++    settled = out[20:]
++    worst_step = max(abs(a - b) for a, b in zip(settled, settled[1:]))
++    assert worst_step < 0.009, worst_step
++
++
++def test_a_moving_hand_is_followed_closely() -> None:
++    smoother = PointerSmoother()
++    for i in range(30):
++        x = 0.1 + i * 0.02  # 0.6 screen widths a second
++        out = smoother.update((x, 0.5), i * 33)
++    assert x - out[0] < 0.035, x - out[0]
++
++
++def test_one_stray_frame_is_invisible() -> None:
++    smoother = PointerSmoother()
++    for i in range(10):
++        smoother.update((0.2, 0.2), i * 33)
++    assert smoother.update((0.9, 0.9), 330) == (0.2, 0.2)
++    assert smoother.update((0.2, 0.2), 363) == (0.2, 0.2)
++
++
++def test_repeated_strays_never_snap_through_the_gap_rule() -> None:
++    smoother = PointerSmoother()
++    smoother.update((0.2, 0.2), 0)
++    # Far samples that disagree with each other: not a hand.
++    for i in range(1, 20):
++        far = (0.95, 0.95) if i % 2 else (0.95, 0.05)
++        assert smoother.update(far, i * 33) == (0.2, 0.2)
++
++
++def test_a_real_fast_move_is_accepted_on_the_second_frame() -> None:
++    smoother = PointerSmoother()
++    smoother.update((0.1, 0.1), 0)
++    assert smoother.update((0.8, 0.8), 33) == (0.1, 0.1)
++    assert smoother.update((0.8, 0.8), 66)[0] > 0.3
+diff --git a/tools/launch.mjs b/tools/launch.mjs
+index 75e646d..0b3ba33 100644
+--- a/tools/launch.mjs
++++ b/tools/launch.mjs
+@@ -272,7 +272,14 @@ function checkNode() {
+ }
+ 
+ function checkInstalled() {
+-  if (!existsSync(join(root, 'node_modules'))) {
++  // The voice package is checked by name: a checkout updated from an older
++  // version has `node_modules` but not this.
++  const present = () => existsSync(join(root, 'node_modules', '@huggingface', 'transformers'));
++  if (!present() && !process.argv.includes('--check')) {
++    note('  Installing project dependencies (first run only)...');
++    spawnSync('npm install', { cwd: root, stdio: 'inherit', shell: true });
++  }
++  if (!present()) {
+     fail('dependencies missing');
+     note('  Run: npm install');
+     return false;
+@@ -362,12 +369,7 @@ function findPython() {
+   ].filter(Boolean);
+ 
+   const probe = 'import mediapipe, cv2, websockets';
+-  // Among interpreters that can run the camera, prefer one that can also
+-  // dictate: the newest Python is often the one faster-whisper cannot install on.
+-  const dictationProbe =
+-    'import importlib.util as u,sys;sys.exit(0 if u.find_spec("faster_whisper") and u.find_spec("sounddevice") else 1)';
+   const tried = [];
+-  let fallback = null;
+ 
+   for (const candidate of candidates) {
+     const { command, args } = candidate;
+@@ -377,24 +379,33 @@ function findPython() {
+     tried.push(command);
+     if (result.status === 0) {
+       const version = run(command, [...args, '-c', 'import sys;print(".".join(map(str,sys.version_info[:2])))']);
+-      const found = { path: command, version: (version.stdout ?? '').trim() || '?', tried, explicit: Boolean(explicit) };
+-      if (explicit || run(command, [...args, '-c', dictationProbe], { stdio: 'ignore' }).status === 0) {
+-        return found;
+-      }
+-      fallback ??= found;
++      return { path: command, version: (version.stdout ?? '').trim() || '?', tried, explicit: Boolean(explicit) };
+     }
+   }
+-  if (fallback) return fallback;
+   return { path: null, version: null, tried, explicit: Boolean(explicit) };
+ }
+ 
++/** First run: install the camera packages into whichever Python is present. */
++function installGestureDependencies() {
++  if (process.env.ORBIT_PYTHON || process.argv.includes('--check')) return false;
++  for (const [command, ...args] of [['python'], ['py', '-3'], ['python3']]) {
++    const usable = run(command, [...args, '-c', 'import sys;sys.exit(sys.version_info < (3, 10))'], { stdio: 'ignore' });
++    if (usable.status !== 0) continue;
++    note('  Installing the camera packages (first run only)...');
++    const file = fileURLToPath(new URL('../services/gestures/requirements.txt', import.meta.url));
++    const install = spawnSync(command, [...args, '-m', 'pip', 'install', '-r', file], { stdio: 'inherit' });
++    return install.status === 0;
++  }
++  return false;
++}
++
+ function checkPython() {
+-  const found = findPython();
++  let found = findPython();
++  if (!found.path && installGestureDependencies()) found = findPython();
+   if (found.path) {
+     done(`Python ${found.version} with camera dependencies`);
+     // Pin the interpreter so the Electron app uses the same one we verified.
+     process.env.ORBIT_PYTHON = found.path;
+-    ensureDictation(found.path);
+     return true;
+   }
+ 
+@@ -416,25 +427,6 @@ function checkPython() {
+   return false;
+ }
+ 
+-/**
+- * Dictation runs a local Whisper model, so it needs no third-party app. Install
+- * its two packages the first time, so a new user has nothing to set up.
+- */
+-function ensureDictation(python) {
+-  const probe = ['-c', 'import faster_whisper, sounddevice'];
+-  const have = () => run(python, probe, { stdio: 'ignore' }).status === 0;
+-  if (!have() && !process.argv.includes('--check')) {
+-    note('  Installing offline dictation (first run only)...');
+-    spawnSync(python, ['-m', 'pip', 'install', 'faster-whisper', 'sounddevice'], { stdio: 'inherit' });
+-  }
+-  if (have()) done('Offline dictation ready (hold the cup at your mouth to talk)');
+-  else {
+-    note(`  Dictation unavailable. Run: "${python}" -m pip install faster-whisper sounddevice`);
+-    note('  If that fails on Python 3.15, install Python 3.12 or 3.13 with the packages in');
+-    note('  services/gestures/requirements.txt, and point ORBIT_PYTHON at it.');
+-  }
+-}
+-
+ // ---------------------------------------------------------------------------
+ // Build
+ // ---------------------------------------------------------------------------
+-- 
+2.39.5
+
