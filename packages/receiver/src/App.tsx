@@ -220,9 +220,9 @@ export function App() {
       if (position) sendRemotePointer('move', position.x, position.y);
       setCursor(position ? position.x : null, position?.y);
     },
-    onGaze: (looking) => {
+    onGaze: (looking, yaw) => {
       // Only a small opinion crosses the wire; the camera frames never do.
-      void link.send({ t: 'receiver.gaze', looking, at: Date.now() });
+      void link.send({ t: 'receiver.gaze', looking, yaw, at: Date.now() });
     },
     onFist: (fist) => {
       // The laptop cannot see the hand once the head has turned to this iPad, so

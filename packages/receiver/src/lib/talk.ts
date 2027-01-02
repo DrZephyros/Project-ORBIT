@@ -1,28 +1,6 @@
 /**
- * Hold-to-talk: the cup-at-mouth detector and the microphone recorder.
+ * Hold-to-talk: the hold gate and the microphone recorder. The camera gesture is in `mouth-zone.ts`.
  */
-
-interface Point {
-  x: number;
-  y: number;
-}
-
-export interface Mouth extends Point {
-  /** Face width in the same normalised units. */
-  faceWidth: number;
-}
-
-/** A curled hand right at the mouth, like holding a walkie-talkie. */
-export function isCupAtMouth(hand: Point[], mouth: Mouth | null, curl: number): boolean {
-  if (!mouth || hand.length < 21 || curl < 0.3 || mouth.faceWidth <= 0) return false;
-  // Knuckles and middle joints: the part of a cupped hand nearest the lips.
-  const nearest = Math.min(
-    ...[2, 3, 5, 6, 9, 10].map((i) => Math.hypot(hand[i]!.x - mouth.x, hand[i]!.y - mouth.y)),
-  );
-  const palm = Math.hypot(hand[5]!.x - hand[17]!.x, hand[5]!.y - hand[17]!.y);
-  // A small, distant hand that merely overlaps the face is not at the mouth.
-  return nearest <= mouth.faceWidth * 0.55 && palm >= mouth.faceWidth * 0.2;
-}
 
 export const TALK_ENTER_MS = 300;
 export const TALK_EXIT_MS = 400;

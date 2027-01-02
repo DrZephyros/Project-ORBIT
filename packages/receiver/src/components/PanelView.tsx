@@ -1,6 +1,7 @@
 import { useCallback, useRef } from 'react';
 import type { InteractionMode, Panel, PanelRect } from '@orbit/shared';
 import type { StreamSlot } from '../lib/streams.js';
+import { Arrival } from './Arrival.js';
 import { useWindowTouch, type RemoteTouch } from '../lib/useWindowTouch.js';
 
 interface Props {
@@ -153,6 +154,8 @@ export function PanelView({ panel, mode, stream, scale, onSelect, onMove, onClos
           )}
         </div>
       )}
+
+      <Arrival />
 
       <div className="panel-head">
         <span className="title">{panel.title}</span>

@@ -7,10 +7,11 @@ export const PAIRING_TTL_MS = 5 * 60 * 1000;
 export const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 export const RECEIVER_IDLE_MS = 90 * 1000;
 /**
- * Two receivers, not more. Each one is a separate capture/encode/network
- * stream, and a third screen makes every pointer frame later for all of them.
+ * One secondary device: a phone, a tablet or another laptop. Handoff and
+ * window transfer are between exactly two screens, so there is never a question
+ * of which one a head turn meant.
  */
-export const MAX_RECEIVERS = 2;
+export const MAX_RECEIVERS = 1;
 
 export interface ReceiverSlot {
   record: ReceiverRecord;
@@ -171,10 +172,12 @@ export class ManagedSession {
     const existing = this.receivers.findIndex((r) => r.record.id === record.id);
     // A brand new device beyond the two live slots is refused. A reconnect of a
     // device that is already known is not a third device.
-    if (existing < 0 && this.receivers.length >= MAX_RECEIVERS) {
+    if (existing < 0 && this.liveReceivers().length >= MAX_RECEIVERS) {
       return { ok: false, reason: 'full' };
     }
     if (existing >= 0) this.receivers.splice(existing, 1);
+    // A slot reserved for a dropped device gives way to one that is here now.
+    if (existing < 0) this.receivers = this.receivers.filter((r) => r.socketId !== '');
     this.receivers.push({ record, socketId, joinCodeUsed: code });
 
     this.phase = 'live';

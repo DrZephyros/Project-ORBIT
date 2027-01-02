@@ -76,6 +76,10 @@ export interface TabletFistDecision {
   grabHeld: boolean;
   /** The iPad saw the hand closed at least once during this carry. */
   sawFist: boolean;
+  /** The laptop has already let go and is waiting for the second device. */
+  awaiting?: boolean;
+  /** The second device says, right now, that the user is looking at it. */
+  looking?: boolean;
 }
 
 /**
@@ -93,5 +97,9 @@ export interface TabletFistDecision {
  * laptop ends the carry itself when it sees the user stay or the hand open.
  */
 export function tabletFistCompletesHandoff(decision: TabletFistDecision): boolean {
-  return decision.grabHeld && decision.sawFist;
+  if (!decision.grabHeld) return false;
+  // A quick hand can open before the second camera ever saw it closed. Once the
+  // laptop has let go and is waiting, an open hand in front of the screen being
+  // looked at is the set-down.
+  return decision.sawFist || (decision.awaiting === true && decision.looking === true);
 }

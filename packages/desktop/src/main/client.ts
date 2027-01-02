@@ -35,7 +35,7 @@ export interface ClientEvents {
   modeSet: (mode: 'arrange' | 'interact') => void;
   approval: (approvalId: string, accept: boolean) => void;
   /** The iPad's on-device face tracker says whether the user is looking at it. */
-  tabletGaze: (looking: boolean | null, at: number) => void;
+  tabletGaze: (looking: boolean | null, at: number, yaw: number | null) => void;
   /**
    * The iPad's on-device hand tracker: is the hand in front of it a fist?
    *
@@ -245,7 +245,7 @@ export class OrbitClient extends EventEmitter {
         this.emit('approval', msg.approvalId, msg.accept);
         return;
       case 'server.gaze.tablet':
-        this.emit('tabletGaze', msg.looking, msg.at);
+        this.emit('tabletGaze', msg.looking, msg.at, msg.yaw ?? null);
         return;
       case 'server.fist.tablet':
         this.emit('tabletFist', msg.fist, msg.at);

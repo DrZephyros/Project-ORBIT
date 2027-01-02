@@ -3,7 +3,12 @@ export type GazeTarget = 'laptop' | 'tablet';
 export interface TabletGazeReading {
   looking: boolean | null;
   fresh: boolean;
+  /** Head turn away from the second device's camera, degrees. */
+  yaw?: number | null;
 }
+
+/** One camera must be faced this much more squarely than the other to take over. */
+export const YAW_ADVANTAGE_DEG = 8;
 
 /** Pointer frames stop counting as a live opinion after this long. */
 export const POINTER_OPINION_TTL_MS = 1000;
@@ -38,25 +43,29 @@ export function laptopOpinionNow(
 /**
  * Decide which screen a pointer or gesture belongs to.
  *
- * The laptop's own router is the authority whenever it has an opinion. Its
- * webcam is the camera the user is actually facing while they work on the
- * laptop, and it measures the head on every frame. The iPad sits on a stand and
- * its camera often sees a face for the whole session, so letting its opinion win
- * made it answer for the laptop: the moment it said "looking at the tablet"
- * every pointer frame was routed away, the OS cursor froze in bursts and window
- * drags broke up. That is exactly the regression this ordering fixes.
+ * When both cameras can see the face and the second device says it is being
+ * looked at, the two head angles are compared: the screen faced more squarely
+ * wins, and a near tie keeps whoever already has control, so it cannot flicker.
  *
- * The iPad is a witness, not a second authority. It is consulted only while the
- * laptop has no opinion at all - which is the hand-off case, because the moment
- * the user turns to the iPad the laptop camera is pointing at the side of their
- * head and its router reports nothing.
+ * Without both angles, the laptop's own router is the authority whenever it has
+ * an opinion, and the second device is a witness consulted only when the laptop
+ * has none (the user turned so far that it lost the face).
  */
 export function arbitrateGaze(
   local: GazeTarget | null,
   tablet: TabletGazeReading,
   fallback: GazeTarget | null,
+  localYaw: number | null = null,
 ): GazeTarget {
-  if (local !== null) return local;
+  if (local !== null) {
+    if (tablet.fresh && tablet.looking === true && localYaw !== null && typeof tablet.yaw === 'number') {
+      const advantage = Math.abs(localYaw) - Math.abs(tablet.yaw);
+      if (advantage >= YAW_ADVANTAGE_DEG) return 'tablet';
+      if (advantage <= -YAW_ADVANTAGE_DEG) return 'laptop';
+      return fallback ?? local;
+    }
+    return local;
+  }
   if (tablet.fresh && tablet.looking !== null) return tablet.looking ? 'tablet' : 'laptop';
   return fallback ?? 'laptop';
 }

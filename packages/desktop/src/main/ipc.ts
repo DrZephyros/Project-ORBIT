@@ -527,7 +527,9 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
    * The iPad's own face tracker. A `null` / stale reading means "no opinion";
    * the laptop's gaze router stays authoritative in that case.
    */
-  let tabletGaze: { looking: boolean | null; at: number } = { looking: null, at: 0 };
+  let tabletGaze: { looking: boolean | null; at: number; yaw?: number | null } = { looking: null, at: 0 };
+  /** The laptop's own head angle from the latest pointer frame, if it has a face. */
+  let laptopYaw: number | null = null;
   /**
    * When `tabletGaze.looking` last changed.
    *
@@ -571,9 +573,10 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
    */
   const receiverConnected = (): boolean => (client.session?.receivers?.length ?? 0) > 0;
 
-  const tabletReading = (): { looking: boolean | null; fresh: boolean } => ({
+  const tabletReading = (): { looking: boolean | null; fresh: boolean; yaw: number | null } => ({
     looking: tabletGaze.looking,
     fresh: tabletGazeFresh(),
+    yaw: tabletGaze.yaw ?? null,
   });
 
   /**
@@ -591,14 +594,14 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
 
   const currentOwner = (): 'laptop' | 'tablet' => {
     if (!receiverConnected()) return 'laptop';
-    return arbitrateGaze(freshLaptopOpinion(), tabletReading(), lastPointer.gaze);
+    return arbitrateGaze(freshLaptopOpinion(), tabletReading(), lastPointer.gaze, laptopYaw);
   };
 
   /** Decide which screen a gesture belongs to. */
   const resolveGaze = (detailGaze: unknown): 'laptop' | 'tablet' => {
     const local: 'laptop' | 'tablet' | null =
       detailGaze === 'tablet' || detailGaze === 'laptop' ? detailGaze : null;
-    const decided = arbitrateGaze(local, tabletReading(), lastPointer.gaze);
+    const decided = arbitrateGaze(local, tabletReading(), lastPointer.gaze, laptopYaw);
     return decided === 'tablet' && !receiverConnected() ? 'laptop' : decided;
   };
 
@@ -2050,12 +2053,12 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     emit(EV.status, status());
   });
 
-  client.on('tabletGaze', (looking: boolean | null) => {
+  client.on('tabletGaze', (looking: boolean | null, _at?: number, yaw?: number | null) => {
     // Timestamp on receipt, not from the iPad's clock: a tablet whose clock is
     // minutes ahead would otherwise look "fresh" forever and keep control after
     // it had gone away. The wire `at` is only a diagnostic.
     const changed = tabletGaze.looking !== looking;
-    tabletGaze = { looking, at: Date.now() };
+    tabletGaze = { looking, at: Date.now(), yaw: yaw ?? null };
     if (changed) {
       tabletGazeChangedAt = Date.now();
       log.info('ipc', 'Tablet gaze changed.', { looking });
@@ -2118,18 +2121,18 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
       afterFistFor: previousAt === 0 ? null : tabletFistAt - previousAt,
     });
     if (!grabHeld) return;
-    if (!tabletSawFist) {
-      // A hand that was never seen closed cannot have opened.
-      log.debug('ipc', 'Ignored an iPad release: no fist was seen in this carry.');
-      return;
-    }
     // A fist seen closed and then opened *by the iPad* is the transfer. See
     // `tabletFistCompletesHandoff` for why a live gaze is not required here.
     const completes = tabletFistCompletesHandoff({
       grabHeld,
       sawFist: tabletSawFist,
+      awaiting: carryAwaitingTablet,
+      looking: tabletGazeFresh() && tabletGaze.looking === true,
     });
-    if (!completes) return;
+    if (!completes) {
+      log.debug('ipc', 'Ignored an open hand: no fist was seen in this carry.');
+      return;
+    }
     handOffToTablet('tablet-fist');
   });
   /**
@@ -3024,6 +3027,20 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
       // router means it has no face to decide with, so the carry is kept and the
       // iPad camera is given the chance to witness the actual hand opening.
       // A clear "looking at the laptop" from the iPad also ends it.
+      // Both cameras agree and the hand was seen to open: nothing left to wait for.
+      if (
+        wasCarrying &&
+        !cancelled &&
+        detail['handOpen'] === true &&
+        gaze === 'tablet' &&
+        receiverConnected() &&
+        tabletGazeFresh() &&
+        tabletGaze.looking === true
+      ) {
+        emit(EV.gestureEvent, msg);
+        handOffToTablet('release');
+        return;
+      }
       const waitForTablet = releaseWaitsForTablet({
         cancelled,
         wasCarrying,
@@ -3198,7 +3215,8 @@ export function registerIpc({ client, settings, getWindow, desktopCapturer, gest
     // stayed" from "the laptop lost the face as the user turned".
     if (frame.faceVisible) laptopFaceAt = Date.now();
     laptopOpinion = local;
-    const decided = arbitrateGaze(local, tabletReading(), lastPointer.gaze);
+    laptopYaw = frame.faceVisible && typeof frame.yaw === 'number' ? frame.yaw : null;
+    const decided = arbitrateGaze(local, tabletReading(), lastPointer.gaze, laptopYaw);
     // No iPad: keep the OS cursor on this laptop even if the head is turned
     // toward where the iPad would be. Otherwise movement stops at the worst
     // possible moment and the user reasonably reads it as "gestures are broken".

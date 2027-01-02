@@ -9542,3 +9542,75 @@ instead of 600 ms, because of the longer dropout allowance.
 ### Not verified
 
 * The dictation fix was checked against the live log's shapes and the test suite, not against a real hand in front of the camera.
+
+## 2027-01-01 — Dictation redesign, one second device, celestial handoff, Guide tab
+
+### Dictation gesture
+
+| Fault | Cause | Change |
+|---|---|---|
+| Needed the head square to the camera, hand, mouth and lens in one line | A flat 2D box around the mouth | `orbit_gestures/dictation_zone.py`: the face's 3D axes give "in front of the lips"; the fist is a camera ray that must cross an 18 cm corridor running forward from the mouth, at a distance that agrees with the hand's solved depth |
+| A fist on either cheek triggered it | 0.86 face widths to the side, no depth test | Entry limit 6 cm sideways, 5 above, 7 below (10/9/11 to hold) |
+| No notion of attention | | Head yaw plus iris position must be on the camera (±20°, 500 ms blink memory). Head may be turned up to 55°. Needed to start, not to continue |
+| Restarted again and again after one gesture | Nothing latched a finished session | `DictationLatch`: re-arms only after the hand is gone, open or clearly away for 500 ms; a hidden face does not count |
+
+`ORBIT_DICTATION_EYE_CONTACT=0` turns the eye test off. The second device runs the
+same maths (`receiver/src/lib/mouth-zone.ts`), checked against Python on 240 scenes.
+Found on the way: the new path needed `Phase` imported into `serve.py`.
+
+### Dictation animation
+
+"Eclipse" (`receiver/src/lib/eclipse.ts`) replaces the ribbons and the orb: dark
+moon, voice-driven corona, starlight spiralling in, a turning ring while
+transcribing, a diamond-ring flash into a line of light when text lands. The
+laptop's `eclipse.js` is generated: `npm run build:eclipse`.
+
+### Second device
+
+- `MAX_RECEIVERS` 2 → 1. A live device refuses newcomers (`session-full`); a
+  dropped one's reserved slot gives way to a freshly paired device.
+- A second laptop is now given the HTTPS address. On plain HTTP the browser blocks
+  the camera, so gaze handoff and window drop could not work there.
+- Arbitration compares head yaw from both cameras (8° advantage, ties keep the
+  owner). Needs no saved gaze anchors; with anchors the laptop router leads as before.
+- Dwell: laptop 320 → 200 ms, second device 120 → 90 ms; face read every 90 ms
+  (was 150); gaze repeated every 300 ms (was 800).
+
+### Window transfer
+
+- An open hand now completes the transfer even if the second camera never saw the
+  closed fist, provided the laptop has let go and you are looking at that screen.
+- If the laptop itself sees the hand open while both cameras agree, it sends at once.
+- Departure: liquid pool, stardust vortex, comet (`carry-indicator.ts`).
+  Arrival: liquid nebula filling the window's shape (`receiver/components/Arrival.tsx`).
+
+### Guide tab
+
+New **Features & Gestures** page with an illustration for all 12 gestures.
+
+### Verification (Linux sandbox; synthetic hands and faces)
+
+| Check | Before | After |
+|---|---|---|
+| `pytest services/gestures/tests` | 307 | 357 |
+| `tests/test_gesture.py` | 535 | 535 |
+| Desktop tests | 61 | 70 |
+| Server tests | pass | 30/30 |
+| `npm run test:receiver` | none | 2 (240 scenes) |
+| `npm run typecheck`, `npm run build` | clean | clean |
+
+### Not done / open
+
+- **Not tried on a real camera, Windows, or two physical devices.** The zone
+  limits, eye-contact angle and assumed 64° webcam field of view come from
+  geometry, not from recordings.
+- The log line `fist near face:` still prints the old 2D numbers plus the new reason.
+- The Electron overlays (Eclipse, departure) have not been seen on a desktop.
+
+### Handoff package
+
+Checked the Eclipse overlay in a headless browser: corona flares were clipped at
+the window's top and bottom, now shortened vertically. Guide corrected: the peace
+sign works with either hand. Gaze yaw comparison is inactive when saved gaze
+anchors exist (`gaze_calibration.json` in the ORBIT state folder); delete that file
+to use it.

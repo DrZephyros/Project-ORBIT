@@ -69,8 +69,9 @@ export function SetupPage({ state, setActiveReceiver, revokeReceiver }: SharedPr
   const receivers = state.session?.receivers ?? [];
   const connected = receivers.length > 0;
   const isLaptop = deviceKind === 'laptop';
-  const laptopUrl = state.pairing?.plainUrl ??
-    (state.pairing ? state.pairing.url.replace(/^https:/, 'http:').replace(/:(\d+)\/r$/, ':8788/r') : undefined);
+  // A second laptop needs HTTPS too: browsers block the camera on a plain LAN
+  // address, and without its camera there is no gaze handoff or window drop.
+  const laptopUrl = state.pairing?.url.split('#')[0];
   const certUrl = pairingCertUrl(state.pairing?.url);
   // Derived from the clock, not from `countdown`, which starts at 0 for one
   // render before the first tick and would look like an expired code on mount.
@@ -141,7 +142,7 @@ export function SetupPage({ state, setActiveReceiver, revokeReceiver }: SharedPr
         </div>
         <div className="actions">
           <span className={`badge ${connected ? 'accent' : ''}`}>
-            {connected ? `${receivers.length} of 2 connected` : 'Waiting'}
+            {connected ? '1 second device connected' : 'Waiting'}
           </span>
         </div>
       </div>
@@ -178,7 +179,7 @@ export function SetupPage({ state, setActiveReceiver, revokeReceiver }: SharedPr
         <h2>
           {isLaptop ? 'Laptop pairing' : 'Mobile pairing'}
           <span className="sub">
-            {connected ? `${receivers.length} of 2 devices connected` : 'Waiting for a device'}
+            {connected ? 'Disconnect it to pair a different one' : 'One phone, tablet or laptop'}
           </span>
         </h2>
         <div className={`pair-grid${isLaptop ? ' laptop' : ''}`}>
@@ -261,7 +262,8 @@ export function SetupPage({ state, setActiveReceiver, revokeReceiver }: SharedPr
               <li className="done">ORBIT is running on this laptop.</li>
               {isLaptop ? (
                 <>
-                  <li>On the other laptop, open the address above in Chrome, Edge or Safari.</li>
+                  <li>On the other laptop, open the address above in Chrome, Edge or Safari. Accept the
+                    certificate warning once (Advanced → Proceed), then allow the camera and microphone.</li>
                   <li>Type the six-digit code, or paste the copied link — it carries the code.</li>
                   <li>
                     That tab becomes your second display. Drag windows to it with a fist, and
@@ -293,8 +295,8 @@ export function SetupPage({ state, setActiveReceiver, revokeReceiver }: SharedPr
                 Phones and tablets use HTTPS for camera access, so the first visit may show a
                 certificate warning once. Tap <strong>Advanced → Proceed</strong>, or install the
                 ORBIT certificate here: <span className="val">{certUrl}</span> (iOS: Settings →
-                General → About → Certificate Trust Settings → turn on “ORBIT Local CA”). Laptops
-                use the plain address and never see this warning.
+                General → About → Certificate Trust Settings → turn on “ORBIT Local CA”). A
+                second laptop uses HTTPS as well, so that its camera can take part in handoff.
               </p>
             )}
           </div>
@@ -304,7 +306,7 @@ export function SetupPage({ state, setActiveReceiver, revokeReceiver }: SharedPr
       <div className="card">
         <h2>
           Connected devices
-          <span className="sub">Maximum two receivers</span>
+          <span className="sub">One secondary device</span>
         </h2>
         {receivers.length === 0 ? (
           <p className="note">No devices connected yet.</p>
@@ -341,8 +343,8 @@ export function SetupPage({ state, setActiveReceiver, revokeReceiver }: SharedPr
           </ul>
         )}
         <p className="note" style={{ marginTop: 10 }}>
-          Two devices is the limit: every extra screen adds another capture, encode and network
-          stream, and that shows up as cursor lag on all of them.
+          ORBIT pairs with one secondary device, so a look or a carried window always has
+          exactly one place to go.
         </p>
       </div>
 

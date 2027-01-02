@@ -16,12 +16,13 @@ place, but not enabled. The UI says so rather than showing dead controls.
 
 ## Dictation (hold to talk)
 
-Cup your fist at your mouth, like a walkie-talkie, speak, and take it away. The
-words are typed into the focused text field, or copied to the clipboard if
-there is none. It works facing the laptop (laptop microphone) and facing the
-iPad (iPad microphone), and the iPad also has a **Hold to talk** button.
+Hold your **right fist just in front of your lips** (not resting on your face)
+while your **eyes are on the camera**. Your head may be turned. Speak, then take
+your hand away; the words are typed into the focused field, or copied. Each
+session needs a fresh gesture. It works on the laptop and on the second device,
+which also has a **Hold to talk** button.
 
-A soundwave appears at the bottom of the screen while you talk.
+The Eclipse animation plays at the bottom of the screen while you talk.
 
 Speech is transcribed on the laptop by Whisper, running **inside the app**: no
 Python packages, dictation app, hotkey or cloud account. The model (about 80 MB)
@@ -47,6 +48,15 @@ Tap **Control laptop**:
 touched directly: tap, drag, hold to right-click, two fingers to scroll. The
 finger takes priority over hand tracking while you touch. This can be turned off
 on the laptop's Setup page.
+
+## One second device
+
+Pair **one** phone, tablet or second laptop. A laptop uses the HTTPS address:
+accept the certificate warning once so its camera can take part.
+
+- **Handoff:** look at the other screen; control follows.
+- **Transfer:** grab a window with your right fist while looking at the laptop,
+  look at the second screen, open your hand.
 
 ## Layout
 

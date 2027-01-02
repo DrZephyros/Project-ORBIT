@@ -36,7 +36,7 @@ MIN_SEPARATION_DEG = 6.0
 # How long the head must stay on one side before the router believes it. Short
 # enough that a deliberate look-and-release works, long enough that a glance
 # mid-grab does not commit the window.
-DEFAULT_DWELL_MS = 320
+DEFAULT_DWELL_MS = 200
 
 # The middle of the gap between the anchors, as a fraction of that gap. Inside
 # this band the router keeps whatever it last decided instead of flapping.

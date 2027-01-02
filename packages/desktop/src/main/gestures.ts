@@ -182,6 +182,8 @@ export interface GestureEventMessage {
  * cursor through `status` would re-render React at 30 Hz for no benefit.
  */
 export interface PointerFrameMessage {
+  /** Head turn away from the laptop camera in degrees; null with saved gaze anchors. */
+  yaw?: number | null;
   /** Hand position in screen fractions, or null when no hand is visible. */
   x: number | null;
   y: number | null;
@@ -913,6 +915,7 @@ export class GestureBridge extends EventEmitter {
           this.emit('pointer', {
             x: num(msg.x),
             y: num(msg.y),
+            yaw: num(msg.yaw),
             handVisible: Boolean(msg.handVisible),
             pinch: Boolean(msg.pinch),
             scrolling: Boolean(msg.scrolling),

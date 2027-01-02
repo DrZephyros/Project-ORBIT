@@ -2,7 +2,7 @@
   "name": "orbit",
   "version": "0.1.0",
   "private": true,
-  "description": "ORBIT — Windows workspace broadcast to an iPad, with local gesture control",
+  "description": "ORBIT \u2014 Windows workspace broadcast to an iPad, with local gesture control",
   "workspaces": [
     "packages/shared",
     "packages/server",
@@ -20,7 +20,9 @@
     "dev:desktop": "npm run dev -w @orbit/desktop",
     "dev": "concurrently -n server,receiver,desktop -c cyan,magenta,green \"npm:dev:server\" \"npm:dev:receiver\" \"npm:dev:desktop\"",
     "build": "npm run build:shared && npm run build -w @orbit/server && npm run build -w @orbit/receiver && npm run build -w @orbit/desktop",
-    "typecheck": "tsc -b packages/shared packages/server --pretty false && tsc -p packages/desktop/tsconfig.main.json --noEmit --pretty false && tsc -p packages/desktop/tsconfig.renderer.json --noEmit --pretty false && tsc -p packages/receiver/tsconfig.json --noEmit --pretty false"
+    "typecheck": "tsc -b packages/shared packages/server --pretty false && tsc -p packages/desktop/tsconfig.main.json --noEmit --pretty false && tsc -p packages/desktop/tsconfig.renderer.json --noEmit --pretty false && tsc -p packages/receiver/tsconfig.json --noEmit --pretty false",
+    "build:eclipse": "esbuild packages/receiver/src/lib/eclipse.ts --format=iife --global-name=OrbitEclipse --target=chrome120 --outfile=packages/desktop/src/preload/voice/eclipse.js",
+    "test:receiver": "esbuild packages/receiver/src/lib/mouth-zone.ts --format=esm --outfile=node_modules/.cache/orbit/mouth-zone.mjs && node --test packages/receiver/test/mouth-zone.test.mjs"
   },
   "devDependencies": {
     "concurrently": "^9.1.0",

@@ -23,7 +23,7 @@ import { log } from './log.js';
 /** Space around the grabbed window for the glow to spill into, in DIP. */
 const PAD = CARRY_PAD;
 /** Time the "sent" flash gets before the overlay goes away. */
-const SENT_MS = 950;
+const SENT_MS = 1500;
 /** Fade-out duration, matched by the CSS transition. */
 const FADE_MS = 200;
 
@@ -167,6 +167,7 @@ const PAGE = `<!doctype html>
     opacity: 0; pointer-events: none;
   }
   #root.sent .burst { animation: burst 620ms ease-out forwards; }
+  #sky { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; border-radius: 15px; }
   @keyframes burst {
     0% { opacity: 0.9; transform: scale(1); }
     100% { opacity: 0; transform: scale(1.035); }
@@ -179,6 +180,7 @@ const PAGE = `<!doctype html>
       <div class="rim"></div>
       <div class="ring"></div>
       <div class="burst"></div>
+      <canvas id="sky"></canvas>
       <div class="corner tl"></div>
       <div class="corner tr"></div>
       <div class="corner bl"></div>
@@ -187,16 +189,16 @@ const PAGE = `<!doctype html>
         <div class="dot"></div>
         <div class="text">
           <div class="label" id="label">WINDOW GRABBED</div>
-          <div class="sub" id="sub">drag to move · look at the iPad, then open your hand</div>
+          <div class="sub" id="sub">drag to move · look at your second screen, then open your hand</div>
         </div>
       </div>
     </div>
   </div>
 <script>
   var COPY = {
-    hold:    ['WINDOW GRABBED', 'drag to move · look at the iPad, then open your hand'],
-    aim:     ['READY TO SEND', 'open your hand to hand it to the iPad'],
-    sent:    ['SENT TO IPAD', 'the preview is on your tablet'],
+    hold:    ['WINDOW GRABBED', 'drag to move · look at your second screen, then open your hand'],
+    aim:     ['READY TO SEND', 'open your hand to pour it into the other screen'],
+    sent:    ['SENT ACROSS', 'it is arriving on your second screen'],
     dropped: ['LET GO', 'the window stays here'],
   };
   function set(state) {
@@ -205,6 +207,71 @@ const PAGE = `<!doctype html>
     var copy = COPY[state] || COPY.hold;
     document.getElementById('label').textContent = copy[0];
     document.getElementById('sub').textContent = copy[1];
+    if (state === 'sent') depart();
+    else clearSky();
+  }
+  var sky = 0;
+  function clearSky() {
+    cancelAnimationFrame(sky);
+    var c = document.getElementById('sky');
+    c.getContext('2d').clearRect(0, 0, c.width, c.height);
+  }
+  // The window melts into liquid starlight, spirals into a point and streaks away.
+  function depart() {
+    clearSky();
+    var c = document.getElementById('sky');
+    var w = c.width = c.clientWidth, h = c.height = c.clientHeight;
+    var g = c.getContext('2d'), cx = w / 2, cy = h / 2, stars = [], start = 0, i;
+    for (i = 0; i < 260; i++) {
+      var x = Math.random() * w - cx, y = Math.random() * h - cy;
+      stars.push({ a: Math.atan2(y, x), d: Math.hypot(x, y), s: 0.6 + Math.random() * 2.2, gold: i % 4 === 0, lag: Math.random() * 0.25 });
+    }
+    function step(now) {
+      start = start || now;
+      var p = Math.min(1, (now - start) / 1400);
+      g.clearRect(0, 0, w, h);
+      var pool = Math.sin(Math.PI * Math.min(1, p / 0.75));
+      var r = Math.hypot(cx, cy) * (1 - p * 0.9);
+      var grad = g.createRadialGradient(cx, cy, 0, cx, cy, Math.max(1, r));
+      grad.addColorStop(0, 'rgba(42,20,86,' + 0.85 * pool + ')');
+      grad.addColorStop(0.7, 'rgba(18,39,92,' + 0.55 * pool + ')');
+      grad.addColorStop(1, 'rgba(7,10,24,0)');
+      g.fillStyle = grad;
+      g.beginPath();
+      for (var k = 0; k <= 60; k++) {
+        var a = k / 60 * Math.PI * 2;
+        var rr = r * (1 + 0.1 * Math.sin(a * 3 + p * 14) + 0.06 * Math.sin(a * 5 - p * 19));
+        g.lineTo(cx + Math.cos(a) * rr, cy + Math.sin(a) * rr);
+      }
+      g.fill();
+      g.globalCompositeOperation = 'lighter';
+      for (var j = 0; j < stars.length; j++) {
+        var s = stars[j];
+        var q = Math.max(0, Math.min(1, (p - s.lag) / 0.62));
+        if (q >= 1) continue;
+        var d = s.d * (1 - q * q), ang = s.a + q * q * 5;
+        g.strokeStyle = s.gold ? 'rgba(242,200,121,0.95)' : 'rgba(176,216,255,0.85)';
+        g.lineWidth = s.s;
+        g.lineCap = 'round';
+        g.beginPath();
+        g.moveTo(cx + Math.cos(ang) * d, cy + Math.sin(ang) * d);
+        g.lineTo(cx + Math.cos(ang - q * 0.35) * d * (1 + q * 0.1), cy + Math.sin(ang - q * 0.35) * d * (1 + q * 0.1));
+        g.stroke();
+      }
+      if (p > 0.68) {
+        var f = (p - 0.68) / 0.32;
+        var hx = cx + f * f * (w - cx), hy = cy - f * f * cy;
+        var tail = g.createLinearGradient(cx, cy, hx, hy);
+        tail.addColorStop(0, 'rgba(159,216,255,0)');
+        tail.addColorStop(1, 'rgba(255,246,226,' + (1 - f * 0.5) + ')');
+        g.strokeStyle = tail;
+        g.lineWidth = 5 * (1 - f) + 1;
+        g.beginPath(); g.moveTo(cx, cy); g.lineTo(hx, hy); g.stroke();
+      }
+      g.globalCompositeOperation = 'source-over';
+      if (p < 1) sky = requestAnimationFrame(step);
+    }
+    sky = requestAnimationFrame(step);
   }
   function fade() {
     document.getElementById('root').className = '';

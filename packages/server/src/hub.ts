@@ -186,7 +186,7 @@ export class OrbitHub {
                   : 'bad-code';
           const text =
             result.reason === 'full'
-              ? 'Two devices are already connected. Disconnect one on the laptop, then try again.'
+              ? 'A second device is already connected. Disconnect it on the laptop, then try again.'
               : result.reason === 'locked'
               ? 'Too many attempts. Ask the laptop for a new pairing code.'
               : result.reason === 'expired'
@@ -599,6 +599,7 @@ function relayToDesktop(msg: ClientMessage): DesktopRelayMessage | null {
       return {
         t: 'server.gaze.tablet',
         looking: msg.looking === true ? true : msg.looking === false ? false : null,
+        yaw: Number.isFinite(msg.yaw) ? msg.yaw : null,
         at: Number.isFinite(msg.at) ? msg.at : Date.now(),
       };
     case 'receiver.fist':

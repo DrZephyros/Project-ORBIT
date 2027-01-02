@@ -47,7 +47,8 @@ import {
   type FaceLandmarkerResult,
   type HandLandmarkerResult,
 } from '@mediapipe/tasks-vision';
-import { HoldGate, isCupAtMouth, type Mouth } from './talk.js';
+import { HoldGate } from './talk.js';
+import { assessMouth, DictationLatch, type Landmark } from './mouth-zone.js';
 
 const WASM_PATH = '/mediapipe/wasm';
 const HAND_MODEL = '/mediapipe/models/hand_landmarker.task';
@@ -60,7 +61,7 @@ const FACE_MODEL = '/mediapipe/models/face_landmarker.task';
  * the face mesh is the single most expensive thing on this device, so 150 ms is
  * plenty: six readings a second, each of which is smoothed and dwelled anyway.
  */
-const FACE_INTERVAL_MS = 150;
+const FACE_INTERVAL_MS = 90;
 /** Time constant for the head-yaw filter, in ms. Shorter = twitchier. */
 const YAW_TAU_MS = 100;
 /** At most this far off-axis to *claim* the user is looking at the iPad. */
@@ -69,7 +70,7 @@ const LOOKING_ENTER_DEG = 22;
  * hysteresis band, so a head resting on the threshold cannot flicker. */
 const LOOKING_EXIT_DEG = 32;
 /** An opinion must survive this long before it is allowed to change. */
-const GAZE_DWELL_MS = 120;
+const GAZE_DWELL_MS = 90;
 /**
  * A face that vanishes for this long stops being "looking", and no sooner.
  *
@@ -80,7 +81,7 @@ const GAZE_DWELL_MS = 120;
  */
 const GAZE_FACE_GRACE_MS = 600;
 /** How often an unchanged gaze opinion is repeated, so the laptop sees it fresh. */
-const GAZE_REPORT_MS = 800;
+const GAZE_REPORT_MS = 300;
 /** A face smaller than this is too far away to be the person at the iPad. */
 const MIN_FACE_WIDTH = 0.05;
 
@@ -190,7 +191,7 @@ export interface TabletTrackingOptions {
    * Delivered only when it changes, plus a repeat every `GAZE_REPORT_MS` so the
    * laptop can tell a live opinion from a dead socket.
    */
-  onGaze: (looking: boolean | null) => void;
+  onGaze: (looking: boolean | null, yaw: number | null) => void;
   /**
    * Cursor position as a fraction of the viewport, or `null` to hide it.
    *
@@ -368,8 +369,10 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
   const detachTouchRef = useRef<() => void>(() => {});
 
   const smoothRef = useRef<{ x: number; y: number } | null>(null);
-  /** Last seen mouth, kept briefly because the cupped hand covers it. */
-  const mouthRef = useRef<(Mouth & { at: number }) | null>(null);
+  /** Last full face, kept while a fist in front of the mouth hides it. */
+  const faceLandmarksRef = useRef<{ points: Landmark[]; at: number } | null>(null);
+  const latchRef = useRef(new DictationLatch());
+  const handMissingSinceRef = useRef(0);
   const lookedAtRef = useRef(Number.NEGATIVE_INFINITY);
   const talkRef = useRef<HoldGate | null>(null);
   talkRef.current ??= new HoldGate((holding) => optionsRef.current.onTalk?.(holding));
@@ -435,7 +438,7 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
       if (value !== null) lastFistSentRef.current = null;
       setLooking(value);
     }
-    optionsRef.current.onGaze(value);
+    optionsRef.current.onGaze(value, gazeRef.current.yaw);
   };
 
   /**
@@ -497,7 +500,8 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
     if (isPhoneViewport()) {
       if (yaw !== null) {
         gaze.lastFaceAt = now;
-        if (gaze.opinion !== true) reportGaze(true, true);
+        gaze.yaw = yaw;
+        reportGaze(true, false);
         return;
       }
     }
@@ -598,7 +602,7 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
     // release, or for the laptop's timeout.
     optionsRef.current.onPointer?.(null);
     // Tell the laptop to stop treating the iPad as the owner.
-    optionsRef.current.onGaze(null);
+    optionsRef.current.onGaze(null, null);
     setLooking(null);
     setState('off');
     setError(null);
@@ -676,15 +680,8 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
         const face = faceResult.faceLandmarks[0];
         const matrix = faceResult.facialTransformationMatrixes[0];
         const yaw = headYaw(matrix);
-        // Keep the last mouth while talking: the hand is in front of it.
-        if (face && face[13] && face[14]) {
-          mouthRef.current = {
-            x: 1 - (face[13].x + face[14].x) / 2,
-            y: (face[13].y + face[14].y) / 2,
-            faceWidth: faceWidth(face),
-            at: now,
-          };
-        }
+        // Keep the last face: a hand in front of the mouth can hide it.
+        if (face && face.length >= 478) faceLandmarksRef.current = { points: face, at: now };
         // No face, or a face too small/far away, is "no opinion" - the gaze
         // filter above decides how long that is tolerated.
         if (!face || face.length === 0 || faceWidth(face) < MIN_FACE_WIDTH || yaw === null) {
@@ -704,7 +701,9 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
     // is the one event the laptop cannot see for itself.
     if (gazeRef.current.opinion === true) lookedAtRef.current = now;
     const talking = talkRef.current!.holding;
-    if (mouthRef.current && !talking && now - mouthRef.current.at > 1500) mouthRef.current = null;
+    if (faceLandmarksRef.current && !talking && now - faceLandmarksRef.current.at > 2500) {
+      faceLandmarksRef.current = null;
+    }
     // A hand at the mouth hides the face, so recent attention counts too.
     const attending = now - lookedAtRef.current < 2000;
     const wantHand = gazeRef.current.opinion === true || fistRef.current || talking || attending;
@@ -772,7 +771,14 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
 
     const rawHand = rightIndex === null ? null : hands[rightIndex];
     if (!rawHand || rawHand.length === 0) {
+      latchRef.current.update(now, null, false, talkRef.current!.holding);
       talkRef.current!.update(false, now);
+      // After a real absence, report the hand's state afresh when it returns: an
+      // open hand arriving here is how a carried window is set down on this screen.
+      if (handMissingSinceRef.current === 0) handMissingSinceRef.current = now;
+      else if (!fistRef.current && now - handMissingSinceRef.current > FIST_LOST_GRACE_MS) {
+        lastFistSentRef.current = null;
+      }
       // A missing hand is a moment of doubt while a pinch or a fist is in
       // flight, and an ending only after that grace has passed.
       if (pinchRef.current.pressed) {
@@ -799,6 +805,7 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
 
     fistLostAtRef.current = 0;
     pinchLostAtRef.current = 0;
+    handMissingSinceRef.current = 0;
 
     const hand = mirrored(rawHand);
 
@@ -814,10 +821,25 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
     // (or while a fist is already held), so reporting the transition cannot
     // steal a gesture from the laptop.
     const curl = fingerCurl(hand);
-    // Walkie-talkie: a cup at the mouth is speech, never a fist, pinch or aim.
-    const cup = isCupAtMouth(hand, mouthRef.current, curl);
-    talkRef.current!.update(cup && (talkRef.current!.holding || attending), now);
-    if (cup || talkRef.current!.holding) {
+    // Walkie-talkie: a fist in front of the lips, eyes on this camera, is speech.
+    const listening = talkRef.current!.holding;
+    const reading = assessMouth(
+      rawHand,
+      handResult?.worldLandmarks?.[rightIndex!],
+      faceLandmarksRef.current?.points ?? null,
+      video.videoWidth,
+      video.videoHeight,
+    );
+    // A fist already carrying a window is not a new dictation gesture.
+    const atMouth = latchRef.current.update(
+      now,
+      fistRef.current && !listening ? null : reading,
+      true,
+      listening,
+    );
+    talkRef.current!.update(atMouth && (listening || attending), now);
+    const restingAtMouth = latchRef.current.spent && reading?.nearFace === true;
+    if (atMouth || restingAtMouth || talkRef.current!.holding) {
       const smooth = smoothRef.current;
       if (smooth) releasePinch(smooth.x, smooth.y);
       pinchRef.current.active = false;
@@ -1022,7 +1044,7 @@ export function useTabletTracking(options: TabletTrackingOptions): TabletTrackin
             : 'Could not start the iPad camera.';
         setState('failed');
         setError(message);
-        optionsRef.current.onGaze(null);
+        optionsRef.current.onGaze(null, null);
       }
     })();
   };

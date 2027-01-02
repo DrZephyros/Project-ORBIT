@@ -174,7 +174,7 @@ export type DesktopRelayMessage =
   | { t: 'server.answer'; req: SignalDescription; panelId: string }
   | { t: 'server.ice'; candidate: IceCandidatePayload; panelId: string }
   | { t: 'server.approval.response'; approvalId: string; accept: boolean }
-  | { t: 'server.gaze.tablet'; looking: boolean | null; at: number }
+  | { t: 'server.gaze.tablet'; looking: boolean | null; yaw?: number | null; at: number }
   /**
    * The iPad's own hand tracker reporting whether the hand it can see is a fist.
    *
@@ -422,6 +422,8 @@ export type ClientMessage =
        */
       t: 'receiver.gaze';
       looking: boolean | null;
+      /** Head turn away from this device's camera, degrees. Lets the laptop pick the screen faced most squarely. */
+      yaw?: number | null;
       at: number;
     }
   | {

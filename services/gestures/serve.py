@@ -76,7 +76,8 @@ from orbit_gestures.geometry import (  # noqa: E402
     pointer_anchor,
     pose_metrics,
 )
-from orbit_gestures.machine import GestureConfig, GestureEvent, MouthGestureMachine  # noqa: E402
+from orbit_gestures.machine import GestureConfig, GestureEvent, MouthGestureMachine, Phase  # noqa: E402
+from orbit_gestures.dictation_zone import DictationLatch, assess_mouth  # noqa: E402
 from orbit_gestures.gaze import (  # noqa: E402
     LAPTOP,
     TABLET,
@@ -393,6 +394,10 @@ class GestureService:
         # Velocity history for throws, and the pinch edge state for release.
         self.throws = ThrowTracker()
         self._was_pinching = False
+        # One gesture, one dictation session. See `dictation_zone.DictationLatch`.
+        self._mouth_latch = DictationLatch()
+        self._require_eye_contact = os.environ.get("ORBIT_DICTATION_EYE_CONTACT", "1") != "0"
+        self._hand_open = False
         self._was_scrolling = False
         # Last reported state of the left hand, so its changes are logged once
         # each instead of once per frame.
@@ -675,6 +680,8 @@ class GestureService:
             return
 
         self._grabbed = False
+        # Whether the camera saw the hand open, as opposed to simply losing it.
+        event.detail["handOpen"] = self._hand_open
         # A decided target is enough: without anchors the router uses the
         # camera-relative default, so a fresh install still routes. A stale
         # target left over from before the head left frame is not a decision.
@@ -1339,7 +1346,14 @@ class GestureService:
                         scrolling=False,
                         world_hand=candidate_world,
                     )
-                    if mouth.at_mouth:
+                    claims = mouth.at_mouth
+                    zone = assess_mouth(
+                        result.hands[candidate_index], candidate_world, face,
+                        result.width, result.height, self._require_eye_contact,
+                    )
+                    if zone is not None:
+                        claims = zone.enter or (self.machine.phase is Phase.LISTENING and zone.hold)
+                    if claims:
                         hand_index = candidate_index
                         hand = result.hands[candidate_index]
                         world_hand = candidate_world
@@ -1472,6 +1486,29 @@ class GestureService:
                 # mid-sentence. See `detect_fist`'s `mouth_exit_depth`.
                 mouth_active=self.machine.mouth_active,
             )
+
+            # Dictation is decided in 3D: is the fist in front of the lips, and
+            # are the eyes on the camera? This replaces the flat box `detect_fist`
+            # uses, whenever the face carries the full landmark set.
+            zone = assess_mouth(
+                hand, world_hand, face, result.width, result.height, self._require_eye_contact
+            )
+            if not self.machine.grab_active and (zone is not None or face is None):
+                listening = self.machine.phase is Phase.LISTENING
+                at_mouth = self._mouth_latch.update(now_ms, zone, hand is not None, listening)
+                near_face = zone is not None and (zone.near_face or zone.hold)
+                fist = dataclass_replace(
+                    fist,
+                    at_mouth=at_mouth,
+                    curled=fist.curled or at_mouth,
+                    # A closed hand around the face is never a window grab.
+                    in_front=fist.in_front and not at_mouth and not near_face,
+                    # The machine holds a running session longer while this is small.
+                    distance=0.5 if at_mouth else max(fist.distance, 2.0) if zone is not None else fist.distance,
+                    reason=zone.reason if zone is not None else fist.reason,
+                )
+            curls = (finger_curls_3d(world_hand) or finger_curls(hand)) if hand else []
+            self._hand_open = bool(curls) and max(curls) < 0.35
 
             # What the mouth test actually measured, once a second while a closed
             # fist is near the face.
@@ -1784,6 +1821,12 @@ class GestureService:
                         # is allowed to be the witness instead.
                         "faceVisible": self.pose is not None,
                         "gaze": self.router.release_target(),
+                        # Only meaningful without saved anchors, where 0 is "facing this camera".
+                        "yaw": (
+                            round(self.router.yaw, 1)
+                            if self.router.uses_default and self.router.yaw is not None
+                            else None
+                        ),
                         "peaceProgress": round(peace_progress, 2),
                         "paused": not self.machine.armed,
                         "at": now_ms,

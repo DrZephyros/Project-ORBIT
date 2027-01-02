@@ -3,7 +3,7 @@
   const bridge = window.orbitVoice;
   const card = document.getElementById('card');
   const label = document.getElementById('label');
-  const wave = window.createSiriWave(document.getElementById('wave'));
+  const wave = window.OrbitEclipse.createEclipse(document.getElementById('wave'));
   let capture = null; // { id, stream, context, node }
   let wanted = 0; // id of the recording that should be running
 
@@ -70,15 +70,17 @@
   bridge.on('level', (value) => wave.level(value));
   bridge.on('state', ({ state, message }) => {
     const moving = state === 'listening' || state === 'transcribing' || state === 'loading';
-    card.className = moving ? '' : 'text';
-    wave.mode(state === 'listening' ? 'listening' : 'thinking');
+    const landed = state === 'typed' || state === 'copied';
+    card.className = moving || landed ? '' : 'text';
+    wave.mode(state === 'listening' ? 'listening' : landed ? 'done' : state === 'error' ? 'error' : 'thinking');
     if (state === 'listening') label.textContent = message || 'Listening — release to type';
     else if (state === 'transcribing') label.textContent = 'Transcribing…';
     else if (state === 'loading') label.textContent = message;
     else if (state === 'typed') label.textContent = '✓ ' + message;
     else if (state === 'copied') label.textContent = '📋 Copied: ' + message;
     else if (state === 'error') label.textContent = message;
-    if (moving) wave.start();
+    // A landed transcript keeps drawing so the diamond-ring flash can finish.
+    if (moving || landed) wave.start();
     else wave.stop();
   });
 })();

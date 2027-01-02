@@ -15,6 +15,7 @@ import { addPanel, assignPanelDevice, emptyWorkspace, movePanel, removePanel, se
 import { CameraBoot } from './components/BootOrbit.js';
 import { Sidebar, type PageId } from './components/Sidebar.js';
 import { GesturesPage } from './pages/GesturesPage.js';
+import { GuidePage } from './pages/GuidePage.js';
 import { SetupPage } from './pages/SetupPage.js';
 import { WorkspacePage } from './pages/WorkspacePage.js';
 
@@ -997,6 +998,7 @@ export function App() {
         ) : null}
 
         {page === 'setup' && <SetupPage {...shared} />}
+        {page === 'guide' && <GuidePage />}
         {page === 'workspace' && <WorkspacePage {...shared} />}
         {page === 'gestures' && <GesturesPage {...shared} />}
       </main>

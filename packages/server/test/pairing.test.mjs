@@ -382,60 +382,67 @@ try {
     currentCode = fresh;
   });
 
-  let second;
-  await test('a second receiver can join the same session', async () => {
-    second = new Client(`ws://${BASE}/ws`);
-    await second.open;
-    second.send({
-      t: 'receiver.hello',
-      device: { id: 'r-second', role: 'receiver', name: 'Second laptop', kind: 'browser' },
-      code: currentCode,
+  const join2 = async (id, name, kind, joinCode) => {
+    const client = new Client(`ws://${BASE}/ws`);
+    await client.open;
+    client.send({ t: 'receiver.hello', device: { id, role: 'receiver', name, kind }, code: joinCode });
+    const res = await client.until((m) => m.t === 'server.error' || m.t === 'server.welcome');
+    return { client, res };
+  };
+  const freshCode = async () => {
+    await delay(100);
+    desktop.queue.length = 0;
+    desktop.send({ t: 'desktop.pairing.request' });
+    return (await desktop.until((m) => m.t === 'server.pairing')).pairing.code;
+  };
+
+  for (const [label, kind] of [['a laptop', 'browser'], ['a phone', 'browser'], ['another tablet', 'ipad']]) {
+    await test(`${label} is refused while a secondary device is connected`, async () => {
+      const { client, res } = await join2(`r-extra-${label}`, label, kind, currentCode);
+      assert.equal(res.t, 'server.error');
+      assert.equal(res.code, 'session-full');
+      client.close();
     });
-    const welcome = await second.next();
-    assert.equal(welcome.t, 'server.welcome');
-    assert.equal(welcome.session.receivers.length, 2);
-    await desktop.until((m) => m.t === 'server.receiver.joined' && m.receiver.id === 'r-second');
-    const rotated = await desktop.until((m) => m.t === 'server.pairing');
-    currentCode = rotated.pairing.code;
+  }
+
+  await test('the connected device still works after the refusals', async () => {
+    receiver.queue.length = 0;
+    desktop.send({ t: 'desktop.offer', panelId: 'p1', deviceId: 'r-good', offer: { kind: 'offer', sdp: 'v=0 still-here' } });
+    const got = await receiver.until((m) => m.t === 'server.offer');
+    assert.equal(got.offer.sdp, 'v=0 still-here');
   });
 
-  await test('a third device is refused with session-full', async () => {
-    const third = new Client(`ws://${BASE}/ws`);
-    await third.open;
-    third.send({
-      t: 'receiver.hello',
-      device: { id: 'r-third', role: 'receiver', name: 'Third screen', kind: 'browser' },
-      code: currentCode,
-    });
-    const res = await third.until((m) => m.t === 'server.error' || m.t === 'server.welcome');
-    assert.equal(res.t, 'server.error');
-    assert.equal(res.code, 'session-full');
-    third.close();
+  await test('head turn, fist and open hand from the second device reach the laptop in order', async () => {
+    desktop.queue.length = 0;
+    receiver.send({ t: 'receiver.gaze', looking: true, yaw: 4.5, at: Date.now() });
+    receiver.send({ t: 'receiver.fist', fist: true, at: Date.now() });
+    receiver.send({ t: 'receiver.fist', fist: false, at: Date.now() });
+    const gaze = await desktop.until((m) => m.t === 'server.gaze.tablet');
+    assert.equal(gaze.looking, true);
+    assert.equal(gaze.yaw, 4.5);
+    assert.equal((await desktop.until((m) => m.t === 'server.fist.tablet')).fist, true);
+    assert.equal((await desktop.until((m) => m.t === 'server.fist.tablet')).fist, false);
   });
 
-  await test('signalling offers are routed to the chosen receiver only', async () => {
-    desktop.send({
-      t: 'desktop.offer',
-      panelId: 'p-second',
-      deviceId: 'r-second',
-      offer: { kind: 'offer', sdp: 'v=0 second-offer' },
-    });
-    const got = await second.until((m) => m.t === 'server.offer');
-    assert.equal(got.panelId, 'p-second');
-    assert.equal(got.offer.sdp, 'v=0 second-offer');
-
-    // The first receiver must not also be asked to decode the same stream.
-    await delay(120);
-    assert.ok(
-      !receiver.queue.some((m) => m.t === 'server.offer' && m.panelId === 'p-second'),
-      'a targeted offer must not be broadcast to the other device',
-    );
+  await test('after it drops, a different device can take the slot, and only one', async () => {
+    receiver.close();
+    await desktop.until((m) => m.t === 'server.receiver.left');
+    const { client, res } = await join2('r-laptop', 'Second laptop', 'browser', await freshCode());
+    assert.equal(res.t, 'server.welcome', res.message);
+    assert.deepEqual(res.session.receivers.map((r) => r.id), ['r-laptop']);
+    // The device that was replaced cannot slip back in beside it.
+    const back = await join2('r-good', 'iPad', 'ipad', '');
+    assert.equal(back.res.t, 'server.error');
+    back.client.close();
+    client.close();
+    await desktop.until((m) => m.t === 'server.receiver.left');
   });
 
-  await test('closing the second receiver leaves the first connected', async () => {
-    second.close();
-    const left = await desktop.until((m) => m.t === 'server.receiver.left');
-    assert.equal(left.receiverId, 'r-second');
+  await test('the original device can pair again', async () => {
+    const { client, res } = await join2('r-good', 'iPad', 'ipad', await freshCode());
+    assert.equal(res.t, 'server.welcome', res.message);
+    assert.equal(res.session.receivers.length, 1);
+    receiver = client;
   });
 
   await test('revoking a receiver closes its socket and notifies the desktop', async () => {
